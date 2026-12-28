@@ -208,7 +208,7 @@ priv fn run_ocr_imagem(img_path: str, model_dir: str, fmt: str) -> u8
     let img_bytes = std.sys.Fs.read(img_path)?
     let gray = indra.preproc.decode_gray(img_bytes)?
     let (lines, rot, rw, rh) = ocr_with_orientation(gray, orient_sess, det_sess, rec_sess, voc)?
-    indra.layout.classify_and_order(mut lines, rw.to_f64(), rh.to_f64(), order_sess)
+    indra.layout.classify_and_order(mut lines, rw.to_f64(), rh.to_f64(), order_sess, [])
     let txt = lines_to_text(lines)
     let (blocks, md) = indra.layout.build_blocks_and_markdown(lines)
     if fmt == "json" {
@@ -321,7 +321,13 @@ priv fn run_ocr_pdf(
                 continue
             }
             let (lines, rot, rw, rh) = ocr_with_orientation(gray, orient_sess, det_sess, rec_sess, voc)?
-            indra.layout.classify_and_order(mut lines, rw.to_f64(), rh.to_f64(), order_sess)
+            let is_trusted_hybrid = mode != "ocr" && layer_status == 0 && indra.pdf.text_layer_sufficient(layer_txt)
+            let spans = if is_trusted_hybrid && rot == 0 {
+                indra.pdf.extract_page_spans(doc, p, dpi)
+            } else {
+                []
+            }
+            indra.layout.classify_and_order(mut lines, rw.to_f64(), rh.to_f64(), order_sess, spans)
             let txt = lines_to_text(lines)
             let (blocks, md) = indra.layout.build_blocks_and_markdown(lines)
             let orig = if mode == "ocr" { "ocr" }

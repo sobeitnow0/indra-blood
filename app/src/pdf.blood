@@ -9,6 +9,7 @@ pub extern service Pdfium {
     fn page_dims(doc: i64, page_idx: i32, dpi: f64, mut out_wh: [i32]) -> i32 = "indra_pdf_page_dims"
     fn check_text_layer(doc: i64, page_idx: i32) -> i32 = "indra_pdf_check_text_layer"
     fn extract_text(doc: i64, page_idx: i32, mut out_utf8: [u8], cap: i32) -> i32 = "indra_pdf_extract_text"
+    fn extract_spans(doc: i64, page_idx: i32, dpi: f64, mut out_utf8: [u8], cap: i32) -> i32 = "indra_pdf_extract_spans"
     fn render_gray(doc: i64, page_idx: i32, w: i32, h: i32, mut out_gray: [u8]) -> i32 = "indra_pdf_render_gray"
 }
 
@@ -113,4 +114,82 @@ pub fn extract_page_text(doc: i64, page_idx: i32) -> str
         bytes.push(buf[i])
     }
     std.bytes.to_str(bytes) ?? ""
+}
+
+pub struct TextSpan {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub text: str
+}
+
+priv fn parse_f64_field(bs: [u8], start: u64, end: u64) -> f64 {
+    let s_bytes: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end { s_bytes.push(bs[i]) }
+    let s = std.bytes.to_str(s_bytes) ?? "0"
+    let neg = false
+    let idx: u64 = 0
+    if s_bytes.len() > 0 && s_bytes[0] == 45u8 {
+        neg = true
+        idx = 1
+    }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_div: f64 = 1.0
+    let in_frac = false
+    while idx < s_bytes.len() {
+        let c = s_bytes[idx]
+        if c == 46u8 {
+            in_frac = true
+        } else if c >= 48u8 && c <= 57u8 {
+            let d = (c - 48u8).to_f64()
+            if in_frac {
+                frac_div *= 10.0
+                frac_part += d / frac_div
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+        }
+        idx += 1
+    }
+    let _ = s
+    if neg { -(int_part + frac_part) } else { int_part + frac_part }
+}
+
+pub fn extract_page_spans(doc: i64, page_idx: i32, dpi: f64) -> Vec<TextSpan>
+    needs { Pdfium }
+{
+    let cap: u64 = 524288
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let s = buf.items.slice_mut(0, cap)
+    let len = Pdfium.extract_spans(doc, page_idx, dpi, mut s, cap.to_i32())
+    let spans: Vec<TextSpan> = []
+    if len <= 0 { return spans }
+    let ulen = len.cast_unsigned().to_u64()
+    let line_start: u64 = 0
+    for i in 0u64..ulen {
+        if buf[i] == 10u8 {
+            // Parse "x0\ty0\tx1\ty1\ttext"
+            let tabs: Vec<u64> = []
+            for j in line_start..i {
+                if buf[j] == 9u8 && tabs.len() < 4 { tabs.push(j) }
+            }
+            if tabs.len() == 4 {
+                let x0 = parse_f64_field(buf, line_start, tabs[0])
+                let y0 = parse_f64_field(buf, tabs[0] + 1, tabs[1])
+                let x1 = parse_f64_field(buf, tabs[1] + 1, tabs[2])
+                let y1 = parse_f64_field(buf, tabs[2] + 1, tabs[3])
+                let tlen = i - (tabs[3] + 1)
+                let tb: Vec<u8> = Vec.with_capacity(tlen)
+                for k in (tabs[3] + 1)..i { tb.push(buf[k]) }
+                let txt = std.bytes.to_str(tb) ?? ""
+                if txt.len() > 0 {
+                    spans.push(TextSpan { x0, y0, x1, y1, text: move txt })
+                }
+            }
+            line_start = i + 1
+        }
+    }
+    spans
 }

@@ -91,12 +91,49 @@ priv fn is_list_marker(bs: [u8]) -> bool {
     false
 }
 
+/// Busca o texto correspondente na camada de texto do PDF para alimentar as 6 features de order.onnx.
+/// Retorna .None se nao houver span compativel (fallback obrigatorio para line.text).
+pub fn text_for_features(b: indra.det_post.LineBox, spans: [indra.pdf.TextSpan]) -> Option<str> {
+    if spans.len() == 0 { return .None }
+    let bw = if b.x1 - b.x0 > 1.0 { b.x1 - b.x0 } else { 1.0 }
+    let bh = if b.y1 - b.y0 > 1.0 { b.y1 - b.y0 } else { 1.0 }
+    let b_area = bw * bh
+    let b_cy = 0.5 * (b.y0 + b.y1)
+
+    let matched = ""
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        let sw = if sp.x1 - sp.x0 > 1.0 { sp.x1 - sp.x0 } else { 1.0 }
+        let sh = if sp.y1 - sp.y0 > 1.0 { sp.y1 - sp.y0 } else { 1.0 }
+        let s_area = sw * sh
+        let min_area = if b_area < s_area { b_area } else { s_area }
+
+        let ix0 = if b.x0 > sp.x0 { b.x0 } else { sp.x0 }
+        let iy0 = if b.y0 > sp.y0 { b.y0 } else { sp.y0 }
+        let ix1 = if b.x1 < sp.x1 { b.x1 } else { sp.x1 }
+        let iy1 = if b.y1 < sp.y1 { b.y1 } else { sp.y1 }
+        let ov_w = if ix1 > ix0 { ix1 - ix0 } else { 0.0 }
+        let ov_h = if iy1 > iy0 { iy1 - iy0 } else { 0.0 }
+        let ov_area = ov_w * ov_h
+
+        let sp_cy = 0.5 * (sp.y0 + sp.y1)
+        let cy_close = (sp_cy - b_cy).abs() < 0.5 * bh && ov_w > 0.0
+
+        if ov_area > 0.3 * min_area || cy_close {
+            if matched.len() > 0 { matched.push(" ") }
+            matched.push(sp.text)
+        }
+    }
+    if matched.len() > 0 { .Some(move matched) } else { .None }
+}
+
 /// Executa order.onnx com as 16 features exatas do order_post.py (mediana real + 6 text features).
 pub fn classify_and_order(
     mut lines: Vec<LineResult>,
     page_w: f64,
     page_h: f64,
     order_sess: onnxrt.InferenceSession,
+    spans: [indra.pdf.TextSpan],
 ) {
     let n = lines.len()
     if n == 0 { return }
@@ -128,7 +165,11 @@ pub fn classify_and_order(
         feats.push(((bw / bh).ln() / 4.0).to_f32())
         feats.push((med_h / h_safe * 20.0).to_f32())
 
-        let bs = std.bytes.of_str(lines[i].text)
+        let feat_txt = match text_for_features(b, spans) {
+            .Some(t) => t,
+            .None => lines[i].text.clone(),
+        }
+        let bs = std.bytes.of_str(feat_txt)
         let tlen = bs.len()
         if tlen == 0 {
             for _k in 0u64..6 { feats.push(0.0f32) }
