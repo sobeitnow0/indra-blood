@@ -78,12 +78,39 @@ pub fn ocr_gray_lines(
     let boxes = indra.det_post.decode_det(out_f32, out_h, out_w, det_in.scale)
 
     let results: Vec<indra.layout.LineResult> = []
-    for i in 0u64..boxes.len() {
-        let b = boxes[i]
-        let rec_in = indra.preproc.crop_line(gray, b.x0, b.y0, b.x1, b.y1, 32, 3)
-        let rec_shape: Vec<u64> = [1, 1, rec_in.h, rec_in.w]
-        let rec_tensor = onnxrt.Tensor.from_f32(move rec_shape, rec_in.data)?
-        let widths_tensor = onnxrt.Tensor.from_ints(.Int64, [1], [rec_in.w.cast_signed()])?
+    let batch_max: u64 = 16
+    let bi: u64 = 0
+    while bi < boxes.len() {
+        let bend = if bi + batch_max < boxes.len() { bi + batch_max } else { boxes.len() }
+        let bcount = bend - bi
+        let crops: Vec<indra.preproc.RecInput> = []
+        let max_w: u64 = 8
+        let rec_h: u64 = 96
+        for k in bi..bend {
+            let b = boxes[k]
+            let ri = indra.preproc.crop_line(gray, b.x0, b.y0, b.x1, b.y1, 32, 3)
+            rec_h = ri.h
+            if ri.w > max_w { max_w = ri.w }
+            crops.push(move ri)
+        }
+        let batch_data: Vec<f32> = Vec.with_capacity(bcount * rec_h * max_w)
+        let widths_i64: Vec<i64> = Vec.with_capacity(bcount)
+        for c_idx in 0u64..bcount {
+            let cw = crops[c_idx].w
+            widths_i64.push(cw.cast_signed())
+            for y in 0u64..rec_h {
+                for x in 0u64..max_w {
+                    if x < cw {
+                        batch_data.push(crops[c_idx].data[y * cw + x])
+                    } else {
+                        batch_data.push(0.0f32)
+                    }
+                }
+            }
+        }
+        let rec_shape: Vec<u64> = [bcount, 1, rec_h, max_w]
+        let rec_tensor = onnxrt.Tensor.from_f32(move rec_shape, batch_data)?
+        let widths_tensor = onnxrt.Tensor.from_ints(.Int64, [bcount], move widths_i64)?
         let rec_feeds: Map<str, onnxrt.Tensor> = Map.new()
         rec_feeds.insert("x", move rec_tensor)
         rec_feeds.insert("widths", move widths_tensor)
@@ -94,29 +121,42 @@ pub fn ocr_gray_lines(
         let .Some(len_v) = rec_outs.get_view("lengths") else {
             fail onnxrt.Error { message: "saida 'lengths' ausente em rec.onnx" }
         }
+        let ids_all = ids_v.integers()
+        let ids_shape = ids_v.shape()
+        let t_stride = if ids_shape.len() >= 2 { ids_shape[1] } else { ids_all.len() / bcount }
         let len_arr = len_v.integers()
-        let line_len = if len_arr.len() > 0 && len_arr[0] > 0 { len_arr[0].cast_unsigned() } else { 0u64 }
-        let line_txt = indra.vocab.ctc_decode(voc, ids_v.integers(), line_len)
-
-        let mean_conf = b.score
+        let has_conf = false
+        let cf_all: Vec<f32> = []
         if rec_outs.get_view("conf") is .Some(conf_v) {
-            let cf = conf_v.to_f32()?
-            if line_len > 0 && cf.len() >= line_len {
+            cf_all = conf_v.to_f32()?
+            has_conf = cf_all.len() >= bcount * t_stride
+        }
+        for c_idx in 0u64..bcount {
+            let b = boxes[bi + c_idx]
+            let line_len = if c_idx < len_arr.len() && len_arr[c_idx] > 0 { len_arr[c_idx].cast_unsigned() } else { 0u64 }
+            let row_ids: Vec<i64> = Vec.with_capacity(t_stride)
+            for t in 0u64..t_stride {
+                row_ids.push(ids_all[c_idx * t_stride + t])
+            }
+            let line_txt = indra.vocab.ctc_decode(voc, row_ids, line_len)
+            let mean_conf = b.score
+            if has_conf && line_len > 0 {
                 let sum = 0.0
-                for k in 0u64..line_len { sum += cf[k].to_f64() }
+                for t in 0u64..line_len { sum += cf_all[c_idx * t_stride + t].to_f64() }
                 mean_conf = sum / line_len.to_f64()
             }
+            if line_txt.len() > 0 {
+                results.push(indra.layout.LineResult {
+                    box_info: b,
+                    text: move line_txt,
+                    confidence: mean_conf,
+                    class_id: 0,
+                    class_logits: [],
+                    same_prev: false,
+                })
+            }
         }
-        if line_txt.len() > 0 {
-            results.push(indra.layout.LineResult {
-                box_info: b,
-                text: move line_txt,
-                confidence: mean_conf,
-                class_id: 0,
-                class_logits: [],
-                same_prev: false,
-            })
-        }
+        bi = bend
     }
     results
 }
@@ -326,6 +366,13 @@ priv fn run_ocr_pdf(
                 indra.pdf.extract_page_spans(doc, p, dpi)
             } else {
                 []
+            }
+            if is_trusted_hybrid && rot == 0 {
+                for li in 0u64..lines.len() {
+                    if indra.layout.text_for_features(lines[li].box_info, spans) is .Some(t) {
+                        lines[li].text = move t
+                    }
+                }
             }
             indra.layout.classify_and_order(mut lines, rw.to_f64(), rh.to_f64(), order_sess, spans)
             let txt = lines_to_text(lines)

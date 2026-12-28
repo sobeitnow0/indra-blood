@@ -349,22 +349,61 @@ priv fn render_table_html(cells: [LineResult]) -> str {
     let html = "<table>"
     let first = order_idx[0]
     let cur_cy = 0.5 * (sorted[first].box_info.y0 + sorted[first].box_info.y1)
-    html.push("<tr><td>")
+    let has_multi_rows = false
+    for k in 1u64..n {
+        let cy = 0.5 * (sorted[order_idx[k]].box_info.y0 + sorted[order_idx[k]].box_info.y1)
+        if (cy - cur_cy).abs() > row_tol {
+            has_multi_rows = true
+            break
+        }
+    }
+    let first_tag = if has_multi_rows { "th" } else { "td" }
+    html.push("<tr><$first_tag>")
     html.push(escape_html(sorted[first].text))
-    html.push("</td>")
+    html.push("</$first_tag>")
+    let cur_tag = first_tag
     for k in 1u64..n {
         let idx = order_idx[k]
         let cy = 0.5 * (sorted[idx].box_info.y0 + sorted[idx].box_info.y1)
         if (cy - cur_cy).abs() > row_tol {
             html.push("</tr><tr>")
             cur_cy = cy
+            cur_tag = "td"
         }
-        html.push("<td>")
+        html.push("<$cur_tag>")
         html.push(escape_html(sorted[idx].text))
-        html.push("</td>")
+        html.push("</$cur_tag>")
     }
     html.push("</tr></table>")
     html
+}
+
+priv fn join_paragraph_lines(lines: [LineResult], start: u64, end: u64) -> str {
+    let out = ""
+    for k in start..end {
+        let t = lines[k].text
+        if t.len() == 0 { continue }
+        if out.len() == 0 {
+            out.push(t)
+        } else {
+            let obs = std.bytes.of_str(out)
+            let tbs = std.bytes.of_str(t)
+            let ends_hyphen = obs.len() >= 2 && obs[obs.len() - 1] == 45u8 &&
+                ((obs[obs.len() - 2] >= 65u8 && obs[obs.len() - 2] <= 90u8) || (obs[obs.len() - 2] >= 97u8 && obs[obs.len() - 2] <= 122u8))
+            let starts_lower = tbs.len() >= 1 && tbs[0] >= 97u8 && tbs[0] <= 122u8
+            if ends_hyphen && starts_lower {
+                let prefix_len = obs.len() - 1
+                let nb: Vec<u8> = Vec.with_capacity(prefix_len + tbs.len())
+                for j in 0u64..prefix_len { nb.push(obs[j]) }
+                for j in 0u64..tbs.len() { nb.push(tbs[j]) }
+                out = std.bytes.to_str(nb) ?? out
+            } else {
+                out.push(" ")
+                out.push(t)
+            }
+        }
+    }
+    out
 }
 
 priv fn block_label_for_range(lines: [LineResult], start: u64, end: u64) -> str {
@@ -464,7 +503,7 @@ pub fn build_blocks_and_markdown(lines: [LineResult]) -> (Vec<BlockJson>, str) {
             } else if cur_kind == "Table" {
                 md.push(render_table_html(tbl_cells))
             } else {
-                md.push(blk_txt)
+                md.push(join_paragraph_lines(lines, start, end))
             }
         }
         start = end
