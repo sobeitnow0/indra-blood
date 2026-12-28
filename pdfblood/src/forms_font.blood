@@ -1,0 +1,256 @@
+// Fonts for the values of forms that are not in the form: the standard ones, and a TrueType font that the user names.
+namespace pdfblood
+
+/// A TrueType font (ISO/IEC 14496-22) of which only the glyphs in use go into the file.
+pub struct GivenFont {
+    data: Vec<u8>
+    /// Glyph and width by character.
+    glyphs: Map<u32, (u32, f64)> = []
+    rise: f64
+    fall: f64
+    /// Tables by name: offset and length.
+    tables: Vec<(str, u64, u64)> = []
+    count: u64 = 0
+    long_places: bool = false
+}
+
+priv fn GivenFont.table(g: GivenFont, name: str) -> [u8] from { g } {
+    let d: [u8] = g.data.view_of()
+    for i in 0..g.tables.len() {
+        if g.tables[i].0 == name {
+            return d[g.tables[i].1..g.tables[i].1 + g.tables[i].2]
+        }
+    }
+    d[0..0]
+}
+
+/// Scripts whose letters change shape or place with their neighbours: a font alone does not write them.
+priv fn needs_shaping(c: u32) -> bool {
+    c >= 0x590 && c < 0x10a0 || c >= 0x1780 && c < 0x1800 || c >= 0x1a00 && c < 0x1b00 || c >= 0xa800 && c < 0xac00 || c >= 0xfb1d && c < 0xfe00 || c >= 0xfe70 && c < 0xff00 || c >= 0x10800 && c < 0x12000 || c >= 0x1e800 && c < 0x1f000
+}
+
+/// Reads the font of `--font`; `name` is that of its file.
+pub fn read_given_font(move data: Vec<u8>, name: str) -> GivenFont fails { PdfError } {
+    let kind = be(data.view_of(), 0, 4)
+    if data.len() < 12 || kind != 0x00010000 && kind != 0x74727565 {
+        // OTTO, ttcf, wOFF and wOF2
+        let what: str = if kind == 0x4f54544f { "has PostScript outlines (.otf)" } else if kind == 0x74746366 { "is a collection of fonts (.ttc)" } else if kind == 0x774f4646 || kind == 0x774f4632 { "is a font for the web (.woff)" } else { "is no TrueType font" }
+        fail PdfError.new(.Usage, "$name $what; --font takes a TrueType font (.ttf)")
+    }
+    let wrong = PdfError.new(.Usage, "the font $name is damaged or lacks a table that it needs")
+    let g = GivenFont { data, rise: 0.718, fall: 0.207 }
+    let n = be(g.data.view_of(), 4, 2)
+    for i in 0..n {
+        let at = 12 + 16 * i
+        if at + 16 > g.data.len() {
+            fail wrong
+        }
+        let from = be(g.data.view_of(), at + 8, 4)
+        let size = be(g.data.view_of(), at + 12, 4)
+        if from <= g.data.len() && size <= g.data.len() - from {
+            g.tables.push((std.text.from_utf8_lossy(g.data.view_of()[at..at + 4]), from, size))
+        }
+    }
+    let head = g.table("head")
+    let across = g.table("hhea")
+    let widths = g.table("hmtx")
+    if head.len() < 54 || across.len() < 36 || g.table("maxp").len() < 6 || g.table("glyf").len() == 0 || g.table("loca").len() == 0 || widths.len() < 4 {
+        fail wrong
+    }
+    let em = be(head, 18, 2).to_f64()
+    if em < 16.0 || em > 16384.0 || be(g.table("maxp"), 4, 2) == 0 {
+        fail wrong
+    }
+    let long = be(head, 50, 2) != 0
+    let count = be(g.table("maxp"), 4, 2)
+    let metrics = std.num.clamp(be(across, 34, 2), 1, widths.len() / 4)
+    let fall = 0.0 - be(across, 6, 2).to_u32().to_u16().to_i16().to_f64() / em
+    let more = g.table("OS/2")
+    let capital = if more.len() >= 90 && be(more, 0, 2) >= 2 { be(more, 88, 2).to_f64() / em } else { 0.718 }
+    let read: u64 = 0
+    let glyphs: Map<u32, (u32, f64)> = []
+    for one in truetype_glyph_chars(g.data.view_of(), true, mut read) {
+        if one.glyph == 0 || one.glyph.to_u64() >= count || needs_shaping(one.char) || glyphs.contains(one.char) {
+            continue
+        }
+        let at = 4 * std.num.min(one.glyph.to_u64(), metrics - 1)
+        glyphs.insert(one.char, (one.glyph, be(widths, at, 2).to_f64() / em))
+    }
+    g.glyphs = move glyphs
+    g.rise = std.f64.clamp(capital, 0.5, 0.9)
+    g.fall = std.f64.clamp(fall, 0.1, 0.35)
+    g.count = count
+    g.long_places = long
+    if g.table("loca").len() < (count + 1) * (if long { 4 } else { 2 }) || g.glyphs.len() == 0 {
+        fail wrong
+    }
+    // the places of the outlines go up, or letters would be missing without a word
+    let last: u64 = 0
+    for i in 0..count + 1 {
+        let place = if long { be(g.table("loca"), 4 * i, 4) } else { 2 * be(g.table("loca"), 2 * i, 2) }
+        if place < last || place > g.table("glyf").len() {
+            fail wrong
+        }
+        last = place
+    }
+    g
+}
+
+priv fn GivenFont.outline(g: GivenFont, glyph: u64) -> [u8] from { g } {
+    let places = g.table("loca")
+    let all = g.table("glyf")
+    let from = if g.long_places { be(places, 4 * glyph, 4) } else { 2 * be(places, 2 * glyph, 2) }
+    let to = if g.long_places { be(places, 4 * glyph + 4, 4) } else { 2 * be(places, 2 * glyph + 2, 2) }
+    if from < to && to <= all.len() { all[from..to] } else { all[0..0] }
+}
+
+/// The font with the outlines of `used` alone; glyphs keep their numbers.
+priv fn GivenFont.part(g: GivenFont, used: Vec<bool>) -> Vec<u8> {
+    let stack: Vec<u64> = []
+    let wanted = used.clone()
+    for i in 0..wanted.len() {
+        if wanted[i] {
+            stack.push(i)
+        }
+    }
+    // glyphs made of others need those
+    while stack.try_pop() is .Some(glyph) {
+        let d = g.outline(glyph)
+        if d.len() < 10 || d[0] < 0x80 {
+            continue
+        }
+        let at: u64 = 10
+        while at + 4 <= d.len() {
+            let flags = be(d, at, 2)
+            let other = be(d, at + 2, 2)
+            if other < wanted.len() && !wanted[other] {
+                wanted[other] = true
+                stack.push(other)
+            }
+            at += 4 + (if flags & 1 != 0 { 4 } else { 2 }) + (if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 })
+            if flags & 0x20 == 0 {
+                break
+            }
+        }
+    }
+    let outlines: Vec<u8> = []
+    let places: Vec<u8> = []
+    for i in 0..g.count {
+        put_be32(mut places, outlines.len())
+        if wanted[i] {
+            outlines.push_bytes(g.outline(i))
+            while outlines.len() % 4 != 0 {
+                outlines.push(0)
+            }
+        }
+    }
+    put_be32(mut places, outlines.len())
+    let head = g.table("head").to_vec()
+    // places of four bytes; the sum over the whole file is not looked at in PDF
+    head[50] = 0
+    head[51] = 1
+    let names: Vec<str> = []
+    for name in ["cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"] {
+        if g.table(name).len() > 0 {
+            names.push(name.clone())
+        }
+    }
+    // six to nine tables: the largest power of two among them, and how far a search goes from there
+    let half: u64 = if names.len() >= 8 { 8 } else { 4 }
+    let out: Vec<u8> = [0, 1, 0, 0, 0, names.len().to_u8(), 0, (half * 16).to_u8(), 0, if half == 8 { 3 } else { 2 }, 0, ((names.len() - half) * 16).to_u8()]
+    let body: Vec<u8> = []
+    let start = 12 + 16 * names.len()
+    for name in names {
+        let t: Vec<u8> = if name == "glyf" { outlines.clone() } else if name == "loca" { places.clone() } else if name == "head" { head.clone() } else { g.table(name).to_vec() }
+        let size = t.len()
+        while t.len() % 4 != 0 {
+            t.push(0)
+        }
+        let sum: u64 = 0
+        for k in 0..t.len() / 4 {
+            sum = (sum + be(t.view_of(), 4 * k, 4)) & 0xffffffff
+        }
+        put(mut out, name)
+        put_be32(mut out, sum)
+        put_be32(mut out, start + body.len())
+        put_be32(mut out, size)
+        body.push_bytes(t.view_of())
+    }
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Writes the font as object `f.num`, with the characters that `f` has come to use.
+pub fn GivenFont.write(g: GivenFont, mut w: PdfWriter, f: ValueFont) {
+    let used: Vec<bool> = Vec.filled(g.count, false)
+    used[0] = true
+    let list: Vec<(u32, u32, f64)> = []
+    f.codes.for_each { c, k => list.push((k.0, c, k.1)) }
+    list.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    let widths: Vec<u8> = []
+    let map: Vec<u8> = []
+    put(mut map, "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo <</Registry (Adobe) /Ordering (UCS) /Supplement 0>> def /CMapName /Adobe-Identity-UCS def /CMapType 2 def\n1 begincodespacerange <0000> <FFFF> endcodespacerange\n")
+    let last: u32 = 0
+    let lines: Vec<Vec<u8>> = []
+    for one in list {
+        used[one.0.to_u64()] = true
+        if one.0 == last {
+            // two characters with one glyph: the first is the one that is read back
+            continue
+        }
+        last = one.0
+        put_int(mut widths, one.0.to_i64())
+        put(mut widths, "[")
+        put_length(mut widths, one.2 * 1000.0)
+        put(mut widths, "]")
+        let line: Vec<u8> = []
+        put_hex(mut line, [(one.0 >> 8).to_u8(), (one.0 & 255).to_u8()])
+        let units: Vec<u8> = []
+        if one.1 >= 0x10000 {
+            push_pair(mut units, 0xd800 + ((one.1 - 0x10000) >> 10))
+            push_pair(mut units, 0xdc00 + ((one.1 - 0x10000) & 0x3ff))
+        } else {
+            push_pair(mut units, one.1)
+        }
+        put_hex(mut line, units.view_of())
+        line.push('\n')
+        lines.push(line)
+    }
+    // at most a hundred stand together
+    for i in 0..lines.len() {
+        if i % 100 == 0 {
+            put(mut map, "${std.num.min(lines.len() - i, 100)} beginbfchar\n")
+        }
+        map.push_bytes(lines[i].view_of())
+        if i % 100 == 99 || i + 1 == lines.len() {
+            put(mut map, "endbfchar\n")
+        }
+    }
+    put(mut map, "endcmap CMapName currentdict /CMap defineresource pop end end")
+    let file = w.reserve()
+    let data = g.part(used)
+    w.add_stream(file, std.bytes.of_str("/Length1 ${data.len()}").view_of(), data.view_of())
+    let descriptor = w.reserve()
+    let body: Vec<u8> = []
+    put(mut body, "<</Type/FontDescriptor/FontName/PDFBLD+Given/Flags 4/ItalicAngle 0/StemV 80/FontBBox[-1000 -400 2000 1200]/Ascent")
+    put_length(mut body, g.rise * 1000.0)
+    put(mut body, "/CapHeight")
+    put_length(mut body, g.rise * 1000.0)
+    put(mut body, "/Descent")
+    put_length(mut body, 0.0 - g.fall * 1000.0)
+    put(mut body, "/FontFile2")
+    put_ref(mut body, file)
+    put(mut body, ">>")
+    w.add(descriptor, body.view_of())
+    let codes = w.reserve()
+    w.add_stream(codes, [], map.view_of())
+    body.clear()
+    put(mut body, "<</Type/Font/Subtype/Type0/BaseFont/PDFBLD+Given/Encoding/Identity-H/ToUnicode")
+    put_ref(mut body, codes)
+    put(mut body, "/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/PDFBLD+Given/CIDToGIDMap/Identity/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 1000/W[")
+    body.push_bytes(widths.view_of())
+    put(mut body, "]/FontDescriptor")
+    put_ref(mut body, descriptor)
+    put(mut body, ">>]>>")
+    w.add(f.num, body.view_of())
+}

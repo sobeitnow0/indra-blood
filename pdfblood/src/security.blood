@@ -1,0 +1,367 @@
+// The standard security handler (ISO 32000-2 §7.6), for opening only.
+namespace pdfblood
+
+pub const CIPHER_IDENTITY: u8 = 0
+pub const CIPHER_RC4: u8 = 1
+pub const CIPHER_AES128: u8 = 2
+pub const CIPHER_AES256: u8 = 3
+
+/// The entries of the encryption dictionary, as read from the file.
+pub struct EncryptParams {
+    filter_is_standard: bool = false
+    v: i64 = 0
+    r: i64 = 0
+    length: Option<i64> = Option.None
+    p: i64 = 0
+    o: Vec<u8> = []
+    u: Vec<u8> = []
+    oe: Vec<u8> = []
+    ue: Vec<u8> = []
+    stream_cipher: u8 = 0
+    string_cipher: u8 = 0
+    /// The crypt filters named are usable and the same for streams and strings.
+    filters_ok: bool = true
+    encrypt_metadata: bool = true
+    id0: Vec<u8> = []
+}
+
+/// What it takes to decrypt the strings and streams of an opened document.
+pub struct Security {
+    cipher: u8
+    revision: i64
+    key: Vec<u8>
+    tables: AesTables
+}
+
+pub const PASSWORD_PADDING: [u8; 32] = b"\x28\xbf\x4e\x5e\x4e\x75\x8a\x41\x64\x00\x4e\x56\xff\xfa\x01\x08\x2e\x2e\x00\xb6\xd0\x68\x3e\x80\x2f\x0c\xa9\xfe\x64\x53\x69\x7a"
+
+priv fn unsupported() -> PdfError {
+    PdfError.new(.Encrypted, "unsupported encryption scheme")
+}
+
+/// Checks the dictionary and derives the file key from the password (empty when none was given).
+pub fn open_security(params: EncryptParams, password: Option<Vec<u8>>) -> Security fails { PdfError } {
+    if !params.filter_is_standard {
+        fail unsupported()
+    }
+    let v = params.v
+    let r = params.r
+    let known = (((v == 1 || v == 2) && (r == 2 || r == 3)) || (v == 4 && r == 4) || (v == 5 && (r == 5 || r == 6)))
+    if !known || !params.filters_ok {
+        fail unsupported()
+    }
+    let key_bytes: u64 = 32
+    if v == 1 || v == 2 {
+        let bits = params.length ?? 40
+        if r >= 3 && bits < 40 {
+            fail PdfError.new(.InvalidPdf, "the encryption key length is invalid")
+        }
+        let bits = if r == 2 { 40 } else if bits > 128 { 128 } else { bits }
+        key_bytes = (bits / 8).to_u64()
+    } else if v == 4 {
+        if params.length is .Some(bits) {
+            if bits < 40 {
+                fail PdfError.new(.InvalidPdf, "the encryption key length is invalid")
+            }
+        }
+        key_bytes = 16
+    }
+    let cipher = if v == 1 || v == 2 { CIPHER_RC4 } else { params.stream_cipher }
+    if v == 5 && cipher != CIPHER_AES256 && cipher != CIPHER_IDENTITY {
+        fail unsupported()
+    }
+    if v == 4 && cipher == CIPHER_AES256 {
+        fail unsupported()
+    }
+    if params.o.len() < 32 || params.u.len() < 32 || (v == 5 && (params.o.len() < 48 || params.u.len() < 48 || params.oe.len() < 32 || params.ue.len() < 32)) {
+        fail PdfError.new(.InvalidPdf, "the encryption dictionary is incomplete")
+    }
+    let tables = AesTables.new()
+    let given = password is .Some(_)
+    let empty: Vec<u8> = []
+    let raw: [u8] = match password {
+        .Some(p) => p.view_of()
+        .None => empty.view_of()
+    }
+    let key: Option<Vec<u8>> = .None
+    if v == 5 {
+        let candidates: Vec<Vec<u8>> = []
+        if saslprep(raw) is .Some(prepared) {
+            candidates.push(move prepared)
+        }
+        candidates.push(raw.to_vec())
+        for c in candidates {
+            let n = if c.len() > 127 { 127 } else { c.len() }
+            key = unlock_v5(tables, params, c.view_of()[0..n])
+            if key is .Some(_) {
+                break
+            }
+        }
+    } else {
+        for c in password_candidates(raw) {
+            key = unlock_user(params, c.view_of(), key_bytes)
+            if key is .None {
+                key = unlock_owner(params, c.view_of(), key_bytes)
+            }
+            if key is .Some(_) {
+                break
+            }
+        }
+    }
+    match move key {
+        .Some(k) => Security { cipher, revision: r, key: k, tables }
+        .None => fail PdfError.new(.Encrypted, if given { "the password in PDFBLOOD_PASSWORD does not open the document" } else { "the document needs a password (set PDFBLOOD_PASSWORD)" })
+    }
+}
+
+/// The encodings to try for a password of revisions 2 to 4: Latin-1, PDFDocEncoding, as given.
+priv fn password_candidates(raw: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if raw.len() > 0 {
+        if (try std.text.from_utf8_slice(raw)) is .Ok(text) {
+            let latin: Vec<u8> = []
+            let doc: Vec<u8> = []
+            let latin_ok = true
+            let doc_ok = true
+            for c in text.chars() {
+                let c: u32 = c
+                if c <= 255 {
+                    latin.push(c.to_u8())
+                } else {
+                    latin_ok = false
+                }
+                let found = for b in 0u64..256 {
+                    if base_code_point(3, b) == c {
+                        doc.push(b.to_u8())
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    doc_ok = false
+                }
+            }
+            if latin_ok {
+                out.push(move latin)
+            }
+            if doc_ok {
+                out.push(move doc)
+            }
+        }
+    }
+    out.push(raw.to_vec())
+    out
+}
+
+priv fn padded(password: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..password.len() {
+        if i >= 32 {
+            break
+        }
+        out.push(password[i])
+    }
+    loop (i: u64 = 0) {
+        if out.len() >= 32 {
+            break
+        }
+        out.push(PASSWORD_PADDING[i])
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn push_all(mut out: Vec<u8>, data: [u8]) {
+    for b in data {
+        out.push(b)
+    }
+}
+
+/// Algorithm 2: the file key from a user password.
+priv fn file_key(params: EncryptParams, password: [u8], key_bytes: u64) -> Vec<u8> {
+    let input = padded(password)
+    push_all(mut input, params.o.view_of()[0..32])
+    let p = params.p.to_u64()
+    for i in 0u64..4 {
+        input.push(((p >> (8 * i)) & 255).to_u8())
+    }
+    push_all(mut input, params.id0.view_of())
+    if params.r >= 4 && !params.encrypt_metadata {
+        for _ in 0..4 {
+            input.push(255)
+        }
+    }
+    let digest = std.crypto.md5(input.view_of())
+    if params.r >= 3 {
+        for _ in 0..50 {
+            let next = std.crypto.md5(digest[0..key_bytes])
+            digest = next
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(key_bytes)
+    push_all(mut out, digest[0..key_bytes])
+    out
+}
+
+priv fn xor_key(key: [u8], value: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(key.len())
+    for b in key {
+        out.push(b ^ value)
+    }
+    out
+}
+
+/// Algorithms 4 to 6: whether `password` is the user password; the file key if so.
+priv fn unlock_user(params: EncryptParams, password: [u8], key_bytes: u64) -> Option<Vec<u8>> {
+    let key = file_key(params, password, key_bytes)
+    if params.r == 2 {
+        let check: Vec<u8> = []
+        rc4(key.view_of(), PASSWORD_PADDING[0..], mut check)
+        if std.bytes.eq(check.view_of(), params.u.view_of()[0..32]) {
+            return .Some(move key)
+        }
+        return .None
+    }
+    let input: Vec<u8> = Vec.with_capacity(64)
+    push_all(mut input, PASSWORD_PADDING[0..])
+    push_all(mut input, params.id0.view_of())
+    let digest = std.crypto.md5(input.view_of())
+    let data: Vec<u8> = digest[0..].to_vec()
+    for i in 0u64..20 {
+        let next: Vec<u8> = []
+        rc4(xor_key(key.view_of(), i.to_u8()).view_of(), data.view_of(), mut next)
+        data = next
+    }
+    if std.bytes.eq(data.view_of(), params.u.view_of()[0..16]) {
+        .Some(move key)
+    } else {
+        .None
+    }
+}
+
+/// Algorithms 3 and 7: recovers the user password with the owner password.
+priv fn unlock_owner(params: EncryptParams, password: [u8], key_bytes: u64) -> Option<Vec<u8>> {
+    let digest = std.crypto.md5(padded(password).view_of())
+    if params.r >= 3 {
+        for _ in 0..50 {
+            let next = std.crypto.md5(digest[0..])
+            digest = next
+        }
+    }
+    let key: [u8] = digest[0..key_bytes]
+    let data: Vec<u8> = params.o.view_of()[0..32].to_vec()
+    if params.r == 2 {
+        let next: Vec<u8> = []
+        rc4(key, data.view_of(), mut next)
+        data = next
+    } else {
+        for i in 0u64..20 {
+            let next: Vec<u8> = []
+            rc4(xor_key(key, (19 - i).to_u8()).view_of(), data.view_of(), mut next)
+            data = next
+        }
+    }
+    unlock_user(params, data.view_of(), key_bytes)
+}
+
+/// The hash of revisions 5 and 6 (algorithm 2.B).
+priv fn password_hash(tables: AesTables, revision: i64, password: [u8], salt: [u8], extra: [u8]) -> Vec<u8> {
+    let input: Vec<u8> = []
+    push_all(mut input, password)
+    push_all(mut input, salt)
+    push_all(mut input, extra)
+    let first = std.crypto.sha256(input.view_of())
+    let k: Vec<u8> = first[0..].to_vec()
+    if revision < 6 {
+        return k
+    }
+    loop (round: u64 = 0) {
+        let block: Vec<u8> = []
+        push_all(mut block, password)
+        push_all(mut block, k.view_of())
+        push_all(mut block, extra)
+        let repeated: Vec<u8> = Vec.with_capacity(block.len() * 64)
+        for _ in 0..64 {
+            push_all(mut repeated, block.view_of())
+        }
+        let encrypted: Vec<u8> = Vec.with_capacity(repeated.len())
+        aes_cbc_encrypt(tables, k.view_of()[0..16], k.view_of()[16..32], repeated.view_of(), mut encrypted)
+        let total: u64 = 0
+        for i in 0u64..16 {
+            total += encrypted[i].to_u64()
+        }
+        let remainder = total % 3
+        let next: Vec<u8> = []
+        if remainder == 0 {
+            let h = std.crypto.sha256(encrypted.view_of())
+            push_all(mut next, h[0..])
+        } else if remainder == 1 {
+            let h = std.crypto.sha384(encrypted.view_of())
+            push_all(mut next, h[0..])
+        } else {
+            let h = std.crypto.sha512(encrypted.view_of())
+            push_all(mut next, h[0..])
+        }
+        k = next
+        let number = round + 1
+        if number >= 64 && encrypted[encrypted.len() - 1].to_u64() + 32 <= number {
+            break
+        }
+        continue(number)
+    }
+    k.truncate(32)
+    k
+}
+
+priv fn unlock_v5(tables: AesTables, params: EncryptParams, password: [u8]) -> Option<Vec<u8>> {
+    let o = params.o.view_of()[0..48]
+    let u = params.u.view_of()[0..48]
+    let none: Vec<u8> = []
+    let zero: [u8; 16] = [0u8; 16]
+    let user = password_hash(tables, params.r, password, u[32..40], none.view_of())
+    if std.bytes.eq(user.view_of(), u[0..32]) {
+        let k = password_hash(tables, params.r, password, u[40..48], none.view_of())
+        let out: Vec<u8> = []
+        aes_cbc_decrypt(tables, k.view_of(), zero[0..], params.ue.view_of()[0..32], mut out)
+        return .Some(move out)
+    }
+    let owner = password_hash(tables, params.r, password, o[32..40], u)
+    if std.bytes.eq(owner.view_of(), o[0..32]) {
+        let k = password_hash(tables, params.r, password, o[40..48], u)
+        let out: Vec<u8> = []
+        aes_cbc_decrypt(tables, k.view_of(), zero[0..], params.oe.view_of()[0..32], mut out)
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Decrypts one string or stream of object `num gen`, appending to `out`.
+pub fn Security.decrypt(s: Security, cipher: u8, num: u32, gen: u32, data: [u8], mut out: Vec<u8>) {
+    if cipher == CIPHER_IDENTITY {
+        for b in data {
+            out.push(b)
+        }
+        return
+    }
+    if cipher == CIPHER_AES256 {
+        aes_pdf_decrypt(s.tables, s.key.view_of(), data, mut out)
+        return
+    }
+    let input: Vec<u8> = s.key.view_of().to_vec()
+    input.push((num & 255).to_u8())
+    input.push(((num >> 8) & 255).to_u8())
+    input.push(((num >> 16) & 255).to_u8())
+    input.push((gen & 255).to_u8())
+    input.push(((gen >> 8) & 255).to_u8())
+    if cipher == CIPHER_AES128 {
+        push_all(mut input, b"sAlT")
+    }
+    let digest = std.crypto.md5(input.view_of())
+    let n = if s.key.len() + 5 > 16 { 16 } else { s.key.len() + 5 }
+    if cipher == CIPHER_RC4 {
+        rc4(digest[0..n], data, mut out)
+    } else {
+        aes_pdf_decrypt(s.tables, digest[0..n], data, mut out)
+    }
+}

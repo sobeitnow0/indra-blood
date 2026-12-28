@@ -1,0 +1,305 @@
+// The layers of a document (optional content, ISO 32000 §8.11) in a file put together from others: which there are, which
+// show, how they are listed, and when they are printed.
+namespace pdfblood
+
+/// Entries of the lists of layers that are read, and how deep they may be nested.
+const MOST_LAYER_ENTRIES: u64 = 1_000_000
+const MOST_LAYER_DEPTH: u64 = 100
+
+pub struct LayerParts {
+    /// References to the layers, and what the lists of the configuration hold, each without its brackets.
+    all: Vec<u8> = []
+    order: Vec<u8> = []
+    off: Vec<u8> = []
+    locked: Vec<u8> = []
+    radio: Vec<u8> = []
+    usage: Vec<u8> = []
+    /// What else the first configuration says of all layers.
+    general: Vec<u8> = []
+    has_general: bool = false
+}
+
+const ENTRY_LAYER: u8 = 0
+const ENTRY_LIST: u8 = 1
+const ENTRY_USAGE: u8 = 2
+
+/// An entry of one of the nested lists: a layer, a list, or a dictionary with a list.
+@derive(Copy)
+priv struct LayerEntry {
+    kind: u8
+    /// The entry it stands in; the first three are the lists themselves.
+    parent: u32
+    /// The number of a layer; for a list its title, for a dictionary itself, as handles.
+    what: u32
+    /// The layer right before a list, to which that belongs then.
+    owner: u32 = 0
+}
+
+/// Where the layers of a document stand in its lists, so that what belongs to some of them can be found.
+pub struct LayerIndex {
+    /// Each layer with its place among all.
+    places: Map<u32, u32> = []
+    off: Map<u32, bool> = []
+    locked: Map<u32, bool> = []
+    /// The lists `/Order`, `/RBGroups` and `/AS` with all that is in them, each entry before those in it.
+    entries: Vec<LayerEntry> = []
+    /// By layer, the last entry that is this layer, and by entry the one before it, from 1.
+    last: Map<u32, u32> = []
+    before: Vec<u32> = []
+}
+
+/// Adds the layers of a document: all of them, or those that the pages use.
+pub fn Assembly.add_layers(mut a: Assembly, mut s: Source, whole: bool) {
+    let properties = s.doc.get(s.doc.catalog(), "OCProperties")
+    if s.doc.objs.array_len(s.doc.get(properties, "OCGs")) == 0 {
+        return
+    }
+    let config = s.doc.get(properties, "D")
+    if s.layers is .None {
+        let index = LayerIndex {}
+        s.read_flags(properties, config, mut index)
+        s.layers = .Some(index)
+    }
+    let index = std.mem.replace(mut s.layers, .None) ?? LayerIndex {}
+    if !whole && index.entries.len() == 0 {
+        s.read_lists(config, mut index)
+    }
+    let here = if whole { index.places.keys_view().to_vec() } else { s.c.copied_of(index.places) }
+    if here.len() > 0 {
+        a.dropped.layer_settings = a.dropped.layer_settings || s.doc.objs.array_len(s.doc.get(properties, "Configs")) > 0
+        if !a.layers.has_general {
+            a.layers.has_general = true
+            for key in ["Intent", "ListMode"] {
+                let value = s.doc.objs.lookup(config, key)
+                if !s.doc.objs.is_null(s.doc.resolve(value)) {
+                    put_key(mut a.layers.general, key)
+                    s.c.value(mut a.w, mut s.doc, value, mut a.layers.general)
+                }
+            }
+        }
+    }
+    let before = a.layers.all.len()
+    for num in here {
+        let new = s.c.reference(mut a.w, num)
+        if new == 0 {
+            continue
+        }
+        put_ref(mut a.layers.all, new)
+        if index.off.contains(num) {
+            put_ref(mut a.layers.off, new)
+        }
+        if index.locked.contains(num) {
+            put_ref(mut a.layers.locked, new)
+        }
+    }
+    if a.layers.all.len() == before {
+        // lists of layers that are not there say nothing
+    } else if whole {
+        add_items(mut a.w, mut s, config, "Order", mut a.layers.order)
+        add_items(mut a.w, mut s, config, "RBGroups", mut a.layers.radio)
+        add_items(mut a.w, mut s, config, "AS", mut a.layers.usage)
+    } else if here.len() > 0 {
+        a.add_entries(mut s, index, here)
+    }
+    s.layers = .Some(index)
+}
+
+/// Notes which objects are layers, once.
+pub fn Source.mark_layers(mut s: Source) {
+    if s.layers_marked {
+        return
+    }
+    s.layers_marked = true
+    let groups = s.doc.get(s.doc.get(s.doc.catalog(), "OCProperties"), "OCGs")
+    let scanned = s.doc.scanned
+    let mark = s.doc.pass_by()
+    for i in 0..s.doc.objs.array_len(groups) {
+        let one = s.doc.objs.item(groups, i)
+        let node = s.doc.objs.node(one)
+        if node.kind == .Ref && s.doc.objs.is_name(s.doc.get(s.doc.resolve(one), "Type"), "OCG") {
+            s.c.mark(node.a, ROLE_LAYER)
+        }
+    }
+    s.doc.let_go(mark, scanned)
+}
+
+/// Reads which layers there are, and which of them are hidden or locked.
+priv fn Source.read_flags(mut s: Source, properties: u32, config: u32, mut index: LayerIndex) {
+    let groups = s.doc.get(properties, "OCGs")
+    let hidden = s.doc.objs.is_name(s.doc.get(config, "BaseState"), "OFF")
+    for i in 0..s.doc.objs.array_len(groups) {
+        let node = s.doc.objs.node(s.doc.objs.item(groups, i))
+        if node.kind == .Ref && node.a.to_u64() < s.c.numbers.len() && !index.places.contains(node.a) {
+            index.places.insert(node.a, i.to_u32())
+            if hidden {
+                index.off.insert(node.a, true)
+            }
+        }
+    }
+    let changed = s.doc.get(config, if hidden { "ON" } else { "OFF" })
+    for i in 0..s.doc.objs.array_len(changed) {
+        let num = s.doc.objs.node(s.doc.objs.item(changed, i)).a
+        if hidden {
+            index.off.remove(num)
+        } else {
+            index.off.insert(num, true)
+        }
+    }
+    let locked = s.doc.get(config, "Locked")
+    for i in 0..s.doc.objs.array_len(locked) {
+        index.locked.insert(s.doc.objs.node(s.doc.objs.item(locked, i)).a, true)
+    }
+}
+
+priv fn LayerIndex.add(mut x: LayerIndex, e: LayerEntry) {
+    x.entries.push(e)
+    let before: u32 = 0
+    if e.kind == ENTRY_LAYER {
+        before = x.last.lookup(e.what) ?? 0
+        x.last.insert(e.what, x.entries.len().to_u32())
+    }
+    x.before.push(before)
+}
+
+/// Reads the nested lists of layers.
+priv fn Source.read_lists(mut s: Source, config: u32, mut index: LayerIndex) {
+    // one list can stand in many places; a file has no more entries than it has room for
+    let most = std.num.min(MOST_LAYER_ENTRIES, s.doc.data.len() + 10_000)
+    // what is still to be read: an entry, the one it stands in, the layer right before it, and how deep it is
+    let stack: Vec<(u32, u32, u32, u64)> = []
+    for i in 0u32..3 {
+        index.add(LayerEntry { kind: ENTRY_LIST, parent: i, what: 0 })
+    }
+    for list in 0u64..3 {
+        let from = s.doc.get(config, if list == 0 { "Order" } else if list == 1 { "RBGroups" } else { "AS" })
+        s.push_entries(from, list.to_u32(), 1, mut stack)
+        while (try stack.pop()).ok() is .Some(next) {
+            if index.entries.len() > most || next.3 > MOST_LAYER_DEPTH {
+                s.doc.limit_hits += 1
+                return
+            }
+            let node = s.doc.objs.node(next.0)
+            if node.kind == .Ref && index.places.contains(node.a) {
+                index.add(LayerEntry { kind: ENTRY_LAYER, parent: next.1, what: node.a })
+                continue
+            }
+            let value = s.doc.resolve(next.0)
+            let here = index.entries.len().to_u32()
+            if s.doc.objs.kind(value) == .Array {
+                let first = s.doc.item(value, 0)
+                index.add(LayerEntry { kind: ENTRY_LIST, parent: next.1, what: if s.doc.objs.kind(first) == .Text { first } else { 0 }, owner: next.2 })
+                s.push_entries(value, here, next.3 + 1, mut stack)
+            } else if list == 2 && s.doc.objs.kind(value) == .Dict {
+                index.add(LayerEntry { kind: ENTRY_USAGE, parent: next.1, what: value })
+                s.push_entries(s.doc.get(value, "OCGs"), here, next.3 + 1, mut stack)
+            }
+        }
+    }
+}
+
+/// Puts what stands in a list on the stack, the first on top.
+priv fn Source.push_entries(mut s: Source, list: u32, parent: u32, depth: u64, mut stack: Vec<(u32, u32, u32, u64)>) {
+    let i = s.doc.objs.array_len(list)
+    if stack.len() + i > MOST_LAYER_ENTRIES {
+        s.doc.limit_hits += 1
+        return
+    }
+    while i > 0 {
+        i -= 1
+        let node = s.doc.objs.node(if i == 0 { 0 } else { s.doc.objs.item(list, i - 1) })
+        stack.push((s.doc.objs.item(list, i), parent, if node.kind == .Ref { node.a } else { 0 }, depth))
+    }
+}
+
+/// Writes the entries of some layers in the nested lists, with those that they stand in and nothing else.
+priv fn Assembly.add_entries(mut a: Assembly, mut s: Source, index: LayerIndex, here: Vec<u32>) {
+    let kept: Map<u32, bool> = []
+    let marked: Map<u32, bool> = []
+    let list: Vec<u32> = []
+    for num in here {
+        kept.insert(num, true)
+        let entry = index.last.lookup(num) ?? 0
+        while entry != 0 {
+            let at = entry - 1
+            while at > 2 && !marked.contains(at) {
+                marked.insert(at, true)
+                list.push(at)
+                at = index.entries[at.to_u64()].parent
+            }
+            entry = index.before[entry.to_u64() - 1]
+        }
+    }
+    let out: Vec<u8> = []
+    let titles: Map<u32, Vec<u8>> = []
+    // the entries that are open, with what closes each
+    let open: Vec<(u32, str)> = [(0, "")]
+    let order = sorted_order(list.len(), { x, y => list[x] > list[y] })
+    for k in 0..order.len() + 1 {
+        let at = if k < order.len() { list[order[k]] } else { 0 }
+        let e = if k < order.len() { index.entries[at.to_u64()] } else { LayerEntry { kind: ENTRY_LIST, parent: 0xffffffff, what: 0 } }
+        while open.len() > 0 && open[open.len() - 1].0 != e.parent {
+            let last = open[open.len() - 1].0
+            put(mut out, open[open.len() - 1].1)
+            open.truncate(open.len() - 1)
+            if open.len() == 0 {
+                // one of the three lists is complete
+                if last == 0 {
+                    put_value(mut a.layers.order, out.view_of())
+                } else if last == 1 {
+                    put_value(mut a.layers.radio, out.view_of())
+                } else {
+                    put_value(mut a.layers.usage, out.view_of())
+                }
+                out.clear()
+                if last < 2 {
+                    open.push((last + 1, ""))
+                }
+            }
+        }
+        if k == order.len() {
+            break
+        }
+        if e.kind == ENTRY_LAYER {
+            put_ref(mut out, s.c.reference(mut a.w, e.what))
+        } else if e.kind == ENTRY_USAGE {
+            put(mut out, "<<")
+            s.c.role = ROLE_LAYER
+            s.c.entries(mut a.w, mut s.doc, e.what, 0, "OCGs", mut out)
+            put(mut out, "/OCGs[")
+            open.push((at, "]>>"))
+        } else if e.owner != 0 && index.places.contains(e.owner) && !kept.contains(e.owner) {
+            // it would be taken to belong to another layer now
+            open.push((at, ""))
+        } else {
+            out.push('[')
+            if e.what != 0 {
+                let title: Vec<u8> = []
+                put_string(mut title, s.doc.objs.bytes(e.what))
+                if title.len() > SMALL_VALUE {
+                    if !titles.contains(e.what) {
+                        titles.insert(e.what, a.w.once(title))
+                    }
+                    title = titles.lookup(e.what) ?? []
+                }
+                put_value(mut out, title.view_of())
+            }
+            open.push((at, "]"))
+        }
+    }
+}
+
+pub fn LayerParts.write(l: LayerParts, mut catalog: Vec<u8>) {
+    if l.all.len() == 0 {
+        return
+    }
+    put(mut catalog, "/OCProperties<</OCGs[")
+    put_value(mut catalog, l.all.view_of())
+    put(mut catalog, "]/D<<")
+    put_value(mut catalog, l.general.view_of())
+    put_list(mut catalog, "Order", l.order)
+    put_list(mut catalog, "OFF", l.off)
+    put_list(mut catalog, "Locked", l.locked)
+    put_list(mut catalog, "RBGroups", l.radio)
+    put_list(mut catalog, "AS", l.usage)
+    put(mut catalog, ">>>>")
+}

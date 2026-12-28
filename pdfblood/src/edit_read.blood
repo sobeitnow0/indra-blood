@@ -1,0 +1,144 @@
+// Reading a large file for editing without holding its pictures. Most of a scan is images that are compressed already and are
+// copied as they are. Their data is left out when the file is read and goes from the one file to the other later, so the
+// memory in use does not grow with them.
+//
+// What is left out reads as zeros. Whatever would need it after all (`Document.gap_hits`) has the file read again whole.
+namespace pdfblood
+
+/// Files from this size on are read this way; below it is not worth the trouble.
+const LEAST_SPARSE: u64 = 4_194_304
+/// What is read first behind an image: the next one is often close.
+const FIRST_STEP: u64 = 8192
+/// How much is read at a time at most, and how much data of an image has to be there to leave it out.
+const READ_STEP: u64 = 262_144
+const LEAST_GAP: u64 = 524_288
+/// This much of the data is read at either end, for whoever looks at how it begins and ends.
+const GAP_EDGE: u64 = 4096
+/// The dictionary of an image is looked for in so many bytes before its data.
+const MOST_IMAGE_DICT: u64 = 2048
+
+/// A file whose bytes were not all read, to get them from later.
+pub struct FarFile {
+    path: std.path.OsPath
+    stat: std.sys.Stat
+}
+
+/// What reading a file sparsely gave. `far` is none when all of it is there.
+pub struct SparseBytes {
+    data: Vec<u8>
+    /// Where bytes are missing: start and length.
+    gaps: Vec<(u64, u64)>
+    far: Option<FarFile>
+}
+
+/// Reads a regular file without the insides of its large images. None when it is small or anything is unusual about it.
+pub fn read_sparsely(path: std.path.OsPath) -> Option<SparseBytes> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open_os(reachable(path), .Read)
+    match move opened {
+        .Ok(fd) => {
+            let found = try std.sys.Fs.stat_fd(fd)
+            let out: Option<SparseBytes> = .None
+            if found is .Ok(s) && s.kind is .File && s.len >= LEAST_SPARSE && s.len <= MAX_FILE {
+                // fresh pages of zeros take no memory until something is written into them
+                let data: Vec<u8> = Vec.filled(s.len, 0u8)
+                let gaps: Vec<(u64, u64)> = []
+                if (try fill_sparsely(fd, mut data, mut gaps)) is .Ok(true) {
+                    let far: Option<FarFile> = if gaps.len() > 0 { .Some(FarFile { path: path.clone(), stat: s }) } else { .None }
+                    out = .Some(SparseBytes { data, gaps, far })
+                }
+            }
+            let closed = try std.sys.Fs.close(move fd)
+            if closed is .Err(_) { .None } else { out }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Reads into `data`, which has the size of the file; false when the file ends early.
+priv fn fill_sparsely(fd: std.os.Fd, mut data: Vec<u8>, mut gaps: Vec<(u64, u64)>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = data.len()
+    let part = std.bytes.Bytes.with_capacity(READ_STEP)
+    let step = FIRST_STEP
+    let at: u64 = 0
+    while at < size {
+        part.clear()
+        let n = std.sys.Fs.read_at(fd, at, std.num.min(step, size - at), mut part)?
+        if n == 0 {
+            return false
+        }
+        data.copy_from_slice(at, part.view_of(), 0, n)
+        let end = at + n
+        step = std.num.min(2 * step, READ_STEP)
+        // an image that begins here and reaches beyond what is read
+        let from = if at > 6 { at - 6 } else { 0 }
+        loop (i: u64 = from) {
+            let word = std.bytes.find(data.view_of(), i, end, b"stream")
+            if word >= end {
+                break
+            }
+            if image_data(data.view_of(), word, end) is .Some(found) {
+                let stop = found.0 + found.1
+                if stop > end + LEAST_GAP && stop <= size && ends_there(fd, stop)? {
+                    let next = stop - GAP_EDGE
+                    gaps.push((end, next - end))
+                    end = next
+                    step = FIRST_STEP
+                    break
+                }
+            }
+            continue(word + 6)
+        }
+        at = end
+    }
+    true
+}
+
+/// Whether `endstream` stands at `at` in the file.
+priv fn ends_there(fd: std.os.Fd, at: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, 32, mut part)?
+    leads_to(part.view_of(), 0, "endstream")
+}
+
+priv fn has_word(d: [u8], word: [u8]) -> bool {
+    std.bytes.find(d, 0, d.len(), word) < d.len()
+}
+
+/// Start and length of the data behind the word `stream` at `word`, when it is that of an image that is copied as it is.
+priv fn image_data(d: [u8], word: u64, end: u64) -> Option<(u64, u64)> {
+    let first = if word > MOST_IMAGE_DICT { word - MOST_IMAGE_DICT } else { 0 }
+    let dict: [u8] = d[first..word]
+    // back to where the object begins
+    let begin = loop (i: u64 = 0, last: u64 = dict.len()) {
+        let found = std.bytes.find(dict, i, dict.len(), b" obj")
+        if found >= dict.len() {
+            break last
+        }
+        continue(found + 4, found + 4)
+    }
+    let dict: [u8] = dict[begin..]
+    if !has_word(dict, b"/Image") || !(has_word(dict, b"DCTDecode") || has_word(dict, b"JPXDecode") || has_word(dict, b"FlateDecode") || has_word(dict, b"CCITTFaxDecode") || has_word(dict, b"JBIG2Decode")) {
+        return .None
+    }
+    if has_word(dict, b"ASCII") || has_word(dict, b"LZW") || has_word(dict, b"RunLength") || has_word(dict, b"Crypt") {
+        return .None
+    }
+    let at = std.bytes.find(dict, 0, dict.len(), b"/Length ")
+    if at >= dict.len() {
+        return .None
+    }
+    let length = read_number(dict, at + 8)
+    let after = skip_space(dict, length.end)
+    // a reference to the length, `12 0 R`, is not followed here
+    if !length.ok || length.real || length.int <= 0 || (after < dict.len() && is_digit(dict[after])) {
+        return .None
+    }
+    let start = word + 6
+    if start < end && d[start] == 13 {
+        start += 1
+    }
+    if start < end && d[start] == 10 {
+        start += 1
+    }
+    .Some((start, length.int.to_u64()))
+}

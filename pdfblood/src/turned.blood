@@ -1,0 +1,319 @@
+// Pages whose text runs up, down or upside down, such as wide tables printed sideways: turned so
+// that everything after can take the text as upright.
+namespace pdfblood
+
+/// The way most of the page's text runs, as `Char.direction`: 0 is across.
+pub fn main_turn(page: PageContent) -> u8 {
+    let letters: [u64; 5] = [0u64, 0, 0, 0, 0]
+    for c in page.chars {
+        letters[std.num.min(c.direction, 4).to_u64()] += 1
+    }
+    for d in 1u64..4 {
+        // a drawing can have as many labels one way as the other; a turned page is nearly all one way
+        if letters[d] * 5 > page.chars.len() * 4 {
+            return d.to_u8()
+        }
+    }
+    0
+}
+
+/// A box as it lies on the page once text that runs in direction `turn` reads across.
+priv fn turned_box(b: Box4, turn: u8, width: f64, height: f64) -> Box4 {
+    if turn == 1 {
+        Box4 { x0: height - b.y1, y0: b.x0, x1: height - b.y0, y1: b.x1 }
+    } else if turn == 3 {
+        Box4 { x0: b.y0, y0: width - b.x1, x1: b.y1, y1: width - b.x0 }
+    } else {
+        Box4 { x0: width - b.x1, y0: height - b.y1, x1: width - b.x0, y1: height - b.y0 }
+    }
+}
+
+/// The page with its text upright.
+pub fn turn_page(mut page: PageContent, turn: u8) {
+    let width = page.geometry.width
+    let height = page.geometry.height
+    let across = turn != 2
+    for i in 0..page.chars.len() {
+        let c = page.chars[i]
+        let b = turned_box(Box4 { x0: c.x0, y0: c.top, x1: c.x1, y1: c.bottom }, turn, width, height)
+        c.x0 = b.x0
+        c.x1 = b.x1
+        c.top = b.y0
+        c.bottom = b.y1
+        c.base = if turn == 1 { c.base } else if turn == 3 { width - c.base } else { height - c.base }
+        if across {
+            // the size was measured down the page, along the line
+            c.size = c.bottom - c.top
+        }
+        if c.direction < 4 {
+            c.direction = (c.direction + 4 - turn) % 4
+            c.upright = c.direction == 0 || c.direction == 2
+        }
+        page.chars[i] = c
+    }
+    for i in 0..page.shapes.len() {
+        let s = page.shapes[i]
+        let b = turned_box(Box4 { x0: s.x0, y0: s.top, x1: s.x1, y1: s.bottom }, turn, width, height)
+        s.x0 = b.x0
+        s.x1 = b.x1
+        s.top = b.y0
+        s.bottom = b.y1
+        if across {
+            s.height = s.bottom - s.top
+        }
+        page.shapes[i] = s
+    }
+    for i in 0..page.points.len() {
+        let p = page.points[i]
+        let b = turned_box(Box4 { x0: p.x, y0: p.y, x1: p.x, y1: p.y }, turn, width, height)
+        page.points[i] = Point { x: b.x0, y: b.y0 }
+    }
+    for i in 0..page.images.len() {
+        page.images[i].area = turned_box(page.images[i].area, turn, width, height)
+    }
+    if page.visible is .Some(v) {
+        page.visible = .Some(turned_box(v, turn, width, height))
+    }
+    // what lies outside this box is taken as unseen
+    page.geometry.box = turned_box(page.geometry.box, turn, width, height)
+    if across {
+        page.geometry.width = height
+        page.geometry.height = width
+    }
+}
+
+// ---- Writing that runs down the page ----
+
+/// Text set across the page.
+pub const RUNS_ACROSS: u8 = 0
+/// Text set down the page, one character under the other, as Japanese and Chinese can be.
+pub const RUNS_DOWN: u8 = 1
+/// Down the page too, and beside the character before it, as the two figures of `15` are.
+pub const RUNS_BESIDE: u8 = 2
+
+/// An ideograph, kana or a full-width form.
+pub fn is_cjk_lead(t: [u8]) -> bool {
+    t.len() >= 3 && (t[0] >= 0xe3 && t[0] <= 0xe9 || t[0] == 0xef && t[1] >= 0xbc && t[1] <= 0xbe)
+}
+
+priv fn letter_text(page: PageContent, c: Char) -> [u8] {
+    page.text.view_of()[c.at.to_u64()..c.at.to_u64() + c.len.to_u64()]
+}
+
+priv fn is_blank_text(t: [u8]) -> bool {
+    for b in t {
+        if b != ' ' && b != '\n' && b != '\t' && b != 0xc2 && b != 0xa0 {
+            // the ideographic space
+            return t.len() == 3 && t[0] == 0xe3 && t[1] == 0x80 && t[2] == 0x80
+        }
+    }
+    true
+}
+
+/// A few characters in a line, no wider than a column of text that runs down.
+@derive(Copy)
+priv struct Morsel {
+    first: u64
+    end: u64
+    x0: f64
+    x1: f64
+    top: f64
+    bottom: f64
+}
+
+/// The square of the grid a point lies in.
+priv fn grid_key(x: f64, y: f64, side: f64) -> u64 {
+    let column = std.f64.max(std.f64.min(x / side + 1000.0, 1000000.0), 0.0).to_u64()
+    let line = std.f64.max(std.f64.min(y / side + 1000.0, 1000000.0), 0.0).to_u64()
+    column * 2_000_003 + line
+}
+
+/// How each character of the page runs, or nothing when all run across. A font can say that it is
+/// for vertical writing; with any other font four characters or more, drawn one after the other and
+/// each right under the last, show it. What stands between two of them in the same column, such as a
+/// number of two figures or a sign in another font, runs with them.
+pub fn find_down(page: PageContent) -> Vec<u8> {
+    let n = page.chars.len()
+    let runs: Vec<u8> = []
+    let known: u64 = 0
+    let cjk: u64 = 0
+    for c in page.chars {
+        if c.direction == 5 {
+            known += 1
+        }
+        if is_cjk_lead(letter_text(page, c)) {
+            cjk += 1
+        }
+    }
+    if cjk < 4 {
+        return runs
+    }
+    runs = Vec.filled(n, RUNS_ACROSS)
+    let first: u64 = 0
+    let count: u64 = 0
+    let ideographs: u64 = 0
+    let last: Option<Char> = .None
+    for i in 0..n + 1 {
+        let goes_on = false
+        if i < n {
+            let c = page.chars[i]
+            let t = letter_text(page, c)
+            if c.direction == 5 {
+                runs[i] = RUNS_DOWN
+            }
+            if is_blank_text(t) {
+                continue
+            }
+            if last is .Some(p) {
+                let em = std.f64.max(p.x1 - p.x0, p.size)
+                let down = c.top - p.top
+                // set solid the next character is one em further down; letters can be spaced out
+                goes_on = c.direction == 0 && std.f64.abs(c.x0 + c.x1 - p.x0 - p.x1) < 0.5 * em && down > 0.6 * em && down < 1.6 * em
+            }
+            // drawn again in its place, for its outline
+            if !goes_on && last is .Some(p) && drawn_twice(p, c, page.text.view_of()) {
+                continue
+            }
+            if goes_on {
+                count += 1
+                ideographs += if is_cjk_lead(t) { 1 } else { 0 }
+                last = .Some(c)
+                continue
+            }
+        }
+        if count >= 4 && ideographs * 2 >= count {
+            for k in first..i {
+                if !is_blank_text(letter_text(page, page.chars[k])) {
+                    runs[k] = RUNS_DOWN
+                    known += 1
+                }
+            }
+        }
+        if i < n {
+            first = i
+            count = 1
+            ideographs = if is_cjk_lead(letter_text(page, page.chars[i])) { 1 } else { 0 }
+            last = if page.chars[i].direction == 0 { .Some(page.chars[i]) } else { .None }
+        }
+    }
+    if known == 0 {
+        return []
+    }
+    take_between(page, mut runs)
+    runs
+}
+
+/// Adds what stands in a column of text that runs down, right above or below a part of it.
+priv fn take_between(page: PageContent, mut runs: Vec<u8>) {
+    let n = page.chars.len()
+    let wide: f64 = 0.0
+    let many: f64 = 0.0
+    for i in 0..n {
+        if runs[i] == RUNS_DOWN {
+            wide += page.chars[i].x1 - page.chars[i].x0
+            many += 1.0
+        }
+    }
+    let side = std.f64.max(1.5 * wide / many, 4.0)
+    let grid: Map<u64, u64> = []
+    // the next character in the same square, plus one
+    let next: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        if runs[i] == RUNS_DOWN {
+            enter_grid(page, i, side, mut grid, mut next)
+        }
+    }
+    let left: Vec<Morsel> = []
+    let i: u64 = 0
+    while i < n {
+        let c = page.chars[i]
+        if runs[i] != RUNS_ACROSS || c.direction == 4 || is_blank_text(letter_text(page, c)) {
+            i += 1
+            continue
+        }
+        let m = Morsel { first: i, end: i + 1, x0: c.x0, x1: c.x1, top: c.top, bottom: c.bottom }
+        while m.end < n && runs[m.end] == RUNS_ACROSS {
+            let d = page.chars[m.end]
+            let em = std.f64.max(d.size, 1.0)
+            let beside = d.direction == 0 && std.f64.abs(d.top - m.top) < 0.3 * em && std.f64.abs(d.x0 - m.x1) < 0.5 * em
+            // letters of other scripts are laid on their side
+            let along = d.direction == c.direction && (d.direction == 1 || d.direction == 3) && std.f64.abs(d.x0 - m.x0) < 0.3 * em && (std.f64.abs(d.top - m.bottom) < 0.5 * em || std.f64.abs(m.top - d.bottom) < 0.5 * em)
+            if !beside && !along {
+                break
+            }
+            m.x0 = std.f64.min(m.x0, d.x0)
+            m.x1 = std.f64.max(m.x1, d.x1)
+            m.top = std.f64.min(m.top, d.top)
+            m.bottom = std.f64.max(m.bottom, d.bottom)
+            m.end += 1
+        }
+        i = m.end
+        left.push(m)
+    }
+    // one can stand on the other; a column has a few of them in a row at most
+    for _ in 0..6 {
+        let rest: Vec<Morsel> = []
+        for m in left {
+            if !touches_column(page, grid, next, side, m) {
+                rest.push(m)
+                continue
+            }
+            for k in m.first..m.end {
+                let across = page.chars[k].direction == 0
+                runs[k] = if across && k > m.first { RUNS_BESIDE } else { RUNS_DOWN }
+                enter_grid(page, k, side, mut grid, mut next)
+            }
+        }
+        if rest.len() == left.len() {
+            return
+        }
+        left = move rest
+    }
+}
+
+priv fn enter_grid(page: PageContent, i: u64, side: f64, mut grid: Map<u64, u64>, mut next: Vec<u64>) {
+    let c = page.chars[i]
+    let key = grid_key((c.x0 + c.x1) * 0.5, (c.top + c.bottom) * 0.5, side)
+    next[i] = grid.get(key) ?? 0
+    grid.insert(key, i + 1)
+}
+
+priv fn touches_column(page: PageContent, grid: Map<u64, u64>, next: Vec<u64>, side: f64, m: Morsel) -> bool {
+    let x = (m.x0 + m.x1) * 0.5
+    for end in [m.top, m.bottom] {
+        for dx in [-1.0f64, 0.0, 1.0] {
+            for dy in [-1.0f64, 0.0, 1.0] {
+                let k = grid.get(grid_key(x + dx * side, end + dy * side, side)) ?? 0
+                let looked: u64 = 0
+                while k > 0 && looked < 64 {
+                    looked += 1
+                    let c = page.chars[k - 1]
+                    k = next[k - 1]
+                    let em = c.x1 - c.x0
+                    let gap = if c.top + c.bottom < m.top + m.bottom { m.top - c.bottom } else { c.top - m.bottom }
+                    if std.f64.abs((c.x0 + c.x1) * 0.5 - x) < 0.3 * em && m.x1 - m.x0 <= 1.4 * em && gap > -0.3 * em && gap < 0.7 * em {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Splits the page into the text that runs across and the text that runs down. The second is laid
+/// on its side, so that its columns are lines that follow each other from the top.
+pub fn split_page(mut page: PageContent, runs: Vec<u8>) -> PageContent {
+    let down = PageContent { geometry: page.geometry, text: page.text.clone(), shapes: page.shapes.clone(), points: page.points.clone(), images: page.images.clone(), visible: page.visible }
+    let across: Vec<Char> = []
+    for i in 0..page.chars.len() {
+        if runs[i] == RUNS_ACROSS {
+            across.push(page.chars[i])
+        } else {
+            down.chars.push(page.chars[i])
+        }
+    }
+    page.chars = move across
+    turn_page(mut down, 3)
+    down
+}

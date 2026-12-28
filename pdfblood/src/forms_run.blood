@@ -1,0 +1,683 @@
+// `pdfblood form`: lists the fields of a form, fills them, and turns them into content of the page.
+namespace pdfblood
+
+pub struct FormOptions {
+    /// A JSON file with values, or `-`.
+    fill: std.path.OsPath = std.path.OsPath.new()
+    sets: Vec<(str, str)> = []
+    flatten: bool = false
+    /// A TrueType font for characters that the fonts of the form lack.
+    font: std.path.OsPath = std.path.OsPath.new()
+}
+
+/// Bytes of a file with values.
+const MOST_VALUES: u64 = 67_108_864
+/// Mistakes that are named one by one.
+const MOST_MISTAKES: u64 = 20
+
+priv fn form_error(message: str) -> PdfError {
+    edit_error(message, EDIT_FORM)
+}
+
+pub fn parse_form(args: Vec<std.bytes.Bytes>) -> EditOptions fails { PdfError } {
+    let o = EditOptions { command: EDIT_FORM, output: std.path.OsPath.new() }
+    let only_files = false
+    let i: u64 = 1
+    while i < args.len() {
+        let raw: [u8] = args[i].view_of()
+        i += 1
+        if only_files || raw.len() < 2 || raw[0] != '-' {
+            o.files.push(std.path.OsPath.from_bytes(raw))
+            o.pages.push([])
+            continue
+        }
+        if same_bytes(raw, "--") {
+            only_files = true
+            continue
+        }
+        if same_bytes(raw, "--json") {
+            o.json = true
+            continue
+        }
+        if same_bytes(raw, "--flatten") {
+            o.form.flatten = true
+            continue
+        }
+        if same_bytes(raw, "--force") {
+            o.replace = true
+            continue
+        }
+        let names: [str; 6] = ["-o", "--output", "--fill", "--set", "--font", "--max-memory"]
+        let which: u64 = 6
+        let value: Vec<u8> = []
+        for k in 0u64..6 {
+            let n = names[k].len()
+            if same_bytes(raw, names[k]) {
+                if i >= args.len() {
+                    fail form_error("${names[k]} needs a value")
+                }
+                value = args[i].view_of().to_vec()
+                i += 1
+                which = k
+                break
+            }
+            if k > 0 && raw.len() > n && raw[n] == '=' && same_bytes(raw[0..n], names[k]) {
+                value = raw[n + 1..].to_vec()
+                which = k
+                break
+            }
+        }
+        if which == 6 {
+            fail form_error("unknown option ${std.text.from_utf8_lossy(raw)}")
+        }
+        if value.len() == 0 {
+            fail form_error("${names[which]} needs a value")
+        }
+        if which < 2 {
+            o.output = std.path.OsPath.from_bytes(value.view_of())
+        } else if which == 2 {
+            o.form.fill = std.path.OsPath.from_bytes(value.view_of())
+        } else if which == 3 {
+            // names can hold `=` only in JSON
+            let at = std.bytes.find_byte(value.view_of(), 0, value.len(), '=')
+            if at >= value.len() || at == 0 {
+                fail form_error("--set takes NAME=VALUE")
+            }
+            o.form.sets.push((std.text.from_utf8_lossy(value.view_of()[0..at]), std.text.from_utf8_lossy(value.view_of()[at + 1..])))
+        } else if which == 4 {
+            o.form.font = std.path.OsPath.from_bytes(value.view_of())
+        } else {
+            let n = parse_size(std.text.from_utf8_lossy(value.view_of())) ?? 1
+            if n != 0 && n < LEAST_CEILING {
+                fail form_error("--max-memory takes a size from 64M, such as 512M or 4G, or 0 for no limit")
+            }
+            o.max_memory = .Some(n)
+        }
+    }
+    if o.files.len() != 1 {
+        fail form_error(if o.files.len() == 0 { "no file given" } else { "form takes one file at a time" })
+    }
+    let writes = o.form.fill.len() > 0 || o.form.sets.len() > 0 || o.form.flatten
+    if writes && o.output.len() == 0 {
+        fail form_error("a filled form needs a name: -o out.pdf")
+    }
+    if !writes && (o.output.len() > 0 || o.replace || o.form.font.len() > 0) {
+        fail form_error("nothing to change: give values with --set or --fill, or use --flatten")
+    }
+    if std.path.OsPath.is_dash(o.files[0]) && std.path.OsPath.is_dash(o.form.fill) {
+        fail form_error("standard input (-) can be named only once")
+    }
+    o
+}
+
+/// A name or value of the file or of the user in a message: in quotes that nothing in it can close.
+priv fn told(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let short = if text.len() > 200 { "${text[0..text.floor_char_boundary(200)]}…" } else { text.clone() }
+    json_text(mut out, short)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A value that somebody gives for a field.
+pub enum Given {
+    Words(str),
+    Switch(bool),
+    Several(Vec<str>),
+    Nothing,
+}
+
+priv fn given_of(v: Json) -> Option<Given> {
+    match v {
+        .Null => .Some(.Nothing)
+        .Flag(b) => .Some(.Switch(b))
+        .Text(s) => .Some(.Words(s.clone()))
+        .Number(s) => .Some(.Words(s.clone()))
+        .List(list) => {
+            let out: Vec<str> = []
+            for one in list {
+                match one {
+                    .Text(s) => out.push(s.clone())
+                    .Number(s) => out.push(s.clone())
+                    _ => return .None
+                }
+            }
+            .Some(.Several(out))
+        }
+        .Object(_) => .None
+    }
+}
+
+/// The last value of that name.
+priv fn json_entry(list: Vec<(str, Json)>, name: str) -> Option<Json> {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i].0 == name {
+            return .Some(list[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn no_value(name: str) -> PdfError {
+    form_error("the value of ${told(name)} is neither text, a number, true, false nor a list of these")
+}
+
+/// Values from JSON: an object of names and values, where an object inside stands for the names below one; or what
+/// `form --json` gives, with other values in it.
+priv fn read_values(text: [u8], form: Form, mut out: Vec<(str, Given)>) fails { PdfError } {
+    let .Some(root) = read_json(text) else { fail form_error("the file with values is not valid JSON") }
+    let .Object(entries) = root else { fail form_error("the file with values is no JSON object of names and values") }
+    if !form.by_name.contains("fields") && json_entry(entries, "fields") is .Some(.List(list)) {
+        for one in list {
+            let .Object(field) = one else { continue }
+            let name: str = if json_entry(field, "name") is .Some(.Text(n)) { n } else { "" }
+            let .Some(value) = json_entry(field, "value") else { continue }
+            let .Some(given) = given_of(value) else { fail no_value(name) }
+            // the listing holds all fields: only those that were changed count
+            if form.find(name) is .Some(k) && is_same(form.fields[k], given) {
+                continue
+            }
+            out.push((name, given))
+        }
+        return
+    }
+    flatten_values(entries, "", mut out)?
+}
+
+priv fn flatten_values(entries: Vec<(str, Json)>, before: str, mut out: Vec<(str, Given)>) fails { PdfError } {
+    for entry in entries {
+        let name: str = if before.len() == 0 { entry.0.clone() } else { "$before.${entry.0}" }
+        if entry.1 is .Object(inside) {
+            flatten_values(inside, name, mut out)?
+            continue
+        }
+        let .Some(given) = given_of(entry.1) else { fail no_value(name) }
+        out.push((name, given))
+    }
+}
+
+priv fn is_same(f: FormField, given: Given) -> bool {
+    let now = f.shown_values()
+    match given {
+        .Nothing => now.len() == 0 || f.kind == FIELD_BUTTON || f.kind == FIELD_SIGNATURE || f.kind == FIELD_OTHER
+        .Words(s) => now.len() == 1 && now[0] == s
+        .Several(list) => list == now
+        // of a group of buttons this says too little
+        .Switch(b) => f.kind != FIELD_RADIO && (now.len() > 0 && now[0] != "Off") == b
+    }
+}
+
+/// The names closest to one that no field has.
+/// `work` bounds what all of these searches together may cost.
+priv fn near_names(form: Form, name: str, mut work: u64) -> Vec<str> {
+    let low = std.text.lower(name)
+    let most = std.num.max(low.len() / 3, 2)
+    // how far off, and which field
+    let scored: Vec<u64> = []
+    for i in 0..form.fields.len() {
+        let cost = form.fields[i].name.len() + low.len() + 16
+        if cost > work {
+            work = 0
+            return []
+        }
+        work -= cost
+        let other = std.text.lower(form.fields[i].name)
+        // the last part alone is what people remember
+        let last = other.clone()
+        let parts = other.split(".")
+        last = parts[parts.len() - 1].clone()
+        let score: u64 = 3 + most
+        if other == low || last == low {
+            score = 0
+        } else if other.contains(low) || (low.contains(last) && last.len() > 3) {
+            score = 1
+        } else if last.len() <= low.len() + most && low.len() <= last.len() + most {
+            // names of other lengths cannot be that near
+            work -= std.num.min(work, std.num.min(low.len(), 64) * std.num.min(last.len(), 64))
+            score = 2 + letters_apart(low, last)
+        }
+        if score <= 2 + most {
+            scored.push(score << 40 | i)
+        }
+    }
+    scored.sort()
+    let out: Vec<str> = []
+    for s in scored {
+        if out.len() < 3 {
+            out.push(told(form.fields[s & 0xff_ffff_ffff].name))
+        }
+    }
+    out
+}
+
+/// How many letters have to change, go or come to make one word of the other; both are cut at 64.
+priv fn letters_apart(a: str, b: str) -> u64 {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    x.truncate(64)
+    y.truncate(64)
+    let row: Vec<u64> = []
+    for j in 0..y.len() + 1 {
+        row.push(j)
+    }
+    for i in 0..x.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let swap = corner + (if x[i] == y[j] { 0 } else { 1 })
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(swap, std.num.min(row[j], row[j + 1]) + 1)
+        }
+    }
+    row[y.len()]
+}
+
+/// What came of a run.
+priv struct FormOutcome {
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    status: u8 = 0
+    notes: Vec<str> = []
+}
+
+priv fn nobody() -> Job {
+    Job { name: "", named: false, first: true }
+}
+
+priv fn FormOutcome.note(mut r: FormOutcome, text: str) {
+    message_line(mut r.err, nobody(), "note", "", text)
+    r.notes.push(text.clone())
+}
+
+pub fn Plan.run_form(p: Plan, o: EditOptions, password: Option<Vec<u8>>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    // a file that turns out to be damaged on the way is read again by scanning
+    let kept = FormBytes {}
+    for round in 0u64..2 {
+        let r = FormOutcome { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+        let done = try p.form_round(o, password, round == 1, mut kept, mut r)
+        match done {
+            .Ok(again) => {
+                if again && round == 0 {
+                    continue
+                }
+                write_errors(r.err.view_of())
+                if write_bytes(r.out.view_of()) == WRITE_FAILED {
+                    std.sys.Stdio.eprintln("pdfblood: error[io_error]: cannot write the output")
+                    return 1
+                }
+                return r.status
+            }
+            .Err(e) => {
+                write_errors(r.err.view_of())
+                if e.message.len() > 0 {
+                    stop(e, "", p.program)
+                }
+                return exit_status(e.code)
+            }
+        }
+    }
+    1
+}
+
+/// What was read in the first round: standard input is not there a second time.
+priv struct FormBytes {
+    file: Option<Vec<u8>> = Option.None
+    values: Option<Vec<u8>> = Option.None
+}
+
+/// The bytes that are kept, or else those of the input.
+priv fn read_once(mut kept: Option<Vec<u8>>, input: Input) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { PdfError } {
+    let held = std.mem.replace(mut kept, .None)
+    match move held {
+        .Some(bytes) => bytes
+        .None => {
+            let data = std.bytes.Bytes.new()
+            if read_input(input, false, mut data) is .Some(e) {
+                fail e
+            }
+            std.bytes.Bytes.into_vec(move data)
+        }
+    }
+}
+
+/// One try. True when it has to be done again because the file is damaged.
+priv fn Plan.form_round(p: Plan, o: EditOptions, password: Option<Vec<u8>>, anew: bool, mut kept: FormBytes, mut r: FormOutcome) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { PdfError } {
+    let data = read_once(mut kept.file, p.inputs[0])?
+    let doc = Document.empty()
+    open_document(move data, password, Rules.better(), mut doc)?
+    if anew && !doc.scanned {
+        doc.read_by_scanning()
+    }
+    let tree = doc.page_tree()
+    if tree.pages.len() == 0 {
+        fail PdfError.new(.InvalidPdf, "no readable pages")
+    }
+    let form = read_form(mut doc, tree)
+    for w in doc.warnings {
+        message_line(mut r.err, nobody(), "warning", "", w)
+    }
+    for e in file_problems(doc, tree) {
+        r.status = 6
+        message_line(mut r.err, nobody(), "error", code_name(e.code), e.message)
+    }
+    if form.damaged {
+        r.status = 6
+        message_line(mut r.err, nobody(), "error", "damaged_file", "part of the form could not be read; fields may be missing")
+    }
+    let writes = o.output.len() > 0
+    if form.xfa && form.fields.len() == 0 {
+        fail PdfError.new(.UnsupportedFeature, "this form is made of XFA alone, which only Adobe's programs show; it has no fields that pdfblood reads")
+    }
+    if !writes {
+        form.find_labels(mut doc, tree)
+        list_form(doc, form, o.json, mut r)
+        return false
+    }
+    if tree.lost > 0 || doc.catalog_number() == 0 || doc.objs.array_len(doc.get(doc.get(doc.catalog(), "Pages"), "Kids")) == 0 {
+        // the output would have the same broken list
+        fail PdfError { code: .InvalidPdf, message: "the list of the file's pages is damaged, so nothing was written; copy the pages that are left into a new file first", step: .Some(Step.Try { command: "pdfblood pages FILE --keep 1-z -o copy.pdf" }) }
+    }
+    let values: Vec<(str, Given)> = []
+    if o.form.fill.len() > 0 {
+        let input = Input { path: o.form.fill.clone(), stdin: std.path.OsPath.is_dash(o.form.fill), name: shown_path(o.form.fill) }
+        let text = read_once(mut kept.values, input)?
+        if text.len() > MOST_VALUES {
+            fail PdfError.new(.LimitExceeded, "the file with values is larger than 64 MB")
+        }
+        read_values(text.view_of(), form, mut values)?
+        kept.values = .Some(text)
+    }
+    for s in o.form.sets {
+        values.push((s.0.clone(), .Words(s.1.clone())))
+    }
+    if form.fields.len() == 0 {
+        if values.len() > 0 {
+            fail PdfError.new(.Usage, "the file has no form fields")
+        }
+        r.note("the file has no form fields")
+    }
+    let font: Vec<u8> = []
+    if o.form.font.len() > 0 {
+        let input = Input { path: o.form.font.clone(), stdin: false, name: shown_path(o.form.font) }
+        let held = std.bytes.Bytes.new()
+        if read_input(input, false, mut held) is .Some(e) {
+            fail e
+        }
+        font = std.bytes.Bytes.into_vec(move held)
+        if font.len() == 0 {
+            fail PdfError.new(.Usage, "${input.name} is empty; --font takes a TrueType font (.ttf)")
+        }
+    }
+    let scanned = doc.scanned
+    let filler = Filler.new(mut doc, form, o.form.flatten, move font, shown_path(o.form.font))?
+    // the last value for a name counts
+    let last = name_map()
+    for i in 0..values.len() {
+        last.insert(values[i].0.clone(), i)
+    }
+    let mistakes: Vec<str> = []
+    for i in 0..values.len() {
+        if place_in(last, values[i].0) == .Some(i) && filler.set(mut doc, form, values[i].0, values[i].1) is .Some(mistake) {
+            mistakes.push(mistake)
+        }
+    }
+    if mistakes.len() > 0 {
+        for i in 0..std.num.min(mistakes.len(), MOST_MISTAKES) {
+            message_line(mut r.err, nobody(), "error", "bad_value", mistakes[i])
+        }
+        let more: str = if mistakes.len() > MOST_MISTAKES { " (and ${mistakes.len() - MOST_MISTAKES} more)" } else { "" }
+        fail PdfError { code: .Usage, message: "nothing was written$more: ${if mistakes.len() == 1 { "a value was" } else { "${mistakes.len()} values were" }} not accepted", step: .Some(step_with("form", std.path.OsPath.view_of(p.inputs[0].path))) }
+    }
+    filler.close(mut doc, form, tree)
+    if filler.is_spent() {
+        fail PdfError.new(.LimitExceeded, "the values of this form are too long, or shown in too many places, to be drawn; nothing was written")
+    }
+    let file = p.begin_file(p.place)?
+    filler.c.queue_document(mut filler.w, mut doc)
+    while filler.c.step(mut filler.w, mut doc) {
+        if !file.take(mut filler.w, doc.data.view_of()) {
+            break
+        }
+    }
+    if doc.scanned != scanned && !anew {
+        file.abandon()
+        kept.file = .Some(std.mem.replace(mut doc.data, []))
+        return true
+    }
+    filler.c.finish(mut filler.w, doc)
+    let bytes = file.commit(mut filler.w, doc.data.view_of())?
+    if filler.c.lost > 0 {
+        r.status = 6
+        let n = filler.c.lost
+        message_line(mut r.err, nobody(), "error", "damaged_file", if n == 1 { "1 object of the file could not be read and is missing" } else { "$n objects of the file could not be read and are missing" })
+    }
+    if doc.scanned || filler.c.lost > 0 || filler.c.doubtful > 0 {
+        let broken = broken_pages(mut doc, tree)
+        if broken.len() > 0 {
+            r.status = 6
+            message_line(mut r.err, nobody(), "error", "damaged_stream", "${page_words(broken.view_of())}: part of the page could not be read; it is as damaged in the output")
+        }
+    }
+    for text in filler.notes(mut doc, form) {
+        r.note(text)
+    }
+    if !p.place.stdout {
+        let n = filler.changed
+        if o.json {
+            r.out.push_str("{")
+            json_path(mut r.out, o.output)
+            r.out.push_str(",\"filled\":")
+            r.out.push_u64(n)
+            r.out.push_str(",\"bytes\":")
+            r.out.push_u64(bytes)
+            r.out.push_str(",\"notes\":[")
+            for i in 0..r.notes.len() {
+                r.out.push_str(if i > 0 { "," } else { "" })
+                json_text(mut r.out, r.notes[i])
+            }
+            r.out.push_str("]}\n")
+        } else {
+            r.out.push_str("${shown_path(o.output)}: $n ${if n == 1 { "field" } else { "fields" }} filled, $bytes bytes\n")
+        }
+    }
+    false
+}
+
+/// The pages, from 1, whose content cannot be unpacked whole.
+priv fn broken_pages(mut doc: Document, tree: PageTree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..tree.pages.len() {
+        let contents = doc.get(tree.pages[i].dict, "Contents")
+        let n = std.num.max(doc.objs.array_len(contents), 1)
+        for k in 0..n {
+            let part = if doc.objs.kind(contents) == .Array { doc.item(contents, k) } else { contents }
+            if doc.objs.is_null(part) && doc.objs.lookup(tree.pages[i].dict, "Contents") == 0 {
+                continue
+            }
+            let filter = doc.get(part, "Filter")
+            let named = doc.objs.is_null(filter) || doc.objs.kind(filter) == .Name || doc.objs.kind(filter) == .Array
+            if doc.objs.kind(part) != .Stream || !named || doc.decode_stream(part, doc.limits.stream).status & (DECODE_DAMAGED | DECODE_UNSUPPORTED) != 0 {
+                out.push(i + 1)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The fields as JSON, or one line for each.
+priv fn list_form(doc: Document, form: Form, json: bool, mut r: FormOutcome) {
+    if !json {
+        if form.fields.len() == 0 {
+            r.note("the file has no form fields")
+            return
+        }
+        r.out.push_str("# name\ttype\tvalue\tpage\tnotes\ttakes\tlabel\n")
+        for f in form.fields {
+            if needs_guard(std.bytes.of_str(f.name).view_of(), "#") {
+                r.out.push_byte('\\')
+            }
+            push_field(mut r.out, std.bytes.of_str(f.name).view_of())
+            r.out.push_byte('\t')
+            r.out.push_str(f.kind_name())
+            r.out.push_byte('\t')
+            push_joined(mut r.out, f.shown_values())
+            r.out.push_byte('\t')
+            if f.widgets.len() > 0 && f.widgets[0].page != NO_PAGE {
+                r.out.push_u64(f.widgets[0].page + 1)
+            }
+            r.out.push_byte('\t')
+            let notes: Vec<str> = []
+            if f.is(BIT_REQUIRED) {
+                notes.push("required")
+            }
+            if f.is(BIT_READ_ONLY) {
+                notes.push("read-only")
+            }
+            if f.kind == FIELD_TEXT && f.is(BIT_MULTILINE) {
+                notes.push("several lines")
+            }
+            if f.longest is .Some(n) {
+                notes.push("at most $n")
+            }
+            if f.is_hidden() {
+                notes.push("hidden")
+            }
+            if f.kind == FIELD_LIST && f.is(BIT_SEVERAL) {
+                notes.push("several values")
+            }
+            r.out.push_str(std.text.join(notes, ", "))
+            r.out.push_byte('\t')
+            push_joined(mut r.out, f.choices())
+            r.out.push_byte('\t')
+            push_field(mut r.out, std.bytes.of_str(f.label).view_of())
+            r.out.push_byte('\n')
+        }
+    } else {
+        r.out.push_str("{\"fields\":[")
+        for i in 0..form.fields.len() {
+            r.out.push_str(if i > 0 { "," } else { "" })
+            push_form_field(mut r.out, form.fields[i])
+        }
+        r.out.push_str(if form.xfa { "],\"xfa\":true" } else { "],\"xfa\":false" })
+        r.out.push_str(if signed_fields(doc, form).len() > 0 { ",\"signed\":true}\n" } else { ",\"signed\":false}\n" })
+    }
+    if form.xfa {
+        r.note("the form has a second description in XFA, which was not read")
+    }
+}
+
+priv fn push_joined(mut out: std.bytes.Bytes, list: Vec<str>) {
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_str(" | ")
+        }
+        if i >= 50 {
+            out.push_str("… (${list.len()})")
+            break
+        }
+        push_field(mut out, std.bytes.of_str(list[i]).view_of())
+    }
+}
+
+priv fn push_form_field(mut out: std.bytes.Bytes, f: FormField) {
+    out.push_str("{\"name\":")
+    json_text(mut out, f.name)
+    out.push_str(",\"type\":\"")
+    out.push_str(f.kind_name())
+    out.push_str("\",\"value\":")
+    let values = f.shown_values()
+    if f.kind == FIELD_LIST && f.is(BIT_SEVERAL) {
+        push_texts(mut out, values)
+    } else if values.len() == 0 || f.kind == FIELD_SIGNATURE || f.kind == FIELD_BUTTON {
+        out.push_str("null")
+    } else {
+        json_text(mut out, values[0])
+    }
+    if f.kind == FIELD_CHECKBOX || f.kind == FIELD_RADIO {
+        out.push_str(",\"allowed\":")
+        push_texts(mut out, f.choices())
+    } else if f.kind == FIELD_COMBO || f.kind == FIELD_LIST {
+        out.push_str(",\"allowed\":")
+        push_texts(mut out, f.choices())
+        let differs = f.options.any { o => o.0 != o.1 }
+        if differs {
+            let shown: Vec<str> = []
+            for o in f.options {
+                shown.push(o.1.clone())
+            }
+            out.push_str(",\"shown_as\":")
+            push_texts(mut out, shown)
+        }
+        if f.kind == FIELD_COMBO && f.is(BIT_EDIT) {
+            out.push_str(",\"other_values\":true")
+        }
+    } else if f.kind == FIELD_TEXT {
+        out.push_str(if f.is(BIT_MULTILINE) { ",\"multiline\":true" } else { ",\"multiline\":false" })
+        if f.longest is .Some(n) {
+            out.push_str(",\"max_length\":")
+            out.push_u64(n)
+        }
+    }
+    if f.standard.len() > 0 {
+        out.push_str(",\"default\":")
+        json_text(mut out, f.standard)
+    }
+    out.push_str(if f.is(BIT_REQUIRED) { ",\"required\":true" } else { ",\"required\":false" })
+    out.push_str(if f.is(BIT_READ_ONLY) { ",\"read_only\":true" } else { ",\"read_only\":false" })
+    if f.is_hidden() {
+        out.push_str(",\"hidden\":true")
+    }
+    if f.scripts {
+        out.push_str(",\"scripts\":true")
+    }
+    out.push_str(",\"label\":")
+    if f.label.len() > 0 {
+        json_text(mut out, f.label)
+        out.push_str(if f.guessed { ",\"label_guessed\":true" } else { "" })
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"places\":[")
+    let labels = name_map()
+    let states = if f.kind == FIELD_RADIO || f.kind == FIELD_CHECKBOX && f.widgets.len() > 1 { f.states() } else { [] }
+    for i in 0..states.len() {
+        labels.insert(states[i].0.clone(), i)
+    }
+    for i in 0..f.widgets.len() {
+        let w = f.widgets[i]
+        out.push_str(if i > 0 { ",{\"page\":" } else { "{\"page\":" })
+        if w.page == NO_PAGE {
+            out.push_str("null")
+        } else {
+            out.push_u64(w.page + 1)
+        }
+        out.push_str(",\"box\":[")
+        let sides: [f64; 4] = [w.shown.x0, w.shown.y0, w.shown.x1, w.shown.y1]
+        for k in 0u64..4 {
+            out.push_str(if k > 0 { "," } else { "" })
+            json_number(mut out, std.f64.round(sides[k] * 1000.0) / 1000.0)
+        }
+        out.push_str("]")
+        if f.kind == FIELD_RADIO || f.kind == FIELD_CHECKBOX && f.widgets.len() > 1 {
+            out.push_str(",\"value\":")
+            json_text(mut out, if w.states.len() > 0 && place_in(labels, name_text(w.states[0].view_of())) is .Some(k) { states[k].1.clone() } else { "$i" })
+        }
+        if w.words.len() > 0 {
+            out.push_str(",\"words\":")
+            json_text(mut out, w.words)
+        }
+        out.push_str("}")
+    }
+    out.push_str("]}")
+}
+
+priv fn push_texts(mut out: std.bytes.Bytes, list: Vec<str>) {
+    out.push_str("[")
+    for i in 0..list.len() {
+        out.push_str(if i > 0 { "," } else { "" })
+        json_text(mut out, list[i])
+    }
+    out.push_str("]")
+}

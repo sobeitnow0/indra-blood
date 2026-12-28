@@ -4,6 +4,7 @@ Package {
     entry: "indra.main"
     deps: [
         Dep { name: "onnxrt", caps: [.Fs] }
+        Dep { name: "pdfblood", allow_ffi: true }
         Dep { name: "image", source: .Blood }
     ]
     ffi: Ffi {

@@ -1,0 +1,363 @@
+// What the FILE arguments name: files, the PDFs of directories, standard input.
+namespace pdfblood
+
+pub const MAX_INPUTS: u64 = 100_000
+pub const MAX_DIRECTORY_DEPTH: u64 = 64
+
+pub struct Input {
+    path: std.path.OsPath
+    stdin: bool
+    name: str
+    /// Found in a directory, not named on the command line: only a regular file is read.
+    listed: bool = false
+    /// Why it cannot be read at all, found while listing; empty when it can be tried.
+    problem: str = ""
+}
+
+pub struct Inputs {
+    list: Vec<Input> = []
+    /// Output and messages name the file: several inputs, or a directory.
+    named: bool = false
+    warnings: Vec<str> = []
+    /// For commands that write files: a name for each input, no two alike, that is safe as a part of theirs.
+    stems: Vec<str> = []
+    /// For the same commands, the name of a file that is not complete: the first process knows it too, and removes what is left.
+    temporary: std.path.OsPath = std.path.OsPath.new()
+}
+
+pub fn Inputs.name_stems(mut inputs: Inputs) {
+    let taken: std.SecureMap<str, u64> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0x71u8, 0x0c, 0xd2, 0x58, 0x9b, 0x33, 0xe6, 0x4a, 0x15, 0xaf, 0x80, 0x67, 0xc9, 0x2e, 0xf4, 0x1b]))
+    for input in inputs.list {
+        let stem = safe_stem(input.name)
+        let one = stem.clone()
+        // the same name in another directory gets a number
+        loop (n: u64 = 2) {
+            // systems that do not tell capitals from small letters take them for the same
+            let key = std.text.lower(one)
+            if !taken.contains(key) {
+                taken.insert(key, 0)
+                break
+            }
+            one = "$stem-$n"
+            continue(n + 1)
+        }
+        inputs.stems.push(one)
+    }
+}
+
+priv fn is_pdf_name(name: [u8]) -> bool {
+    let n = name.len()
+    if n < 4 || name[n - 4] != '.' {
+        return false
+    }
+    (name[n - 3] == 'p' || name[n - 3] == 'P') && (name[n - 2] == 'd' || name[n - 2] == 'D') && (name[n - 1] == 'f' || name[n - 1] == 'F')
+}
+
+/// The sign to go on with after `directory`: on Windows the one it has already, and the usual one there if it has none.
+priv fn separator_of(directory: [u8]) -> u8 {
+    if !(std.os.target() is .Windows) {
+        return '/'
+    }
+    let last: u8 = '\\'
+    for b in directory {
+        if parts_path(b) {
+            last = b
+        }
+    }
+    last
+}
+
+priv fn joined(directory: [u8], name: [u8]) -> std.path.OsPath {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(directory)
+    if directory.len() > 0 && !parts_path(directory[directory.len() - 1]) {
+        out.push_byte(separator_of(directory))
+    }
+    out.push_bytes(name)
+    std.path.OsPath.from_owned_bytes(move out)
+}
+
+priv fn shown(path: std.path.OsPath) -> str {
+    printable(std.path.OsPath.view_of(path), true)
+}
+
+priv fn input_of(move path: std.path.OsPath, listed: bool, problem: str) -> Input {
+    let name = shown(path)
+    Input { path, stdin: false, name, listed, problem: problem.clone() }
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i].cmp(b[i])
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn sorted_names(listing: std.os.DirListing) -> Vec<Vec<u8>> {
+    let names: Vec<Vec<u8>> = []
+    for e in listing.entries {
+        let bytes: Vec<u8> = []
+        for i in 0..e.name.len() {
+            bytes.push(e.name.byte(i))
+        }
+        names.push(move bytes)
+    }
+    for raw in listing.invalid {
+        names.push(raw.clone())
+    }
+    names.sort_by { a, b => compare_bytes(a.view_of(), b.view_of()) }
+    names
+}
+
+/// Appends the PDFs of a directory in name order; with `recursive`, those of its directories too.
+/// Links to directories are not followed, and that is said. Anything with a `.pdf` name that is not
+/// a regular file (a pipe, a socket, a device) is reported instead of being opened.
+priv fn list_directory(path: std.path.OsPath, recursive: bool, depth: u64, mut out: Inputs) needs { std.sys.Fs } {
+    let directory: str = ""
+    let text = try std.path.OsPath.to_str(reachable(path))
+    if text is .Ok(t) {
+        directory = t.clone()
+    }
+    if directory.len() == 0 {
+        out.list.push(input_of(path.clone(), true, "cannot read the directory"))
+        return
+    }
+    let listed = try std.sys.Fs.list_lossless(directory)
+    if listed is .Err(e) {
+        let closed = e.kind is .Denied || e.kind is .NotPermitted
+        out.list.push(input_of(path.clone(), true, if closed { "no permission to read the directory" } else { "cannot read the directory" }))
+        return
+    }
+    let names: Vec<Vec<u8>> = if listed is .Ok(listing) { sorted_names(listing) } else { [] }
+    for name in names {
+        if out.list.len() >= MAX_INPUTS {
+            out.warnings.push("more than 100000 files; the rest are not read")
+            return
+        }
+        let child = joined(std.path.OsPath.view_of(path), name.view_of())
+        let stat = try std.sys.Fs.stat_os(reachable(child))
+        let kind: std.sys.FileKind = .Other
+        if stat is .Ok(s) {
+            kind = s.kind
+        }
+        let linked = kind is .Symlink
+        if linked {
+            let target = try std.sys.Fs.stat_follow_os(reachable(child))
+            if target is .Ok(s) {
+                kind = s.kind
+            }
+        }
+        if kind is .Dir {
+            if recursive && linked {
+                let what = shown(child)
+                out.warnings.push("$what is a link to a directory and was not followed")
+            } else if recursive {
+                if depth < MAX_DIRECTORY_DEPTH {
+                    list_directory(child, recursive, depth + 1, mut out)
+                } else {
+                    let what = shown(child)
+                    out.warnings.push("$what is too deep and was not read")
+                }
+            }
+        } else if is_pdf_name(name.view_of()) {
+            let problem = if kind is .Other && stat is .Ok(_) { "not a regular file" } else { "" }
+            out.list.push(input_of(move child, true, problem))
+        }
+    }
+}
+
+/// Why a file cannot be read. `named` when the message starts with its name already.
+pub fn unreadable(input: Input, kind: std.sys.IoKind, named: bool) -> PdfError needs { std.sys.Fs } {
+    if input.stdin {
+        return PdfError.new(.IoError, "cannot read standard input")
+    }
+    let it: str = if named { "" } else { " \"${input.name}\"" }
+    let raw: [u8] = std.path.OsPath.view_of(input.path)
+    let here = for b in raw {
+        if parts_path(b) {
+            break ""
+        }
+    } else {
+        " in this folder"
+    }
+    let what: str = match kind {
+        .NotFound => {
+            // a link is there, and `ls` shows it
+            let itself = try std.sys.Fs.stat_os(reachable(input.path))
+            if itself is .Ok(_) { "the link$it leads to a file that does not exist" } else { "no such file$it$here" }
+        }
+        // Windows lets a program keep a file for itself, and gives the same answer then
+        .Denied => if std.os.target() is .Windows { "no permission to read the file$it, or another program keeps it open" } else { "no permission to read the file$it" }
+        .NotPermitted => "no permission to read the file$it"
+        .IsDir => "this is a directory, not a file$it"
+        .NotDir => "no such file$it: a part of its path is no directory"
+        .Other { code } => "cannot read the file$it (system error $code)"
+        _ => "cannot read the file$it"
+    }
+    PdfError.new(.IoError, what)
+}
+
+/// Whether a word of the command line is a pattern for names. Shells put the names in its place, but not those of Windows,
+/// where no name can hold these signs.
+pub fn is_pattern(raw: [u8]) -> bool {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    for i in pattern_from(raw)..raw.len() {
+        if raw[i] == '*' || raw[i] == '?' {
+            return true
+        }
+    }
+    false
+}
+
+/// Where patterns can begin: the sign in `\\?\` is none.
+priv fn pattern_from(raw: [u8]) -> u64 {
+    if is_verbatim(raw) { 4 } else { 0 }
+}
+
+/// Whether `pattern` stands for `name`: `*` for any characters, `?` for one, and large letters for small ones.
+pub fn stands_for(pattern: str, name: str) -> bool {
+    let p = folded(pattern)
+    let n = folded(name)
+    // the last star, and how far the name was when it was met
+    let star: Option<(u64, u64)> = .None
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < n.len() {
+        if i < p.len() && p[i] == ANY {
+            star = .Some((i, j))
+            i += 1
+        } else if i < p.len() && (p[i] == ONE || p[i] == n[j]) {
+            i += 1
+            j += 1
+        } else if star is .Some(s) {
+            star = .Some((s.0, s.1 + 1))
+            i = s.0 + 1
+            j = s.1 + 1
+        } else {
+            return false
+        }
+    }
+    while i < p.len() && p[i] == ANY {
+        i += 1
+    }
+    i == p.len()
+}
+
+const ANY: std.text.Char = std.text.Char('*')
+const ONE: std.text.Char = std.text.Char('?')
+
+priv fn folded(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() {
+        out.push(std.text.fold_char(c))
+    }
+    out
+}
+
+/// Appends the paths that a pattern stands for, in name order. Patterns may stand in every part of it.
+priv fn find_paths(pattern: [u8], mut out: Vec<std.path.OsPath>) needs { std.sys.Fs } {
+    if out.len() >= MAX_INPUTS {
+        return
+    }
+    // the first part that is a pattern, from `begin` to `end`
+    let begin = pattern_from(pattern)
+    let found = false
+    let end = for i in begin..pattern.len() {
+        if parts_path(pattern[i]) {
+            if found {
+                break i
+            }
+            begin = i + 1
+        } else if pattern[i] == '*' || pattern[i] == '?' {
+            found = true
+        }
+    } else {
+        pattern.len()
+    }
+    let before = pattern[0..begin]
+    let rest = pattern[end..]
+    if !found {
+        let path = std.path.OsPath.from_owned_bytes(bytes_of(pattern))
+        let there = try std.sys.Fs.stat_os(reachable(path))
+        if there is .Ok(_) {
+            out.push(move path)
+        }
+        return
+    }
+    let folder = std.path.OsPath.from_owned_bytes(if begin == 0 { bytes_of(['.']) } else { bytes_of(before) })
+    let text = try std.path.OsPath.to_str(reachable(folder))
+    let .Ok(directory) = text else { return }
+    let listed = try std.sys.Fs.list_lossless(directory)
+    let .Ok(listing) = listed else { return }
+    let part = std.text.from_utf8_lossy(pattern[begin..end])
+    for name in sorted_names(listing) {
+        if !stands_for(part, std.text.from_utf8_lossy(name.view_of())) {
+            continue
+        }
+        let path = bytes_of(before)
+        path.push_bytes(name.view_of())
+        path.push_bytes(rest)
+        if rest.len() > 0 {
+            find_paths(path.view_of(), mut out)
+        } else if out.len() < MAX_INPUTS {
+            out.push(std.path.OsPath.from_owned_bytes(move path))
+        }
+    }
+}
+
+priv fn bytes_of(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw)
+    out
+}
+
+pub fn gather_inputs(files: Vec<std.path.OsPath>, recursive: bool) -> Inputs needs { std.sys.Fs } {
+    let out = Inputs { named: files.len() > 1 }
+    for f in files {
+        if is_pattern(std.path.OsPath.view_of(f)) {
+            let paths: Vec<std.path.OsPath> = []
+            find_paths(std.path.OsPath.view_of(f), mut paths)
+            out.named = out.named || paths.len() > 1
+            if paths.len() == 0 {
+                let what = shown(f)
+                out.list.push(input_of(f.clone(), false, if out.named { "no file has a name like this" } else { "no file has a name like \"$what\"" }))
+            }
+            for path in paths {
+                // a file may have the name that means standard input
+                if std.path.OsPath.is_dash(path) {
+                    gather(joined(['.'], ['-']), recursive, mut out)
+                } else {
+                    gather(path, recursive, mut out)
+                }
+            }
+        } else {
+            gather(f, recursive, mut out)
+        }
+    }
+    out
+}
+
+priv fn gather(f: std.path.OsPath, recursive: bool, mut out: Inputs) needs { std.sys.Fs } {
+    if std.path.OsPath.is_dash(f) {
+        out.list.push(Input { path: f.clone(), stdin: true, name: "-" })
+        return
+    }
+    let stat = try std.sys.Fs.stat_follow_os(reachable(f))
+    let directory = stat is .Ok(s) && s.kind is .Dir
+    if directory {
+        out.named = true
+        let before = out.list.len()
+        list_directory(f, recursive, 0, mut out)
+        if out.list.len() == before {
+            let what = shown(f)
+            out.warnings.push("no PDF files in $what")
+        }
+    } else {
+        out.list.push(input_of(f.clone(), false, ""))
+    }
+}

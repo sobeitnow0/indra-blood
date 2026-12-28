@@ -1,0 +1,825 @@
+// Makes a file of a picture: the bytes of a JPEG or JPEG 2000 file as they are when those show it as the page does, else PNG.
+//
+// First all that is known of the picture is taken out of the document as a `Recipe`. What follows from that needs nothing
+// else, so that several pictures can be made at the same time.
+namespace pdfblood
+
+pub const CODEC_NONE: u8 = 0
+pub const CODEC_JPEG: u8 = 1
+pub const CODEC_JPEG2000: u8 = 2
+pub const CODEC_FAX: u8 = 3
+pub const CODEC_JBIG2: u8 = 4
+
+/// Samples of the largest picture that is made, those of a pixel counted one by one, and bytes of its data unpacked.
+pub const MAX_MADE: u64 = 400_000_000
+
+pub struct Recipe {
+    width: u64
+    height: u64
+    bits: u64
+    /// One kind of sample is painted in `paint`, the other not at all.
+    stencil: bool
+    paint: [u8; 3]
+    /// The bytes of the stream, and how to unpack them up to the codec.
+    data: Vec<u8>
+    steps: Vec<FilterStep>
+    codec: u8
+    globals: Vec<u8> = []
+    fax: FaxOptions
+    /// `/ColorTransform` of a JPEG.
+    transform: Option<i64> = Option.None
+    space: Option<Space>
+    /// Empty for the usual one.
+    decode: Vec<f64> = []
+    /// Lowest and highest sample of each part of what is not painted.
+    keys: Vec<u64> = []
+    /// The picture that says where this one is opaque, if any.
+    mask: Vec<Recipe> = []
+    /// The colour its samples were mixed with beforehand, in its own space.
+    matte: Vec<f64> = []
+    /// The data is not all there.
+    cut: bool = false
+    /// `/SMaskInData`: a JPEG 2000 file says itself how opaque it is, and with 2 its colours are mixed with black.
+    in_data: i64 = 0
+}
+
+pub const FORMAT_JPEG: u8 = 1
+pub const FORMAT_JPEG2000: u8 = 2
+pub const FORMAT_PNG: u8 = 3
+
+/// The file, or what kept it from being made.
+pub struct Made {
+    data: Vec<u8> = []
+    format: u8 = FORMAT_PNG
+    width: u64 = 0
+    height: u64 = 0
+    /// Its bytes are those of the PDF.
+    original: bool = false
+    approximate: bool = false
+    /// Something of it is missing, and what.
+    trouble: str = ""
+    grey: bool = false
+}
+
+/// All that a picture is made from. Fails with what is wrong.
+pub fn read_recipe(mut doc: Document, g: Gallery, found: Found) -> Recipe fails { PdfError } {
+    let written: Vec<u8> = if found.inline > 0 { g.written[found.inline.to_u64() - 1].clone() } else { [] }
+    let r = recipe_of(mut doc, found.dict, move written, found.resources, 0)?
+    r.paint = found.paint
+    if r.stencil {
+        return r
+    }
+    let soft = doc.get(found.dict, "SMask")
+    let hard = doc.get(found.dict, "Mask")
+    if doc.objs.kind(soft) == .Stream {
+        let mask = recipe_of(mut doc, soft, [], 0, 1)?
+        let matte = doc.get(soft, "Matte")
+        r.matte = numbers_of(mut doc, matte, std.num.min(doc.objs.array_len(matte), MAX_PARTS))
+        r.mask.push(move mask)
+    } else if doc.objs.kind(hard) == .Stream {
+        let mask = recipe_of(mut doc, hard, [], 0, 1)?
+        mask.stencil = true
+        mask.bits = 1
+        r.mask.push(move mask)
+    } else if doc.objs.kind(hard) == .Array {
+        for v in numbers_of(mut doc, hard, std.num.min(doc.objs.array_len(hard), 2 * MAX_PARTS)) {
+            r.keys.push(std.f64.clamp(v, 0.0, 65535.0).to_u64())
+        }
+    }
+    r
+}
+
+priv fn recipe_of(mut doc: Document, dict: u32, move written: Vec<u8>, resources: u32, depth: u64) -> Recipe fails { PdfError } {
+    let width = doc.get_int(dict, "Width") ?? 0
+    let height = doc.get_int(dict, "Height") ?? 0
+    let status: u32 = 0
+    let steps = doc.filter_steps(dict, mut status)
+    if status & DECODE_UNSUPPORTED != 0 {
+        fail PdfError.new(.UnsupportedFeature, "its data uses a filter that is not known")
+    }
+    if status & DECODE_LIMIT != 0 {
+        fail PdfError.new(.LimitExceeded, "its data goes through too many filters")
+    }
+    let codec = CODEC_NONE
+    let parameters: u32 = 0
+    for k in 0..steps.len() {
+        if steps[k].filter == FILTER_IMAGE {
+            let filter = doc.get(dict, "Filter")
+            filter = if doc.objs.kind(filter) == .Array { doc.item(filter, k) } else { filter }
+            parameters = doc.get(dict, "DecodeParms")
+            parameters = if doc.objs.kind(parameters) == .Array { doc.item(parameters, k) } else { parameters }
+            let n: [u8] = doc.objs.bytes(filter)
+            codec = if same_bytes(n, "DCTDecode") || same_bytes(n, "DCT") { CODEC_JPEG } else if same_bytes(n, "JPXDecode") { CODEC_JPEG2000 } else if same_bytes(n, "JBIG2Decode") { CODEC_JBIG2 } else { CODEC_FAX }
+            break
+        }
+    }
+    // JPEG and JPEG 2000 files say their size themselves
+    let known = codec == CODEC_JPEG || codec == CODEC_JPEG2000
+    if !known && (width < 1 || height < 1) {
+        fail PdfError.new(.InvalidPdf, "it does not say how large it is")
+    }
+    if width > 1_000_000 || height > 1_000_000 {
+        fail PdfError.new(.LimitExceeded, "it is too large")
+    }
+    let stencil = doc.objs.boolean(doc.get(dict, "ImageMask")) ?? false
+    let bits = if stencil || codec == CODEC_FAX || codec == CODEC_JBIG2 { 1 } else { doc.get_int(dict, "BitsPerComponent") ?? 8 }
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
+        fail PdfError.new(.InvalidPdf, "it has samples of an impossible size")
+    }
+    let entry = doc.objs.lookup(dict, "ColorSpace")
+    let space: Option<Space> = if stencil || entry == 0 { .None } else { read_space(mut doc, entry, resources, 0) }
+    if entry != 0 && space is .None && !stencil && codec == CODEC_NONE {
+        fail PdfError.new(.UnsupportedFeature, "its colour space cannot be read")
+    }
+    let decode = doc.get(dict, "Decode")
+    let r = Recipe {
+        width: std.num.max(width, 0).to_u64(),
+        height: std.num.max(height, 0).to_u64(),
+        bits: bits.to_u64(),
+        stencil,
+        paint: [0u8; 3],
+        data: written,
+        steps,
+        codec,
+        fax: FaxOptions { k: 0, columns: 1728, rows: 0, black_is_one: false, byte_align: false, marked: false },
+        transform: doc.get_int(parameters, "ColorTransform"),
+        space,
+        decode: pairs_of(mut doc, decode),
+        in_data: doc.get_int(dict, "SMaskInData") ?? 0,
+    }
+    if doc.objs.stream_data(dict) is .Some(info) {
+        r.data = doc.raw_stream(dict, info)
+        r.cut = info.cut
+    }
+    if codec == CODEC_JBIG2 {
+        let shared = doc.get(parameters, "JBIG2Globals")
+        if doc.objs.kind(shared) == .Stream {
+            r.globals = doc.decode_stream(shared, MAX_STREAM).data
+        }
+    }
+    if codec == CODEC_FAX {
+        let columns = doc.get_int(parameters, "Columns") ?? 1728
+        if columns < 1 || columns > 1_000_000 {
+            fail PdfError.new(.InvalidPdf, "its rows have an impossible length")
+        }
+        r.fax = FaxOptions {
+            k: doc.get_int(parameters, "K") ?? 0,
+            columns: columns.to_u64(),
+            rows: r.height,
+            black_is_one: doc.objs.boolean(doc.get(parameters, "BlackIs1")) ?? false,
+            byte_align: doc.objs.boolean(doc.get(parameters, "EncodedByteAlign")) ?? false,
+            marked: doc.objs.boolean(doc.get(parameters, "EndOfLine")) ?? false,
+        }
+    }
+    r
+}
+
+// ---- Samples ----
+
+/// The samples of a picture as PDF has them: rows of whole bytes, the parts of a pixel together.
+pub struct Samples {
+    width: u64
+    height: u64
+    parts: u64
+    bits: u64
+    data: Vec<u8>
+    /// Some are missing.
+    cut: bool = false
+    /// What its own file says of its colours and opacity (JPEG 2000).
+    space: Option<Space> = Option.None
+    alpha: Vec<u8> = []
+}
+
+priv fn picture_too_large() -> PdfError {
+    PdfError.new(.LimitExceeded, "it is too large")
+}
+
+/// Unpacks the samples. `left` is the work that may go into them.
+priv fn samples_of(r: Recipe, mut left: u64) -> Samples fails { PdfError } {
+    let status: u32 = if r.cut { DECODE_DAMAGED } else { 0 }
+    let parts: u64 = if r.space is .Some(s) { s.parts } else { 1 }
+    let stride = (r.width * parts * r.bits + 7) / 8
+    let size = stride * r.height
+    if r.codec == CODEC_NONE && size > MAX_MADE || r.width * r.height > MAX_MADE {
+        fail picture_too_large()
+    }
+    if !take_work(mut left, r.data.len()) {
+        fail out_of_looks()
+    }
+    // a row more than needed shows that nothing is missing, however the data ends
+    let most = if r.codec == CODEC_NONE { size + stride + r.height + 64 } else { MAX_MADE }
+    let data = if r.steps.len() == 0 || r.steps[0].filter == FILTER_IMAGE { r.data.clone() } else { decode_chain(r.data.view_of(), r.steps.view_of(), most, mut status) }
+    let _ = take_work(mut left, data.len())
+    let cut = status & DECODE_DAMAGED != 0
+    let cramped = false
+    if r.codec == CODEC_NONE {
+        if data.len() == 0 {
+            fail PdfError.new(.DamagedStream, "its data cannot be read")
+        }
+        cut = cut || data.len() < size
+        // what is missing is mostly white, as viewers have it
+        data.resize_u8(size, 255)
+        return Samples { width: r.width, height: r.height, parts, bits: r.bits, data, cut }
+    }
+    if r.codec == CODEC_JPEG {
+        let .Some(j) = jpeg_samples(data.view_of(), r.transform, MAX_MADE, mut cramped, mut left) else {
+            fail if cramped { picture_too_large() } else if left == 0 { out_of_looks() } else { PdfError.new(.DamagedStream, "its JPEG data cannot be read") }
+        }
+        let whole = cut || j.cut
+        return Samples { width: j.width, height: j.height, parts: j.parts, bits: 8, data: move j.data, cut: whole }
+    }
+    if r.codec == CODEC_JPEG2000 {
+        let .Some(s) = jpeg2000_samples(data.view_of(), r.space is .Some(t) && t.family == SPACE_TABLE, r.in_data, MAX_MADE, mut cramped, mut left) else {
+            fail if cramped { picture_too_large() } else if left == 0 { out_of_looks() } else { PdfError.new(.DamagedStream, "its JPEG 2000 data cannot be read") }
+        }
+        s.cut = s.cut || cut
+        return s
+    }
+    if r.codec == CODEC_FAX {
+        let s = Shrink.packing(r.fax.columns)
+        let _ = fax_rows(data.view_of(), r.fax, mut left, mut s)
+        if s.rows == 0 {
+            fail PdfError.new(.DamagedStream, "its fax data cannot be read")
+        }
+        return cut_rows(s, r, cut)
+    }
+    let s = Shrink.packing(r.width)
+    if !jbig2_rows(data.view_of(), r.globals.view_of(), r.width, r.height, MAX_MADE, mut cramped, mut left, mut s) {
+        fail if cramped { picture_too_large() } else if left == 0 { out_of_looks() } else { PdfError.new(.DamagedStream, "its JBIG2 data cannot be read") }
+    }
+    cut_rows(s, r, cut)
+}
+
+priv fn out_of_looks() -> PdfError {
+    PdfError.new(.LimitExceeded, "the pictures of this file unpack to far more than its size, and the work limit is used up")
+}
+
+/// Brings rows of bits to the size that the picture says it has, white where there is nothing.
+priv fn cut_rows(s: Shrink, r: Recipe, cut: bool) -> Samples {
+    let stride = (r.width + 7) / 8
+    let ground: u8 = if r.codec == CODEC_FAX && r.fax.black_is_one { 0 } else { 255 }
+    let data: Vec<u8> = Vec.with_capacity(stride * r.height)
+    for y in 0..std.num.min(s.rows, r.height) {
+        let row: [u8] = s.data.view_of()[y * s.out_width..(y + 1) * s.out_width]
+        data.push_bytes(row[0..std.num.min(stride, s.out_width)])
+        data.resize_u8((y + 1) * stride, ground)
+        if s.width < r.width && s.width % 8 != 0 {
+            // the last byte of the row has bits that are not its own
+            let at = y * stride + s.width / 8
+            let own: u8 = 0xffu8 << (8 - s.width % 8).to_u8()
+            data[at] = data[at] & own | ground & ~own
+        }
+    }
+    let missing = s.rows < r.height
+    data.resize_u8(stride * r.height, ground)
+    Samples { width: r.width, height: r.height, parts: 1, bits: 1, data, cut: cut || missing }
+}
+
+// ---- The file ----
+
+/// How opaque each pixel of a picture is.
+priv struct Alpha {
+    width: u64
+    height: u64
+    data: Vec<u8>
+}
+
+/// Makes the file. `left` is the work that may go into it.
+pub fn make_picture(r: Recipe, mut left: u64) -> Made fails { PdfError } {
+    let made = Made {}
+    let alpha: Option<Alpha> = .None
+    if r.mask.len() > 0 {
+        let read = try alpha_of(r.mask[0], mut made, mut left)
+        match move read {
+            .Ok(a) => alpha = move a
+            .Err(e) => made.trouble = "its mask was left out: ${e.message}"
+        }
+    }
+    if alpha is .None && r.keys.len() == 0 && !r.stencil {
+        if as_it_is(r, mut made, mut left) {
+            return made
+        }
+    }
+    let s = samples_of(r, mut left)?
+    if s.cut && made.trouble.len() == 0 {
+        made.trouble = "part of its data is missing or damaged"
+    }
+    if !take_work(mut left, s.width * s.height * s.parts) {
+        fail out_of_looks()
+    }
+    if s.alpha.len() > 0 && alpha is .None {
+        alpha = opacity(s.width, s.height, std.mem.replace(mut s.alpha, []))
+    }
+    let keyed: Vec<u8> = []
+    let raster = colours_of(r, move s, mut made, mut keyed)?
+    if keyed.len() > 0 && alpha is .None {
+        alpha = opacity(raster.width, raster.height, move keyed)
+    }
+    if alpha is .Some(a) {
+        raster = joined_with(raster, a, r, mut left)?
+    }
+    made.width = raster.width
+    made.height = raster.height
+    made.grey = raster.kind == PNG_GREY || raster.kind == PNG_GREY_ALPHA
+    if !take_work(mut left, raster.data.len()) {
+        fail out_of_looks()
+    }
+    made.data = png_file(raster)
+    made
+}
+
+/// Nothing where all is opaque: then the picture needs no mask.
+priv fn opacity(width: u64, height: u64, move data: Vec<u8>) -> Option<Alpha> {
+    for v in data {
+        if v != 255 {
+            return .Some(Alpha { width, height, data })
+        }
+    }
+    .None
+}
+
+priv fn alpha_of(r: Recipe, mut made: Made, mut left: u64) -> Option<Alpha> fails { PdfError } {
+    let s = samples_of(r, mut left)?
+    if s.cut {
+        made.trouble = "part of its mask is missing or damaged"
+    }
+    if s.parts != 1 && s.parts != 3 || !take_work(mut left, 2 * s.width * s.height) {
+        fail PdfError.new(.UnsupportedFeature, "it has colours")
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(s.width * s.height)
+    let stride = (s.width * s.parts * s.bits + 7) / 8
+    let inverted = is_inverted(r.decode)
+    // of a stencil the zeros are painted, of a soft mask the high samples
+    let flip = r.stencil != inverted
+    let full = (1u64 << std.num.min(s.bits, 8)) - 1
+    let shades: [u8; 256] = [0u8; 256]
+    for i in 0u64..256 {
+        let share = std.num.min(i, full).to_f64() / full.to_f64()
+        let v = if r.stencil || r.decode.len() != 2 { if flip { 1.0 - share } else { share } } else { r.decode[0] + share * (r.decode[1] - r.decode[0]) }
+        shades[i] = to_byte(v)
+    }
+    for y in 0..s.height {
+        let row: [u8] = s.data.view_of()[y * stride..(y + 1) * stride]
+        for x in 0..s.width {
+            // of colours the green
+            let k = if s.parts == 3 { 3 * x + 1 } else { x }
+            let v = if s.bits == 8 { row[k] } else if s.bits == 16 { row[2 * k] } else { (row[k * s.bits / 8] >> (8 - s.bits - k * s.bits % 8).to_u8()) & full.to_u8() }
+            out[y * s.width + x] = shades[v.to_u64()]
+        }
+    }
+    opacity(s.width, s.height, move out)
+}
+
+priv fn is_inverted(decode: Vec<f64>) -> bool {
+    if decode.len() < 2 {
+        return false
+    }
+    let i: u64 = 0
+    while i + 1 < decode.len() {
+        if decode[i] != 1.0 || decode[i + 1] != 0.0 {
+            return false
+        }
+        i += 2
+    }
+    true
+}
+
+/// Whether a `/Decode` says the same as none.
+priv fn is_usual(decode: Vec<f64>, space: Option<Space>, bits: u64) -> bool {
+    let i: u64 = 0
+    while i + 1 < decode.len() {
+        let low: f64 = 0.0
+        let high: f64 = 1.0
+        if space is .Some(s) {
+            if s.family == SPACE_TABLE {
+                high = ((1u64 << bits) - 1).to_f64()
+            } else if i + 1 < s.ranges.len() {
+                low = s.ranges[i]
+                high = s.ranges[i + 1]
+            }
+        }
+        if decode[i] != low || decode[i + 1] != high {
+            return false
+        }
+        i += 2
+    }
+    true
+}
+
+/// Takes the bytes of the PDF as they are where those show the picture as the page does: a JPEG or JPEG 2000 file, or
+/// samples that are packed as PNG packs them.
+priv fn as_it_is(r: Recipe, mut made: Made, mut left: u64) -> bool {
+    let family: u8 = if r.space is .Some(s) { s.family } else { 255 }
+    let usual = is_usual(r.decode, r.space, r.bits)
+    if r.codec == CODEC_NONE {
+        return usual && packed_as_png(r, family, mut made, mut left)
+    }
+    if r.codec != CODEC_JPEG && r.codec != CODEC_JPEG2000 || r.cut {
+        return false
+    }
+    let status: u32 = 0
+    let data = if r.steps[0].filter == FILTER_IMAGE { r.data.clone() } else { decode_chain(r.data.view_of(), r.steps.view_of(), MAX_MADE, mut status) }
+    if status & ~DECODE_CHECKED != 0 {
+        return false
+    }
+    let d: [u8] = data.view_of()
+    if r.codec == CODEC_JPEG2000 {
+        let .Some(shown) = jpeg2000_shows(d, r.space, r.in_data > 0) else { return false }
+        if !usual || !shown.0 {
+            return false
+        }
+        made.width = shown.1
+        made.height = shown.2
+        made.grey = shown.3
+        made.format = FORMAT_JPEG2000
+        made.original = true
+        made.data = move data
+        return true
+    }
+    let .Some(h) = jpeg_head(d) else { return false }
+    // without its first mark no program takes it for a JPEG
+    let .Some(start) = h.start else { return false }
+    // of four inks programs take the numbers for light, as Adobe writes them, and only its marker makes that sure
+    let marked = h.parts == 4 && !h.adobe
+    if !h.common || h.bits != 8 || !marked && h.mixed_alone() != h.mixed_in_pdf(r.transform) {
+        return false
+    }
+    let fits = if h.parts == 1 {
+        usual && (family == SPACE_GREY || family == 255 || (family == SPACE_RGB || family == SPACE_CMYK))
+    } else if h.parts == 3 {
+        usual && (family == SPACE_RGB || family == 255 || family == SPACE_GREY || family == SPACE_CMYK)
+    } else {
+        h.parts == 4 && (family == SPACE_CMYK || family == 255) && is_inverted(r.decode)
+    }
+    if !fits {
+        return false
+    }
+    made.width = h.width
+    made.height = h.height
+    made.grey = h.parts == 1
+    made.approximate = h.parts == 4
+    made.format = FORMAT_JPEG
+    made.original = true
+    if marked {
+        let out = d[start..start + 2].to_vec()
+        out.push_bytes([0xffu8, 0xee, 0, 14])
+        push_text(mut out, "Adobe")
+        out.push_bytes([0u8, 100, 0, 0, 0, 0, if h.mixed_in_pdf(r.transform) { 2 } else { 0 }])
+        out.push_bytes(d[start + 2..])
+        made.data = move out
+        made.original = false
+        return true
+    }
+    if r.space is .Some(s) {
+        if s.profile.len() > 0 && !h.profile && s.parts == h.parts {
+            // the numbers mean other colours than those of a file that says nothing
+            let out = d[start..h.room_at].to_vec()
+            put_profile(mut out, s.profile.view_of())
+            out.push_bytes(d[h.room_at..])
+            made.data = move out
+            made.original = false
+            return true
+        }
+    }
+    made.data = if start == 0 { move data } else { d[start..].to_vec() }
+    true
+}
+
+/// An ICC profile as segments of a JPEG file (ICC.1:2010, annex B.4).
+priv fn put_profile(mut out: Vec<u8>, profile: [u8]) {
+    let room: u64 = 65_519
+    let count = (profile.len() + room - 1) / room
+    if count > 255 {
+        return
+    }
+    for k in 0..count {
+        let part = profile[k * room..std.num.min((k + 1) * room, profile.len())]
+        let length = part.len() + 16
+        out.push_bytes([0xffu8, 0xe2, (length >> 8).to_u8(), (length & 255).to_u8()])
+        push_text(mut out, "ICC_PROFILE")
+        out.push_bytes([0u8, (k + 1).to_u8(), count.to_u8()])
+        out.push_bytes(part)
+    }
+}
+
+/// PDF can keep samples as PNG does, filtered and compressed. They are unpacked only to see that all is there.
+priv fn packed_as_png(r: Recipe, family: u8, mut made: Made, mut left: u64) -> bool {
+    if r.steps.len() != 1 || r.steps[0].filter != FILTER_FLATE || r.steps[0].predictor < 10 || r.cut || r.bits > 8 && family == SPACE_TABLE {
+        return false
+    }
+    let .Some(space) = r.space else { return false }
+    if family != SPACE_GREY && family != SPACE_RGB && family != SPACE_TABLE {
+        return false
+    }
+    let step = r.steps[0]
+    if step.colors != space.parts.to_i64() || step.bits != r.bits.to_i64() || step.columns != r.width.to_i64() || (family == SPACE_RGB && r.bits < 8) {
+        return false
+    }
+    let stride = (r.width * space.parts * r.bits + 7) / 8 + 1
+    let size = stride * r.height
+    if size > MAX_MADE || !take_work(mut left, size) {
+        return false
+    }
+    let rows: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: size + 1, max_blocks: 1_000_000_000, size_hint: size }
+    let done = try std.compress.deflate.inflate_zlib_prefix_into(r.data.view_of(), options, mut rows)
+    let used: u64 = 0
+    if done is .Ok(prefix) {
+        if prefix is .Complete { consumed, .. } {
+            used = consumed
+        }
+    }
+    if used == 0 || rows.len() != size {
+        return false
+    }
+    for y in 0..r.height {
+        if rows[y * stride] > 4 {
+            return false
+        }
+    }
+    let palette = space.table.clone()
+    if family == SPACE_TABLE {
+        // every number that can stand in the rows needs its colour
+        palette.resize_u8(3 * (1u64 << r.bits), 0)
+    }
+    let kind = if family == SPACE_TABLE { PNG_PALETTE } else if family == SPACE_RGB { PNG_RGB } else { PNG_GREY }
+    made.data = png_around(r.width, r.height, r.bits, kind, palette.view_of(), space.profile.view_of(), r.data.view_of()[0..used])
+    made.width = r.width
+    made.height = r.height
+    made.grey = kind == PNG_GREY
+    made.approximate = space.approximate
+    true
+}
+
+/// The space of samples whose PDF names none, or one that does not go with them.
+priv fn usual_space(parts: u64) -> Space {
+    Space.plain(if parts >= 4 { SPACE_CMYK } else if parts == 3 { SPACE_RGB } else { SPACE_GREY })
+}
+
+/// Turns samples into those of a PNG file. `keyed` gets the opacity of the pixels when some colours are not to be painted.
+priv fn colours_of(r: Recipe, move s: Samples, mut made: Made, mut keyed: Vec<u8>) -> Raster fails { PdfError } {
+    if r.stencil {
+        if s.parts != 1 || s.bits != 1 {
+            fail PdfError.new(.UnsupportedFeature, "it is a stencil of more than one bit")
+        }
+        // where nothing is painted a program that knows no opacity shows the opposite, so that something is seen
+        let light = light_of(r.paint[0], r.paint[1], r.paint[2])
+        let other: u8 = if light < 128 { 255 } else { 0 }
+        let palette: Vec<u8> = []
+        let first = !is_inverted(r.decode)
+        palette.push_bytes(if first { [r.paint[0], r.paint[1], r.paint[2], other, other, other] } else { [other, other, other, r.paint[0], r.paint[1], r.paint[2]] })
+        return Raster { width: s.width, height: s.height, kind: PNG_PALETTE, bits: 1, data: move s.data, palette, clear: if first { [255, 0] } else { [0, 255] } }
+    }
+    let space = usual_space(s.parts)
+    let own = false
+    if r.space is .Some(given) {
+        if given.parts == s.parts {
+            space = given.clone()
+            own = true
+        }
+    }
+    if !own && s.space is .Some(said) {
+        if said.parts == s.parts {
+            space = said.clone()
+        }
+    }
+    made.approximate = space.approximate
+    let decode: Vec<f64> = if r.decode.len() == 2 * s.parts { r.decode.clone() } else { [] }
+    let usual = decode.len() == 0 || is_usual(decode, .Some(space.clone()), s.bits)
+    let inverted = !usual && space.family != SPACE_TABLE && space.ranges.len() == 0 && is_inverted(decode)
+    let keys: Vec<u64> = if r.keys.len() == 2 * s.parts { r.keys.clone() } else { [] }
+    if s.parts == 1 && s.bits <= 8 {
+        return one_part(mut s, space, decode, keys)
+    }
+    if keys.len() > 0 {
+        key_out(s, keys, mut keyed)
+    }
+    let plain = space.family == SPACE_GREY || space.family == SPACE_RGB
+    if plain && s.bits >= 8 && (usual || inverted) {
+        let kind = if space.family == SPACE_RGB { PNG_RGB } else { PNG_GREY }
+        let data = std.mem.replace(mut s.data, [])
+        if inverted {
+            for i in 0..data.len() {
+                data[i] = ~data[i]
+            }
+        }
+        return Raster { width: s.width, height: s.height, kind, bits: s.bits, data, profile: space.profile.clone() }
+    }
+    mixed_parts(s, space, decode)
+}
+
+/// Pixels of one sample of up to 8 bits: a table says the colour of each number.
+priv fn one_part(mut s: Samples, space: Space, decode: Vec<f64>, keys: Vec<u64>) -> Raster {
+    let count = 1u64 << s.bits
+    let last = (count - 1).to_f64()
+    let low: f64 = 0.0
+    let high = if space.family == SPACE_TABLE { last } else { 1.0 }
+    if decode.len() == 2 {
+        low = decode[0]
+        high = decode[1]
+    }
+    let palette: Vec<u8> = []
+    let grey = true
+    let rising = true
+    let falling = true
+    let v: [f64; 1] = [0.0f64]
+    for i in 0..count {
+        v[0] = low + i.to_f64() * (high - low) / last
+        if space.family == SPACE_TABLE {
+            v[0] = std.f64.round(v[0])
+        }
+        let c = space.rgb(v)
+        palette.push_bytes(c)
+        grey = grey && c[0] == c[1] && c[1] == c[2]
+        rising = rising && c[0].to_u64() == i * 255 / (count - 1)
+        falling = falling && c[0].to_u64() == (count - 1 - i) * 255 / (count - 1)
+    }
+    // a profile for colours does not go with a grey file
+    grey = grey && (space.profile.len() == 0 || space.family == SPACE_GREY)
+    let data = std.mem.replace(mut s.data, [])
+    if keys.len() == 0 && grey && (rising || falling || s.bits == 8) {
+        if !rising {
+            for i in 0..data.len() {
+                data[i] = if falling { ~data[i] } else { palette[3 * data[i].to_u64()] }
+            }
+        }
+        return Raster { width: s.width, height: s.height, kind: PNG_GREY, bits: s.bits, data, profile: space.profile.clone() }
+    }
+    let clear: Vec<u8> = []
+    if keys.len() == 2 && keys[0] < count {
+        for i in 0..std.num.min(keys[1] + 1, count) {
+            clear.push(if i >= keys[0] { 0 } else { 255 })
+        }
+    }
+    if s.bits == 8 {
+        // colours that no pixel has are left off the end
+        let most: u8 = 0
+        for b in data {
+            most = if b > most { b } else { most }
+        }
+        palette.truncate(3 * (most.to_u64() + 1))
+        clear.truncate(most.to_u64() + 1)
+    }
+    Raster { width: s.width, height: s.height, kind: PNG_PALETTE, bits: s.bits, data, palette, clear, profile: if space.family == SPACE_GREY { [] } else { space.profile.clone() } }
+}
+
+@inline
+priv fn sample_at(row: [u8], k: u64, bits: u64) -> u64 {
+    if bits == 8 {
+        row[k].to_u64()
+    } else if bits == 16 {
+        row[2 * k].to_u64() << 8 | row[2 * k + 1].to_u64()
+    } else {
+        (row[k * bits / 8].to_u64() >> (8 - bits - k * bits % 8)) & ((1u64 << bits) - 1)
+    }
+}
+
+/// Pixels whose samples all lie within the ranges are not painted.
+priv fn key_out(s: Samples, keys: Vec<u64>, mut keyed: Vec<u8>) {
+    let stride = (s.width * s.parts * s.bits + 7) / 8
+    keyed.reserve(s.width * s.height)
+    for y in 0..s.height {
+        let row: [u8] = s.data.view_of()[y * stride..(y + 1) * stride]
+        for x in 0..s.width {
+            let inside = true
+            for k in 0..s.parts {
+                let v = sample_at(row, x * s.parts + k, s.bits)
+                if v < keys[2 * k] || v > keys[2 * k + 1] {
+                    inside = false
+                    break
+                }
+            }
+            keyed.push(if inside { 0 } else { 255 })
+        }
+    }
+}
+
+/// Colours kept in the hope that they come again.
+const KEPT_COLOURS: u64 = 4096
+
+/// Pixels of several samples, or of 16 bits, that have to be calculated: 8 bits for each of red, green and blue.
+priv fn mixed_parts(s: Samples, space: Space, decode: Vec<f64>) -> Raster {
+    let n = s.parts
+    let stride = (s.width * n * s.bits + 7) / 8
+    // the value of each part for the first 8 bits of its sample
+    let shares: Vec<f64> = []
+    let bytes: Vec<u8> = []
+    let count = 1u64 << std.num.min(s.bits, 8)
+    for k in 0..n {
+        let low = if decode.len() > 0 { decode[2 * k] } else if space.ranges.len() > 0 { space.ranges[2 * k] } else { 0.0 }
+        let high = if decode.len() > 0 { decode[2 * k + 1] } else if space.ranges.len() > 0 { space.ranges[2 * k + 1] } else { 1.0 }
+        for i in 0u64..256 {
+            let v = low + std.num.min(i, count - 1).to_f64() * (high - low) / (count - 1).to_f64()
+            shares.push(v)
+            bytes.push(to_byte(v))
+        }
+    }
+    let grey = space.family == SPACE_GREY || space.family == SPACE_BLACK || space.family == SPACE_TUNED && n == 1
+    let out: Vec<u8> = Vec.with_capacity(s.width * s.height * (if grey { 1 } else { 3 }))
+    let v: [f64; 32] = [0.0f64; 32]
+    let now: [u8; 32] = [0u8; 32]
+    let seen: Vec<u64> = Vec.filled(KEPT_COLOURS, 0u64)
+    let kept: Vec<[u8; 3]> = Vec.filled(KEPT_COLOURS, [0u8, 0, 0])
+    for y in 0..s.height {
+        let row: [u8] = s.data.view_of()[y * stride..(y + 1) * stride]
+        for x in 0..s.width {
+            for k in 0..n {
+                let at = x * n + k
+                now[k] = if s.bits == 8 { row[at] } else if s.bits == 16 { row[2 * at] } else { sample_at(row, at, s.bits).to_u8() }
+            }
+            if space.family == SPACE_CMYK {
+                out.push_bytes(inks_to_rgb(bytes[now[0].to_u64()], bytes[256 + now[1].to_u64()], bytes[512 + now[2].to_u64()], bytes[768 + now[3].to_u64()]))
+                continue
+            }
+            if space.family == SPACE_RGB {
+                out.push_bytes([bytes[now[0].to_u64()], bytes[256 + now[1].to_u64()], bytes[512 + now[2].to_u64()]])
+                continue
+            }
+            let mark: u64 = 0x9e3779b97f4a7c15
+            for k in 0..n {
+                mark = (mark ^ now[k].to_u64()).wrapping_mul(0x100000001b3)
+            }
+            mark = std.hash.mix64(mark) | 1
+            let slot = mark >> 52
+            if seen[slot] != mark {
+                for k in 0..n {
+                    v[k] = shares[256 * k + now[k].to_u64()]
+                }
+                seen[slot] = mark
+                kept[slot] = space.rgb(v[0..n])
+            }
+            if grey {
+                out.push(kept[slot][0])
+            } else {
+                out.push_bytes(kept[slot])
+            }
+        }
+    }
+    Raster { width: s.width, height: s.height, kind: if grey { PNG_GREY } else { PNG_RGB }, bits: 8, data: out, profile: space.profile.clone() }
+}
+
+/// Joins colours and opacity. Where one of them has more pixels the other is made as large, so that nothing is lost of either.
+priv fn joined_with(r: Raster, a: Alpha, recipe: Recipe, mut left: u64) -> Raster fails { PdfError } {
+    let width = std.num.max(r.width, a.width)
+    let height = std.num.max(r.height, a.height)
+    let grey = r.kind == PNG_GREY
+    let parts: u64 = if grey { 1 } else { 3 }
+    if width * height * (parts + 1) > MAX_MADE {
+        fail picture_too_large()
+    }
+    if !take_work(mut left, width * height * (parts + 1)) {
+        fail out_of_looks()
+    }
+    let matte: [u8; 3] = [0u8; 3]
+    let mixed = false
+    if recipe.matte.len() > 0 && recipe.space is .Some(s) {
+        if s.parts == recipe.matte.len() && s.family != SPACE_TABLE {
+            matte = s.rgb(recipe.matte.view_of())
+            mixed = true
+        }
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(width * height * (parts + 1))
+    let stride = r.stride()
+    let line: Vec<u8> = Vec.zeroed_u8(r.width * parts)
+    let last: u64 = std.u64.MAX
+    let shade = 255 / ((1u64 << std.num.min(r.bits, 8)) - 1)
+    let level = width == r.width
+    let same = width == a.width
+    for y in 0..height {
+        let from = y * r.height / height
+        if from != last {
+            last = from
+            let row: [u8] = r.data.view_of()[from * stride..(from + 1) * stride]
+            for x in 0..r.width * (if r.kind == PNG_PALETTE { 1 } else { parts }) {
+                let v = if r.bits == 16 { row[2 * x].to_u64() } else { sample_at(row, x, r.bits) }
+                if r.kind == PNG_PALETTE {
+                    for k in 0u64..3 {
+                        line[3 * x + k] = if 3 * v + k < r.palette.len() { r.palette[3 * v + k] } else { 0 }
+                    }
+                } else {
+                    line[x] = (v * shade).to_u8()
+                }
+            }
+        }
+        let cover: [u8] = a.data.view_of()[(y * a.height / height) * a.width..(y * a.height / height + 1) * a.width]
+        let to: [u8] = out.slice_mut(y * width * (parts + 1), (y + 1) * width * (parts + 1))
+        for x in 0..width {
+            let i = if level { x } else { x * r.width / width }
+            let alpha = cover[if same { x } else { x * a.width / width }]
+            let at = x * (parts + 1)
+            for k in 0..parts {
+                let v = line[i * parts + k]
+                to[at + k] = if mixed && alpha > 0 {
+                    // the samples hold the colour as it lies on the matte
+                    let m = matte[k].to_i32()
+                    clamp_sample(std.f64.round(m.to_f64() + (v.to_i32() - m).to_f64() * 255.0 / alpha.to_f64()).to_i32())
+                } else {
+                    v
+                }
+            }
+            to[at + parts] = alpha
+        }
+    }
+    let profile = r.profile.clone()
+    Raster { width, height, kind: if grey { PNG_GREY_ALPHA } else { PNG_RGB_ALPHA }, bits: 8, data: out, profile }
+}

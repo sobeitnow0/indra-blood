@@ -1,0 +1,243 @@
+// Parts of embedded font programs: the TrueType `cmap` table (OpenType) and the encoding array of a
+// Type 1 program (Adobe Type 1 Font Format).
+namespace pdfblood
+
+priv fn be16(d: [u8], at: u64) -> u32 {
+    if at + 2 > d.len() {
+        return 0
+    }
+    (d[at].to_u32() << 8) | d[at + 1].to_u32()
+}
+
+priv fn be32at(d: [u8], at: u64) -> u32 {
+    if at + 4 > d.len() {
+        return 0
+    }
+    (be16(d, at) << 16) | be16(d, at + 2)
+}
+
+@derive(Copy)
+pub struct GlyphChar {
+    glyph: u32
+    char: u32
+}
+
+priv fn add_mapping(mut out: Vec<GlyphChar>, glyph: u32, char: u32) {
+    if glyph != 0 && out.len() < MAX_FONT_ENTRIES {
+        out.push(GlyphChar { glyph, char })
+    }
+}
+
+priv fn format_4(d: [u8], at: u64, offset_from_entry: bool, mut work: u64, mut out: Vec<GlyphChar>) {
+    let segments = be16(d, at + 6).to_u64() / 2
+    let ends = at + 14
+    let starts = ends + 2 * segments + 2
+    let deltas = starts + 2 * segments
+    let ranges = deltas + 2 * segments
+    for i in 0..segments {
+        if ranges + 2 * i + 2 > d.len() || work > MAX_FONT_ENTRIES {
+            break
+        }
+        let end = be16(d, ends + 2 * i)
+        let start = be16(d, starts + 2 * i)
+        let delta = be16(d, deltas + 2 * i)
+        let range = be16(d, ranges + 2 * i)
+        let code = start
+        while code <= end && work <= MAX_FONT_ENTRIES {
+            work += 1
+            let glyph: u32 = 0
+            if range == 0 {
+                glyph = (code + delta) & 0xffff
+            } else {
+                // The offset counts from this entry; the reference counts from the array's start.
+                let base = if offset_from_entry { ranges + 2 * i } else { ranges }
+                let address = base + range.to_u64() + 2 * (code - start).to_u64()
+                glyph = be16(d, address)
+                if glyph != 0 {
+                    glyph = (glyph + delta) & 0xffff
+                }
+            }
+            add_mapping(mut out, glyph, code)
+            code += 1
+        }
+    }
+}
+
+priv fn format_2(d: [u8], at: u64, mut out: Vec<GlyphChar>) {
+    let keys = at + 6
+    let headers = keys + 512
+    for high in 0u64..256 {
+        let k = be16(d, keys + 2 * high).to_u64() / 8
+        let header = headers + 8 * k
+        if header + 8 > d.len() {
+            continue
+        }
+        let first = be16(d, header)
+        let count = be16(d, header + 2)
+        let delta = be16(d, header + 4)
+        let range = be16(d, header + 6).to_u64()
+        let n = if count > 256 { 256 } else { count }
+        for j in 0..n {
+            // the offset counts from the idRangeOffset entry itself
+            let address = header + 6 + range + 2 * j.to_u64()
+            let glyph = be16(d, address)
+            if glyph != 0 {
+                let code = if k == 0 { first + j } else { (high.to_u32() << 8) | (first + j) }
+                if k != 0 || first + j == high.to_u32() {
+                    add_mapping(mut out, (glyph + delta) & 0xffff, code)
+                }
+            }
+        }
+    }
+}
+
+/// The (glyph, character) pairs of the Unicode subtables, sorted by glyph, one per glyph: the
+/// highest character wins. `read` counts the pairs gone through.
+pub fn truetype_glyph_chars(d: [u8], offset_from_entry: bool, mut read: u64) -> Vec<GlyphChar> {
+    let out: Vec<GlyphChar> = []
+    let tables = be16(d, 4).to_u64()
+    let cmap: u64 = 0
+    for i in 0..tables {
+        let record = 12 + 16 * i
+        if record + 16 > d.len() {
+            break
+        }
+        if same_bytes(d[record..record + 4], "cmap") {
+            cmap = be32at(d, record + 8).to_u64()
+        }
+    }
+    if cmap == 0 || cmap + 4 > d.len() {
+        return out
+    }
+    let count = be16(d, cmap + 2).to_u64()
+    let done: Vec<u64> = []
+    for i in 0..count {
+        let record = cmap + 4 + 8 * i
+        if record + 8 > d.len() || done.len() >= 16 {
+            break
+        }
+        let platform = be16(d, record)
+        let encoding = be16(d, record + 2)
+        if !(platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10))) {
+            continue
+        }
+        let at = cmap + be32at(d, record + 4).to_u64()
+        if at + 6 > d.len() || done.contains(at) {
+            continue
+        }
+        done.push(at)
+        let format = be16(d, at)
+        if format == 0 {
+            for code in 0u64..256 {
+                if at + 6 + code < d.len() {
+                    add_mapping(mut out, d[at + 6 + code].to_u32(), code.to_u32())
+                }
+            }
+        } else if format == 2 {
+            format_2(d, at, mut out)
+        } else if format == 4 {
+            format_4(d, at, offset_from_entry, mut read, mut out)
+        } else if format == 6 {
+            let first = be16(d, at + 6)
+            let n = be16(d, at + 8)
+            for j in 0..n {
+                add_mapping(mut out, be16(d, at + 10 + 2 * j.to_u64()), first + j)
+            }
+        } else if format == 10 {
+            let first = be32at(d, at + 12)
+            let n = be32at(d, at + 16).to_u64()
+            let room = if at + 20 > d.len() { 0 } else { (d.len() - at - 20) / 2 }
+            for j in 0..(if n > room { room } else { n }) {
+                read += 1
+                if read > MAX_FONT_ENTRIES {
+                    break
+                }
+                let code = first.to_u64() + j
+                if code <= 0x10ffff {
+                    add_mapping(mut out, be16(d, at + 20 + 2 * j), code.to_u32())
+                }
+            }
+        } else if format == 12 {
+            let groups = be32at(d, at + 12).to_u64()
+            for g in 0..groups {
+                let group = at + 16 + 12 * g
+                if group + 12 > d.len() || read > MAX_FONT_ENTRIES {
+                    break
+                }
+                let start = be32at(d, group).to_u64()
+                let end = be32at(d, group + 4).to_u64()
+                let glyph = be32at(d, group + 8).to_u64()
+                if end < start || end > 0x10ffff {
+                    continue
+                }
+                loop (code: u64 = start) {
+                    if code > end || read > MAX_FONT_ENTRIES {
+                        break
+                    }
+                    read += 1
+                    let id = glyph + (code - start)
+                    if id <= 0xffffff {
+                        add_mapping(mut out, id.to_u32(), code.to_u32())
+                    }
+                    continue(code + 1)
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => if a.glyph != b.glyph { a.glyph.cmp(b.glyph) } else { a.char.cmp(b.char) } }
+    let kept: u64 = 0
+    for i in 0..out.len() {
+        let e = out[i]
+        if kept > 0 && out[kept - 1].glyph == e.glyph {
+            // a no-break space does not replace a space
+            if !(e.char == 0xa0 && out[kept - 1].char == 32) {
+                out[kept - 1] = e
+            }
+        } else {
+            out[kept] = e
+            kept += 1
+        }
+    }
+    out.truncate(kept)
+    out
+}
+
+/// One `dup CODE /name put` of a Type 1 encoding: the code and where the name lies.
+@derive(Copy)
+pub struct Type1Entry {
+    code: u64
+    from: u64
+    to: u64
+}
+
+pub fn type1_encoding(d: [u8]) -> Vec<Type1Entry> {
+    let out: Vec<Type1Entry> = []
+    loop (from: u64 = 0) {
+        let found = std.bytes.find(d, from, d.len(), b"dup")
+        if found >= d.len() || out.len() >= 4096 {
+            break
+        }
+        let after = found + 3
+        let i = skip_space(d, after)
+        if i > after {
+            let code = read_number(d, i)
+            if code.ok && !code.real && code.int >= 0 && code.int <= 255 {
+                let j = skip_space(d, code.end)
+                if at(d, j) == '/' {
+                    let end = loop (k: u64 = j + 1) {
+                        if k >= d.len() || is_space(d[k]) || is_delimiter(d[k]) {
+                            break k
+                        }
+                        continue(k + 1)
+                    }
+                    let m = skip_space(d, end)
+                    if m + 3 <= d.len() && same_bytes(d[m..m + 3], "put") {
+                        out.push(Type1Entry { code: code.int.to_u64(), from: j + 1, to: end })
+                    }
+                }
+            }
+        }
+        continue(after)
+    }
+    out
+}

@@ -1,0 +1,312 @@
+// JPEG 2000 pictures in full: all their components, and what their file says of colours and opacity (ITU-T T.800, annexes G
+// and I).
+namespace pdfblood
+
+/// What the boxes before the codestream say; the usual values for a bare codestream.
+pub struct Jp2Head {
+    /// Where the codestream starts.
+    start: u64 = 0
+    boxed: bool = false
+    /// The number of a colour space (table I.10): 16 sRGB, 17 grey, 18 YCbCr, 12 inks; 0 when not said.
+    colours: u64 = 0
+    /// It holds an ICC profile.
+    profile: bool = false
+    /// Colours by number: columns, and their values one row after another, brought to 8 bits.
+    columns: u64 = 0
+    palette: Vec<u8> = []
+    /// What each channel is made of: a component, and a column of the palette or none.
+    channels: Vec<(u64, Option<u64>)> = []
+    /// The channel that says how opaque a pixel is.
+    opacity: Option<u64> = Option.None
+}
+
+pub fn jp2_head(d: [u8]) -> Option<Jp2Head> {
+    let h = Jp2Head {}
+    if d.len() > 4 && d[0] == 0xff && d[1] == 0x4f {
+        return .Some(h)
+    }
+    h.boxed = true
+    let at: u64 = 0
+    let boxes: u64 = 0
+    while at + 8 <= d.len() && boxes < 1000 {
+        boxes += 1
+        let length = be(d, at, 4)
+        let head: u64 = 8
+        if length == 1 {
+            length = be(d, at + 8, 8)
+            head = 16
+        }
+        let name: [u8] = d[at + 4..at + 8]
+        if same_bytes(name, "jp2c") {
+            h.start = std.num.min(at + head, d.len())
+            return .Some(h)
+        }
+        if same_bytes(name, "jp2h") {
+            // the header's own boxes follow
+            at += head
+            continue
+        }
+        if length < head || length > d.len() - at {
+            return .None
+        }
+        let b: [u8] = d[at + head..at + length]
+        if same_bytes(name, "colr") && b.len() >= 7 && h.colours == 0 && !h.profile {
+            if b[0] == 1 {
+                h.colours = be(b, 3, 4)
+            } else {
+                h.profile = true
+            }
+        } else if same_bytes(name, "pclr") && b.len() >= 3 {
+            h.read_palette(b)
+        } else if same_bytes(name, "cmap") {
+            for i in 0..b.len() / 4 {
+                h.channels.push((be(b, 4 * i, 2), if b[4 * i + 2] == 1 { .Some(b[4 * i + 3].to_u64()) } else { .None }))
+            }
+        } else if same_bytes(name, "cdef") {
+            for i in 0..std.num.min(be(b, 0, 2), b.len() / 6) {
+                let kind = be(b, 4 + 6 * i, 2)
+                if kind == 1 || kind == 2 {
+                    h.opacity = .Some(be(b, 2 + 6 * i, 2))
+                }
+            }
+        }
+        at += length
+    }
+    .None
+}
+
+priv fn Jp2Head.read_palette(mut h: Jp2Head, b: [u8]) {
+    let count = be(b, 0, 2)
+    let columns = b[2].to_u64()
+    if count > 1024 || columns == 0 || columns > 4 || b.len() < 3 + columns {
+        return
+    }
+    let at = 3 + columns
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        for k in 0..columns {
+            let bits = (b[3 + k] & 127).to_u64() + 1
+            let wide = (bits + 7) / 8
+            out.push(to_bits(be(b, at, wide), bits, 8).to_u8())
+            at += wide
+        }
+    }
+    h.columns = columns
+    h.palette = move out
+}
+
+/// Brings a sample from one number of bits to another, so that the highest stays the highest.
+@inline
+priv fn to_bits(v: u64, from: u64, to: u64) -> u64 {
+    if from == to {
+        return v
+    }
+    let most = (1u64 << from) - 1
+    (std.num.min(v, most) * ((1u64 << to) - 1) + most / 2) / most
+}
+
+/// Whether a program that opens the file by itself shows it as the PDF does, its size, and whether it is grey. `opaque_said`:
+/// the PDF heeds the opacity in the file.
+pub fn jpeg2000_shows(d: [u8], space: Option<Space>, opacity_counts: bool) -> Option<(bool, u64, u64, bool)> {
+    let .Some(h) = jp2_head(d) else { return .None }
+    // the sizes stand first in the codestream
+    if h.start + 6 > d.len() || be(d, h.start, 4) != 0xff4fff51 {
+        return .None
+    }
+    let length = be(d, h.start + 4, 2)
+    if length < 2 || h.start + 4 + length > d.len() {
+        return .None
+    }
+    let .Some(s) = read_sizes(d[h.start + 6..h.start + 4 + length]) else { return .None }
+    let parts = if h.channels.len() > 0 { h.channels.len() } else { s.parts.len() }
+    let clear = h.opacity is .Some(_)
+    parts -= if clear { 1 } else { 0 }
+    let fits = parts == 1 || parts == 3
+    if space is .Some(c) {
+        fits = fits && c.parts == parts && (c.family == SPACE_GREY || c.family == SPACE_RGB) && (c.profile.len() == 0 || h.profile)
+    }
+    .Some((fits && clear == opacity_counts, s.x1 - s.x0, s.y1 - s.y0, parts == 1))
+}
+
+/// Decodes the whole picture. With `numbers` its samples are places in a table and stay as they are. `opacity` is the PDF's
+/// `/SMaskInData`.
+pub fn jpeg2000_samples(d: [u8], numbers: bool, opacity: i64, most: u64, mut cramped: bool, mut left: u64) -> Option<Samples> {
+    let .Some(h) = jp2_head(d) else { return .None }
+    let .Some(c) = read_codestream(d, h.start, most, mut cramped, mut left) else { return .None }
+    let s = c.sizes
+    let width = s.x1 - s.x0
+    let height = s.y1 - s.y0
+    let count = s.parts.len()
+    if width * height * count > most {
+        cramped = true
+        return .None
+    }
+    // whole numbers of up to 16 bits; finer ones lose the rest
+    let planes: Vec<Vec<u16>> = []
+    for k in 0..count {
+        let p = s.parts[k]
+        planes.push(Vec.filled((up(s.x1, p.2) - up(s.x0, p.2)) * (up(s.y1, p.3) - up(s.y0, p.3)), 0u16))
+    }
+    let cut = false
+    let any = false
+    let blocks: u64 = 0
+    for i in 0..c.tiles.len() {
+        let (x0, y0, x1, y1) = c.tile_box(i)
+        if x1 <= x0 || y1 <= y0 {
+            continue
+        }
+        if c.tiles[i].len() == 0 {
+            cut = true
+            continue
+        }
+        let done = whole_tile(c.tiles[i].view_of(), c.rules_of(i), s, x0, y0, x1, y1, mut blocks, mut left, mut planes)
+        if left == 0 {
+            return .None
+        }
+        any = any || done
+        cut = cut || !done
+    }
+    if !any {
+        return .None
+    }
+    // places in a table of the PDF do not go through one of the file
+    let channels = if numbers { [] } else { h.channels.clone() }
+    if channels.len() == 0 {
+        for k in 0..count {
+            channels.push((k, .None))
+        }
+    }
+    let colours: Vec<(u64, Option<u64>)> = []
+    let clear: Option<(u64, Option<u64>)> = .None
+    // the fourth of four channels without a word on it is opacity when the PDF says there is some
+    let last = if opacity > 0 && h.opacity is .None && (channels.len() == 2 || channels.len() == 4) { Option.Some(channels.len() - 1) } else { h.opacity }
+    for k in 0..channels.len() {
+        if channels[k].0 >= count {
+            return .None
+        }
+        if last is .Some(o) && o == k {
+            clear = .Some(channels[k])
+        } else {
+            colours.push(channels[k])
+        }
+    }
+    if colours.len() == 2 || colours.len() > 4 {
+        colours.truncate(if colours.len() == 2 { 1 } else { 3 })
+    }
+    if colours.len() == 0 {
+        return .None
+    }
+    let bits: u64 = 8
+    for one in colours {
+        bits = if one.1 is .None && s.parts[one.0].0 > 8 && !numbers { 16 } else { bits }
+    }
+    let n = colours.len()
+    let out = Samples { width, height, parts: n, bits, data: Vec.zeroed_u8(width * height * n * bits / 8), cut }
+    let ycc = h.colours == 18 && n == 3 && bits == 8
+    out.space = if h.colours == 17 && n == 1 { .Some(Space.plain(SPACE_GREY)) } else if h.colours == 12 && n == 4 { .Some(Space.plain(SPACE_CMYK)) } else { .None }
+    let line: Vec<u16> = Vec.filled(width, 0u16)
+    for y in 0..height {
+        let to: [u8] = out.data.slice_mut(y * width * n * bits / 8, (y + 1) * width * n * bits / 8)
+        for k in 0..n {
+            channel_row(h, s, planes, colours[k], y, if numbers { 0 } else { bits }, mut line)
+            if bits == 16 {
+                for x in 0..width {
+                    to[2 * (x * n + k)] = (line[x] >> 8).to_u8()
+                    to[2 * (x * n + k) + 1] = (line[x] & 255).to_u8()
+                }
+            } else {
+                for x in 0..width {
+                    to[x * n + k] = line[x].to_u8()
+                }
+            }
+        }
+        if ycc {
+            for x in 0..width {
+                let luma = to[3 * x].to_i32()
+                let b = to[3 * x + 1].to_i32() - 128
+                let r = to[3 * x + 2].to_i32() - 128
+                to[3 * x] = clamp_sample(luma + ((91881 * r + 32768) >> 16))
+                to[3 * x + 1] = clamp_sample(luma + ((32768 - 22554 * b - 46802 * r) >> 16))
+                to[3 * x + 2] = clamp_sample(luma + ((116130 * b + 32768) >> 16))
+            }
+        }
+    }
+    if opacity > 0 && clear is .Some(channel) {
+        out.alpha.reserve(width * height)
+        for y in 0..height {
+            channel_row(h, s, planes, channel, y, 8, mut line)
+            for v in line {
+                out.alpha.push(v.to_u8())
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// One row of a channel, brought to `bits`; 0 leaves the samples as they are.
+priv fn channel_row(h: Jp2Head, s: Sizes, planes: Vec<Vec<u16>>, channel: (u64, Option<u64>), y: u64, bits: u64, mut line: Vec<u16>) {
+    let p = s.parts[channel.0]
+    let own = std.num.min(p.0, 16)
+    let across = up(s.x1, p.2) - up(s.x0, p.2)
+    let down = up(s.y1, p.3) - up(s.y0, p.3)
+    let row = std.num.min((s.y0 + y) / p.3 - std.num.min(up(s.y0, p.3), (s.y0 + y) / p.3), down - 1) * across
+    for x in 0..line.len() {
+        let i = if p.2 == 1 { x } else { std.num.min((s.x0 + x) / p.2 - std.num.min(up(s.x0, p.2), (s.x0 + x) / p.2), across - 1) }
+        let v = planes[channel.0][row + i].to_u64()
+        if channel.1 is .Some(column) {
+            let at = v * h.columns + column
+            line[x] = if column < h.columns && at < h.palette.len() { to_bits(h.palette[at].to_u64(), 8, if bits == 0 { 8 } else { bits }).to_u16() } else { 0 }
+        } else {
+            line[x] = (if bits == 0 { std.num.min(v, 255) } else { to_bits(v, own, bits) }).to_u16()
+        }
+    }
+}
+
+/// Decodes all components of a tile into the planes of the picture. False when it cannot be read.
+priv fn whole_tile(d: [u8], rules: TileRules, s: Sizes, x0: u64, y0: u64, x1: u64, y1: u64, mut blocks: u64, mut work: u64, mut planes: Vec<Vec<u16>>) -> bool {
+    let .Some(bands) = tile_bands(d, rules, s, x0, y0, x1, y1, .None, 0, mut blocks, mut work) else { return false }
+    let made: Vec<Vec<f32>> = []
+    for k in 0..s.parts.len() {
+        let p = s.parts[k]
+        let .Some(plane) = part_plane(bands[k], rules.codings[k], up(x0, p.2), up(y0, p.3), up(x1, p.2), up(y1, p.3), 0, true, mut work) else { return false }
+        made.push(move plane)
+    }
+    if rules.mixed && made.len() >= 3 && made[0].len() == made[1].len() && made[1].len() == made[2].len() {
+        if rules.codings[0].lossless {
+            for i in 0..made[0].len() {
+                let b = made[1][i]
+                let r = made[2][i]
+                let g = made[0][i] - std.f32.floor((b + r) * 0.25f32)
+                made[0][i] = r + g
+                made[1][i] = g
+                made[2][i] = b + g
+            }
+        } else {
+            for i in 0..made[0].len() {
+                let y = made[0][i]
+                let b = made[1][i]
+                let r = made[2][i]
+                made[0][i] = y + 1.402f32 * r
+                made[1][i] = y - 0.344136f32 * b - 0.714136f32 * r
+                made[2][i] = y + 1.772f32 * b
+            }
+        }
+    }
+    for k in 0..made.len() {
+        let p = s.parts[k]
+        let left = up(x0, p.2) - up(s.x0, p.2)
+        let top = up(y0, p.3) - up(s.y0, p.3)
+        let w = up(x1, p.2) - up(x0, p.2)
+        let stride = up(s.x1, p.2) - up(s.x0, p.2)
+        // numbers with and without a sign are kept alike, from 0 up
+        let middle = power_of_two(p.0.to_i64() - 1).to_f32()
+        let most = middle * 2.0f32 - 1.0f32
+        let scale = if p.0 > 16 { power_of_two(16 - p.0.to_i64()).to_f32() } else { 1.0f32 }
+        for i in 0..made[k].len() {
+            let v = std.f32.floor(made[k][i] + middle + 0.5f32)
+            let kept = if !(v > 0.0f32) { 0.0f32 } else if v > most { most } else { v }
+            planes[k][(top + i / w) * stride + left + i % w] = (kept * scale).to_u32().to_u16()
+        }
+    }
+    true
+}

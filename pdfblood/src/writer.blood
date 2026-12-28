@@ -1,0 +1,700 @@
+// Writing PDF files (ISO 32000 §7). A `PdfWriter` holds what is written and not yet handed on; it needs no service and cannot
+// fail, so whoever builds a page does not have to care where the file goes. An `OutputFile` (output.blood) takes the bytes
+// from it from time to time, so memory does not grow with the output, and puts the file in its place once it is complete.
+//
+// Values are written into plain byte buffers with the `put_` functions, which add blanks only where two tokens need one.
+//
+// 1. A new file from nothing:
+//
+//        let w = PdfWriter.new(PdfWriterOptions {})
+//        let file = OutputFile.create(find_destination(path, false, [])?)?
+//        let pages = w.reserve()
+//        let page = w.reserve()
+//        let content = w.reserve()
+//        w.add_stream(content, [], b"0 0 10 10 re f")          // compressed when that is smaller
+//        let body: Vec<u8> = []
+//        put(mut body, "<</Type/Page/MediaBox[0 0 100 100]/Parent")
+//        put_ref(mut body, pages)
+//        put(mut body, "/Contents")
+//        put_ref(mut body, content)
+//        put(mut body, ">>")
+//        w.add(page, body)
+//        file.take(mut w, [])                                  // after every page: writes once there is enough
+//        ...
+//        w.finish(root, info, [])
+//        file.commit(mut w, [])?
+//
+// 2. A new file of objects copied from open documents (copier.blood). Every object is copied once and gets a new number:
+//
+//        let c = Copier.new(doc)
+//        let page = c.reference(mut w, number)                 // its number in the new file; it is copied when its turn comes
+//        while c.step(mut w, mut doc) {
+//            file.take(mut w, doc.data.view_of())
+//        }
+//
+// 3. An existing file with some objects replaced or added, written whole or as an update behind the untouched file:
+//
+//        let w = PdfWriter.new(PdfWriterOptions {})     let c = Copier.new(doc)       // written anew
+//        let w = PdfWriter.update(doc)?              let c = Copier.update(doc)    // an update, which keeps signatures valid
+//        c.set(number, "V", value)                                              // one key of an object of the document
+//        let form = w.reserve()
+//        w.add_stream(form, entries, content)                                   // a new object
+//        c.queue_document(mut w, mut doc)
+//        while c.step(mut w, mut doc) {
+//            file.take(mut w, doc.data.view_of())
+//        }
+//        c.finish(mut w, doc)
+//        file.commit(mut w, doc.data.view_of())?
+//
+// The same input gives the same bytes: nothing depends on the time, the machine or a random number.
+namespace pdfblood
+
+// ---- Values ----
+
+@inline(never)
+pub fn put(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+    }
+}
+
+/// Puts a blank where the last token and the next one would run into each other.
+@inline
+priv fn put_gap(mut out: Vec<u8>) {
+    let n = out.len()
+    // after the empty name, which is a slash alone, anything would become part of it
+    if n > 0 && (!is_delimiter(out[n - 1]) || out[n - 1] == '/') && !is_space(out[n - 1]) {
+        out.push(' ')
+    }
+}
+
+@inline(never)
+priv fn put_digits(mut out: Vec<u8>, v: u64) {
+    if v >= 10 {
+        put_digits(mut out, v / 10)
+    }
+    out.push('0' + (v % 10).to_u8())
+}
+
+pub fn put_int(mut out: Vec<u8>, v: i64) {
+    put_gap(mut out)
+    if v < 0 {
+        out.push('-')
+        // the smallest number has no opposite
+        put_digits(mut out, (0 - (v + 1)).to_u64() + 1)
+    } else {
+        put_digits(mut out, v.to_u64())
+    }
+}
+
+/// A number in decimal form, the shortest that reads back to the same value: PDF has no exponents.
+pub fn put_number(mut out: Vec<u8>, v: f64) {
+    if !std.f64.is_finite(v) {
+        put_int(mut out, 0)
+        return
+    }
+    let size = std.f64.abs(v)
+    if size < 1000000000000000.0 && v == v.to_i64().to_f64() {
+        put_int(mut out, v.to_i64())
+        return
+    }
+    put_gap(mut out)
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    if s.contains("e") || s.contains("E") {
+        s = ""
+        if size < 1.0 {
+            std.text.push_f64_trimmed(mut s, v, 18)
+        } else {
+            std.text.push_f64(mut s, v, 0)
+        }
+    }
+    // without a point it would be read as an integer, and be too large for one
+    if size >= 1000000000000000.0 && !s.contains(".") {
+        s.push(".0")
+    }
+    put(mut out, s)
+}
+
+pub fn put_bool(mut out: Vec<u8>, v: bool) {
+    put_gap(mut out)
+    put(mut out, if v { "true" } else { "false" })
+}
+
+pub fn put_null(mut out: Vec<u8>) {
+    put_gap(mut out)
+    put(mut out, "null")
+}
+
+/// A value that was written into a buffer of its own.
+pub fn put_value(mut out: Vec<u8>, value: [u8]) {
+    if value.len() > 0 && !is_delimiter(value[0]) {
+        put_gap(mut out)
+    }
+    out.push_bytes(value)
+}
+
+/// A reference to object `num` of the file being written.
+pub fn put_ref(mut out: Vec<u8>, num: u32) {
+    put_gap(mut out)
+    put_digits(mut out, num.to_u64())
+    put(mut out, " 0 R")
+}
+
+/// A name, given without its `/`.
+pub fn put_name(mut out: Vec<u8>, name: [u8]) {
+    out.push('/')
+    for c in name {
+        if c <= 0x20 || c >= 0x7f || c == '#' || is_delimiter(c) {
+            let digits = "0123456789ABCDEF"
+            out.push('#')
+            out.push(digits.byte((c >> 4).to_u64()))
+            out.push(digits.byte((c & 15).to_u64()))
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+/// A name that is a word of the program.
+@inline(never)
+pub fn put_key(mut out: Vec<u8>, name: str) {
+    out.push('/')
+    put(mut out, name)
+}
+
+/// A string of bytes as they are.
+pub fn put_string(mut out: Vec<u8>, bytes: [u8]) {
+    out.push('(')
+    for c in bytes {
+        if c == '(' || c == ')' || c == '\\' {
+            out.push('\\')
+            out.push(c)
+        } else if c == 13 {
+            // read as it is, it would become a line feed
+            out.push('\\')
+            out.push('r')
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(')')
+}
+
+/// Text for a person to read (ISO 32000 §7.9.2.2): as it is when all of it is ASCII, else UTF-16.
+pub fn put_text(mut out: Vec<u8>, text: str) {
+    let plain = for i in 0..text.len() {
+        let c = text.byte(i)
+        // PDFDocEncoding has other characters below the blank
+        if c >= 0x7f || (c < 0x20 && c != 9 && c != 10 && c != 13) {
+            break false
+        }
+    } else {
+        true
+    }
+    let bytes: Vec<u8> = []
+    if plain {
+        put(mut bytes, text)
+    } else {
+        bytes.push(0xfe)
+        bytes.push(0xff)
+        for c in text.chars() {
+            let c: u32 = c
+            if c >= 0x10000 {
+                let rest = c - 0x10000
+                push_pair(mut bytes, 0xd800 + (rest >> 10))
+                push_pair(mut bytes, 0xdc00 + (rest & 0x3ff))
+            } else {
+                push_pair(mut bytes, c)
+            }
+        }
+    }
+    put_string(mut out, bytes.view_of())
+}
+
+priv fn push_pair(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 8 & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+// ---- The file ----
+
+@derive(Copy)
+pub struct PdfWriterOptions {
+    /// Objects go into compressed object streams, with a cross-reference stream (PDF 1.5). Off for the few readers and
+    /// standards that want every object in the open, such as PDF/A-1.
+    packed: bool = true
+    /// How hard to compress, 1 to 9; 0 leaves data as it is. On fonts, images and text 8 gives files smaller than the usual
+    /// level 6 of zlib, in a quarter of its time; 9 takes half as long again for 1 % less, and 6 gives 5 % more.
+    level: u8 = 8
+    major: u8 = 1
+    minor: u8 = 7
+}
+
+/// Where an object is: an offset in the file, or a place in an object stream.
+@derive(Copy)
+priv struct WrittenAt {
+    /// The offset, or the number of the object stream.
+    at: u64
+    /// The place in the object stream, or the generation of an object that stands by itself.
+    index: u32
+    /// ENTRY_UNSET until it is written.
+    kind: u8
+}
+
+/// A part of the source document that goes into the file as it is, without passing through memory.
+@derive(Copy)
+pub struct FilePart {
+    /// Where in `PdfWriter.out` it belongs.
+    before: u64
+    start: u64
+    len: u64
+}
+
+/// Objects in one object stream. A reader has to unpack all of it to get at one object, and larger ones hardly get smaller:
+/// from 200 on it is less than 1 %.
+const PACK_OBJECTS: u64 = 200
+/// The same limit in bytes, for large objects.
+const PACK_BYTES: u64 = 131_072
+/// Data under this size is copied into the buffer; a write of its own costs more than that.
+const LEAST_PIECE: u64 = 65_536
+/// Shorter data does not get smaller by more than `/Filter/FlateDecode` takes.
+const LEAST_COMPRESSED: u64 = 40
+
+pub struct PdfWriter {
+    /// What is written and not handed on yet, with the pieces that belong in between.
+    out: Vec<u8> = []
+    pieces: Vec<FilePart> = []
+    /// The length of the pieces, and of all that was handed on before.
+    pieces_len: u64 = 0
+    passed: u64 = 0
+    options: PdfWriterOptions
+    /// By object number. The first is that of an update, else 0.
+    spots: Vec<WrittenAt> = []
+    first: u32 = 0
+    /// Of an update: the objects of the document that are written again.
+    replaced: Vec<(u32, WrittenAt)> = []
+    /// The generation of the next object: only an update writes some that is not 0.
+    generation: u32 = 0
+    /// The object stream that is being filled.
+    pack: Vec<u8> = []
+    pack_numbers: Vec<u32> = []
+    pack_starts: Vec<u32> = []
+    pack_num: u32 = 0
+    scratch: std.compress.deflate.CompressScratch
+    buffer: Vec<u8> = []
+    digest: std.hash.Xxh64
+    /// Of an update: where the newest cross-reference data of the file is.
+    previous: u64 = 0
+    finished: bool = false
+}
+
+priv fn PdfWriter.blank(options: PdfWriterOptions) -> PdfWriter {
+    PdfWriter {
+        options,
+        scratch: std.compress.deflate.CompressScratch.new(),
+        digest: std.hash.Xxh64.new(0),
+    }
+}
+
+/// A new file.
+pub fn PdfWriter.new(options: PdfWriterOptions) -> PdfWriter {
+    let w = PdfWriter.blank(options)
+    put(mut w.out, "%PDF-")
+    put_digits(mut w.out, options.major.to_u64())
+    w.out.push('.')
+    put_digits(mut w.out, options.minor.to_u64())
+    // bytes above 127 in the second line tell programs that copy files that this is not text
+    for b in b"\n%\xe2\xe3\xcf\xd3\n" {
+        w.out.push(b)
+    }
+    // object 0 is the head of the free ones
+    w.spots.push(WrittenAt { at: 0, index: 0, kind: ENTRY_FREE })
+    w
+}
+
+/// Changes the version in the first line, while that is still here.
+pub fn PdfWriter.set_version(mut w: PdfWriter, major: u8, minor: u8) {
+    if w.passed == 0 && w.previous == 0 && w.out.len() > 8 {
+        w.options.major = major
+        w.options.minor = minor
+        w.out[5] = '0' + major
+        w.out[7] = '0' + minor
+    }
+}
+
+/// An update of `doc`: the file as it is, and behind it the objects that are added. New objects get numbers it does not
+/// have; those of the document keep theirs.
+pub fn PdfWriter.update(doc: Document) -> PdfWriter fails { PdfError } {
+    if doc.is_encrypted() {
+        fail PdfError.new(.UnsupportedFeature, "an encrypted file cannot be updated in place; it has to be written anew")
+    }
+    let start: Option<u64> = if doc.scanned || doc.odd_sections { .None } else { find_startxref(doc.data.view_of()) }
+    let .Some(previous) = start else { fail PdfError.new(.UnsupportedFeature, "the file is damaged and cannot be updated in place; it has to be written anew") }
+    let d: [u8] = doc.data.view_of()
+    // an update has the kind of cross-reference data that the file has
+    let options = PdfWriterOptions { packed: !keyword_at(d, skip_space(d, previous), "xref") }
+    let w = PdfWriter.blank(options)
+    w.previous = previous
+    w.first = doc.xref.len().to_u32()
+    w.pieces.push(FilePart { before: 0, start: 0, len: d.len() })
+    w.pieces_len = d.len()
+    if d.len() > 0 && d[d.len() - 1] != 10 && d[d.len() - 1] != 13 {
+        w.out.push('\n')
+    }
+    w
+}
+
+/// Where the next byte goes.
+pub fn PdfWriter.position(w: PdfWriter) -> u64 {
+    w.passed + w.pieces_len + w.out.len()
+}
+
+/// The number for a new object, to be written later with `add` or `add_stream`.
+pub fn PdfWriter.reserve(mut w: PdfWriter) -> u32 {
+    w.spots.push(WrittenAt { at: 0, index: 0, kind: ENTRY_UNSET })
+    w.first + (w.spots.len() - 1).to_u32()
+}
+
+/// Notes where object `num` is. In an update it may be one of the document's own.
+priv fn PdfWriter.place(mut w: PdfWriter, num: u32, spot: WrittenAt) {
+    if num >= w.first {
+        w.spots[(num - w.first).to_u64()] = spot
+    } else {
+        w.replaced.push((num, spot))
+    }
+}
+
+priv fn PdfWriter.is_written(w: PdfWriter, num: u32) -> bool {
+    num >= w.first && w.spots[(num - w.first).to_u64()].kind != ENTRY_UNSET
+}
+
+/// Writes object `num`, which is anything but a stream. `body` is its value.
+pub fn PdfWriter.add(mut w: PdfWriter, num: u32, body: [u8]) {
+    if !w.options.packed || w.generation != 0 {
+        w.open(num)
+        w.out.push_bytes(body)
+        put(mut w.out, "\nendobj\n")
+        return
+    }
+    if w.pack_numbers.len() >= PACK_OBJECTS || (w.pack_numbers.len() > 0 && w.pack.len() + body.len() > PACK_BYTES) {
+        w.close_pack()
+    }
+    if w.pack_numbers.len() == 0 {
+        w.pack_num = w.reserve()
+    }
+    w.place(num, WrittenAt { at: w.pack_num.to_u64(), index: w.pack_numbers.len().to_u32(), kind: ENTRY_PACKED })
+    w.pack_numbers.push(num)
+    w.pack_starts.push(w.pack.len().to_u32())
+    w.pack.push_bytes(body)
+    w.pack.push('\n')
+}
+
+/// Begins an object that stands in the file by itself.
+priv fn PdfWriter.open(mut w: PdfWriter, num: u32) {
+    w.place(num, WrittenAt { at: w.position(), index: w.generation, kind: ENTRY_AT })
+    put_digits(mut w.out, num.to_u64())
+    w.out.push(' ')
+    put_digits(mut w.out, w.generation.to_u64())
+    put(mut w.out, " obj\n")
+    w.generation = 0
+}
+
+priv fn PdfWriter.open_stream(mut w: PdfWriter, num: u32, entries: [u8], len: u64, compressed: bool) {
+    w.open(num)
+    put(mut w.out, "<<")
+    w.out.push_bytes(entries)
+    if compressed {
+        put(mut w.out, "/Filter/FlateDecode")
+    }
+    put(mut w.out, "/Length ")
+    put_digits(mut w.out, len)
+    put(mut w.out, ">>\nstream\n")
+}
+
+priv fn PdfWriter.close_stream(mut w: PdfWriter) {
+    put(mut w.out, "\nendstream\nendobj\n")
+}
+
+/// Writes a stream of plain `data`, compressed when that makes it smaller. `entries` is what its dictionary holds besides
+/// `/Length` and `/Filter`, without the brackets: `/Type/XObject/Subtype/Form/BBox[0 0 10 10]`.
+pub fn PdfWriter.add_stream(mut w: PdfWriter, num: u32, entries: [u8], data: [u8]) {
+    if w.options.level > 0 && data.len() >= LEAST_COMPRESSED {
+        let packed = std.mem.take(mut w.buffer)
+        packed.clear()
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(data, w.options.level, mut w.scratch, mut packed)
+        let smaller = packed.len() + 19 < data.len()
+        if smaller {
+            w.open_stream(num, entries, packed.len(), true)
+            w.out.push_bytes(packed.view_of())
+            w.close_stream()
+        }
+        w.buffer = packed
+        if smaller {
+            return
+        }
+    }
+    w.add_encoded(num, entries, data)
+}
+
+/// Writes a stream whose data is written as it is: already encoded, as `entries` say with their `/Filter`, or meant to stay
+/// readable.
+pub fn PdfWriter.add_encoded(mut w: PdfWriter, num: u32, entries: [u8], data: [u8]) {
+    w.open_stream(num, entries, data.len(), false)
+    w.out.push_bytes(data)
+    w.close_stream()
+}
+
+/// The same for data that lies at `start` in the source document whose bytes `OutputFile.take` gets next: `source`.
+pub fn PdfWriter.add_piece(mut w: PdfWriter, num: u32, entries: [u8], source: [u8], start: u64, len: u64) {
+    if len < LEAST_PIECE {
+        w.add_encoded(num, entries, source[start..start + len])
+        return
+    }
+    w.open_stream(num, entries, len, false)
+    w.pieces.push(FilePart { before: w.out.len(), start, len })
+    w.pieces_len += len
+    w.close_stream()
+}
+
+/// Writes the object stream that is being filled.
+priv fn PdfWriter.close_pack(mut w: PdfWriter) {
+    if w.pack_numbers.len() == 0 {
+        return
+    }
+    let data: Vec<u8> = []
+    for i in 0..w.pack_numbers.len() {
+        put_int(mut data, w.pack_numbers[i].to_i64())
+        put_int(mut data, w.pack_starts[i].to_i64())
+    }
+    data.push('\n')
+    let entries: Vec<u8> = []
+    put(mut entries, "/Type/ObjStm/N ")
+    put_digits(mut entries, w.pack_numbers.len())
+    put(mut entries, "/First ")
+    put_digits(mut entries, data.len())
+    data.push_bytes(w.pack.view_of())
+    w.pack.clear()
+    w.pack_numbers.clear()
+    w.pack_starts.clear()
+    let num = w.pack_num
+    w.add_stream(num, entries.view_of(), data.view_of())
+}
+
+/// Ends the file: `root` is the catalog, `info` the information dictionary or 0. `id` is the first part of the identifier,
+/// that of the file this one was made from; empty for a new one.
+pub fn PdfWriter.finish(mut w: PdfWriter, root: u32, info: u32, id: [u8]) {
+    w.close_pack()
+    // the identifier has to differ when the content does, and only then
+    let seen = w.digest_of_all()
+    let own: Vec<u8> = []
+    for part in [seen, std.hash.xxh64(id, seen)] {
+        for k in 0u64..8 {
+            own.push((part >> (8 * k) & 255).to_u8())
+        }
+    }
+    let trailer: Vec<u8> = []
+    put(mut trailer, "/Root")
+    put_ref(mut trailer, root)
+    if info != 0 {
+        put(mut trailer, "/Info")
+        put_ref(mut trailer, info)
+    }
+    put(mut trailer, "/ID[")
+    put_hex(mut trailer, if id.len() > 0 { id } else { own.view_of() })
+    put_hex(mut trailer, own.view_of())
+    put(mut trailer, "]")
+    if w.previous > 0 {
+        put(mut trailer, "/Prev ")
+        put_digits(mut trailer, w.previous)
+    }
+    let start: u64 = 0
+    if w.options.packed {
+        let num = w.reserve()
+        start = w.position()
+        w.place(num, WrittenAt { at: start, index: 0, kind: ENTRY_AT })
+        w.add_places(num, trailer)
+    } else {
+        start = w.position()
+        w.add_table(trailer)
+    }
+    put(mut w.out, "startxref\n")
+    put_digits(mut w.out, start)
+    put(mut w.out, "\n%%EOF\n")
+    w.finished = true
+}
+
+priv fn put_hex(mut out: Vec<u8>, bytes: [u8]) {
+    let digits = "0123456789abcdef"
+    out.push('<')
+    for c in bytes {
+        out.push(digits.byte((c >> 4).to_u64()))
+        out.push(digits.byte((c & 15).to_u64()))
+    }
+    out.push('>')
+}
+
+/// The digest of all that is written so far. What was handed on is in it already.
+priv fn PdfWriter.digest_of_all(mut w: PdfWriter) -> u64 {
+    // pieces that are still here are known by where they lie; their bytes are not at hand
+    for p in w.pieces {
+        w.digest.update([(p.start & 255).to_u8(), (p.start >> 8 & 255).to_u8(), (p.len & 255).to_u8(), (p.len >> 8 & 255).to_u8()])
+    }
+    w.digest.update(w.out.view_of())
+    w.digest.finish()
+}
+
+/// Object numbers in order with where they are: those of the document that were written again, then the new ones.
+priv fn PdfWriter.listed(mut w: PdfWriter) -> Vec<(u32, WrittenAt)> {
+    let all: Vec<(u32, WrittenAt)> = []
+    for i in sorted_order(w.replaced.len(), { a, b => w.replaced[a].0 > w.replaced[b].0 }) {
+        all.push(w.replaced[i])
+    }
+    for i in 0..w.spots.len() {
+        // a number that was reserved and never used is a free one, which a new file has to list
+        if w.previous == 0 || w.spots[i].kind != ENTRY_UNSET {
+            all.push((w.first + i.to_u32(), w.spots[i]))
+        }
+    }
+    all
+}
+
+/// The cross-reference table, which has room for 20 bytes a line (ISO 32000 §7.5.4), and the trailer.
+priv fn PdfWriter.add_table(mut w: PdfWriter, trailer: Vec<u8>) {
+    let all = w.listed()
+    put(mut w.out, "xref\n")
+    let i: u64 = 0
+    while i < all.len() {
+        let end = i + 1
+        while end < all.len() && all[end].0 == all[end - 1].0 + 1 {
+            end += 1
+        }
+        put_digits(mut w.out, all[i].0.to_u64())
+        w.out.push(' ')
+        put_digits(mut w.out, end - i)
+        w.out.push('\n')
+        for k in i..end {
+            let spot = all[k].1
+            let used = spot.kind == ENTRY_AT
+            put_padded(mut w.out, if used { spot.at } else { 0 }, 10)
+            w.out.push(' ')
+            put_padded(mut w.out, if used { spot.index.to_u64() } else if all[k].0 == 0 { 65535 } else { 0 }, 5)
+            put(mut w.out, if used { " n \n" } else { " f \n" })
+        }
+        i = end
+    }
+    put(mut w.out, "trailer\n<</Size ")
+    put_digits(mut w.out, w.first.to_u64() + w.spots.len())
+    w.out.push_bytes(trailer.view_of())
+    put(mut w.out, ">>\n")
+}
+
+priv fn put_padded(mut out: Vec<u8>, v: u64, width: u64) {
+    let unit: u64 = 1
+    for _ in 1..width {
+        unit *= 10
+    }
+    while unit > 0 {
+        out.push('0' + (v / unit % 10).to_u8())
+        unit /= 10
+    }
+}
+
+priv fn bytes_for(v: u64) -> u64 {
+    let n: u64 = 1
+    while n < 8 && v >> (8 * n) != 0 {
+        n += 1
+    }
+    n
+}
+
+/// The cross-reference stream (ISO 32000 §7.5.8). Every row is written as its difference to the one above, which
+/// compresses to about half.
+priv fn PdfWriter.add_places(mut w: PdfWriter, num: u32, trailer: Vec<u8>) {
+    let all = w.listed()
+    let most: u64 = 0
+    let widest: u64 = 0
+    for e in all {
+        most = std.num.max(most, e.1.at)
+        widest = std.num.max(widest, e.1.index.to_u64())
+    }
+    let wide = bytes_for(most)
+    let last = bytes_for(widest)
+    let row = 1 + wide + last
+    let data: Vec<u8> = Vec.with_capacity(all.len() * (row + 1))
+    let above: Vec<u8> = Vec.filled(row, 0u8)
+    let line: Vec<u8> = Vec.filled(row, 0u8)
+    for e in all {
+        let spot = e.1
+        line[0] = if spot.kind == ENTRY_AT { 1 } else if spot.kind == ENTRY_PACKED { 2 } else { 0 }
+        for k in 0..wide {
+            line[1 + k] = (spot.at >> (8 * (wide - 1 - k)) & 255).to_u8()
+        }
+        for k in 0..last {
+            line[1 + wide + k] = (spot.index.to_u64() >> (8 * (last - 1 - k)) & 255).to_u8()
+        }
+        data.push(2)
+        for k in 0..row {
+            data.push(std.u8.wrapping_sub(line[k], above[k]))
+            above[k] = line[k]
+        }
+    }
+    let entries: Vec<u8> = []
+    put(mut entries, "/Type/XRef/Size ")
+    put_digits(mut entries, w.first.to_u64() + w.spots.len())
+    if w.previous > 0 {
+        put(mut entries, "/Index[")
+        let i: u64 = 0
+        while i < all.len() {
+            let end = i + 1
+            while end < all.len() && all[end].0 == all[end - 1].0 + 1 {
+                end += 1
+            }
+            put_int(mut entries, all[i].0.to_i64())
+            put_int(mut entries, (end - i).to_i64())
+            i = end
+        }
+        entries.push(']')
+    }
+    put(mut entries, "/W[1 ")
+    put_digits(mut entries, wide)
+    entries.push(' ')
+    put_digits(mut entries, last)
+    entries.push(']')
+    entries.push_bytes(trailer.view_of())
+    // the filter is written here, for its parameters go with it
+    let packed: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(data.view_of(), if w.options.level > 0 { w.options.level } else { 6 }, mut w.scratch, mut packed)
+    put(mut entries, "/Filter/FlateDecode/DecodeParms<</Predictor 12/Columns ")
+    put_digits(mut entries, row)
+    put(mut entries, ">>")
+    // its own place is known already
+    put_digits(mut w.out, num.to_u64())
+    put(mut w.out, " 0 obj\n<<")
+    w.out.push_bytes(entries.view_of())
+    put(mut w.out, "/Length ")
+    put_digits(mut w.out, packed.len())
+    put(mut w.out, ">>\nstream\n")
+    w.out.push_bytes(packed.view_of())
+    w.close_stream()
+}
+
+/// Takes out what is written, for whoever puts it into the file. `put_out` gets either bytes, or none and the start and length
+/// of a part of the source document, whose bytes it has to add to the digest.
+pub fn PdfWriter.hand_on(mut w: PdfWriter, put_out: ([u8], u64, u64, mut std.hash.Xxh64) -> bool) -> bool {
+    let from: u64 = 0
+    let good = true
+    let out: [u8] = w.out.view_of()
+    for p in w.pieces {
+        w.digest.update(out[from..p.before])
+        good = good && put_out(out[from..p.before], 0, 0, mut w.digest) && put_out(b"", p.start, p.len, mut w.digest)
+        from = p.before
+    }
+    w.digest.update(out[from..])
+    good = good && put_out(out[from..], 0, 0, mut w.digest)
+    w.passed += w.out.len() + w.pieces_len
+    w.pieces_len = 0
+    w.pieces.clear()
+    w.out.clear()
+    good
+}

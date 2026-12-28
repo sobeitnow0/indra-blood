@@ -1,0 +1,13 @@
+.venv/
+.cache/
+build/
+corpus/
+reports/tmp/
+__pycache__/
+.blood/
+/pdfblood
+.venv-gen/
+/npm/native/
+/npm/LICENSE
+/npm/README.md
+/npm/THIRD_PARTY.md

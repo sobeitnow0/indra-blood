@@ -1,0 +1,48 @@
+// Sorting for the parts that write files. The one of the library is made anew for every type it sorts, some 8 KB each time;
+// this one sorts places in a list.
+namespace pdfblood
+
+/// The numbers from 0 to `n` in the order of what they stand for. `after(a, b)` says that `a` has to come after `b`; what is
+/// equal keeps its order.
+@inline(never)
+pub fn sorted_order(n: u64, after: (u64, u64) -> bool) -> Vec<u64> {
+    let from: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        from.push(i)
+    }
+    // most lists are in order already
+    let sorted = for i in 1..n {
+        if after(i - 1, i) {
+            break false
+        }
+    } else {
+        true
+    }
+    if sorted {
+        return from
+    }
+    let to: Vec<u64> = Vec.filled(n, 0u64)
+    let run: u64 = 1
+    while run < n {
+        let start: u64 = 0
+        while start < n {
+            let middle = std.num.min(start + run, n)
+            let end = std.num.min(middle + run, n)
+            let a = start
+            let b = middle
+            for k in start..end {
+                let second = b < end && (a >= middle || after(from[a], from[b]))
+                to[k] = if second { from[b] } else { from[a] }
+                if second {
+                    b += 1
+                } else {
+                    a += 1
+                }
+            }
+            start = end
+        }
+        std.mem.swap(mut from, mut to)
+        run *= 2
+    }
+    from
+}

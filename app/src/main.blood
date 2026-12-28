@@ -4,7 +4,7 @@ namespace indra
 priv const DEFAULT_MODEL_DIR: str = "/home/amlkpc/.cache/huggingface/hub/models--datalab-to--indra-ocr/snapshots/bd02167fdf2005a19962cc15188f8496a2c87d3b"
 
 priv fn uso() -> str {
-    "uso: indra <subcomando> [opcoes]\nsubcomandos:\n  inspect <modelo.onnx>\n  ocr-imagem <imagem> [--model-dir <dir>] [--format text|md|json] [--md] [--json]\n  ocr-pdf <arquivo.pdf> [--model-dir <dir>] [--format text|md|json] [--mode auto|ocr|text] [--senha <pw>] [--max-pages N] [--dpi F]\n"
+    "uso: indra <subcomando> [opcoes]\nsubcomandos:\n  inspect <modelo.onnx>\n  ocr-imagem <imagem> [--model-dir <dir>] [--format text|md|json] [--md] [--json]\n  ocr-pdf <arquivo.pdf> [--model-dir <dir>] [--format text|md|json] [--mode auto|ocr|text|fast] [--senha <pw>] [--max-pages N] [--dpi F]\n"
 }
 
 priv fn flag_value(args: [str], flag: str, fallback: str) -> str {
@@ -308,12 +308,46 @@ priv fn run_ocr_pdf(
     if doc == 0 {
         fail onnxrt.Error { message: "nao foi possivel abrir PDF (arquivo invalido ou senha incorreta): $pdf_path" }
     }
+    let pdf_bytes = std.sys.Fs.read(pdf_path)?
+    let fast_doc = if mode != "ocr" && mode != "text" {
+        indra.fast_pdf.open_fast_doc(pdf_bytes, password)
+    } else {
+        indra.fast_pdf.empty_fast_doc()
+    }
     let total_pages = indra.pdf.Pdfium.page_count(doc)
     let limit = if max_pages > 0 && max_pages.to_i32() < total_pages { max_pages.to_i32() } else { total_pages }
     let full_out = ""
 
     for p in 0i32..limit {
         let p0 = p.cast_unsigned().to_u64()
+        let fast_md: Option<str> = if mode == "fast" {
+            indra.fast_pdf.try_fast_markdown(mut fast_doc, p0, true)
+        } else if mode == "auto" {
+            indra.fast_pdf.try_fast_markdown(mut fast_doc, p0, false)
+        } else {
+            .None
+        }
+        if fast_md is .Some(fmd) {
+            let blk = indra.layout.BlockJson { label: "Text", bbox: [0.0, 0.0, 0.0, 0.0], text: fmd.clone() }
+            if fmt == "json" {
+                let pj = indra.layout.PageJson {
+                    file: pdf_path.clone(),
+                    page: p0,
+                    source: "text",
+                    rotation: 0,
+                    note: "pdfblood-fast",
+                    lines: [],
+                    markdown: fmd.clone(),
+                    blocks: [move blk],
+                }
+                std.sys.Stdio.write_out("${std.json.encode(pj)}\n")?
+            } else {
+                if full_out.len() > 0 { full_out.push("\n\n") }
+                if fmt == "md" { full_out.push("<!-- pagina ${p0 + 1} | origem: text | rotacao: 0 -->\n") }
+                full_out.push(fmd)
+            }
+            continue
+        }
         let layer_txt = indra.pdf.extract_page_text(doc, p)
         let layer_status = indra.pdf.Pdfium.check_text_layer(doc, p)
         let use_text = mode == "text" && layer_txt.len() > 0

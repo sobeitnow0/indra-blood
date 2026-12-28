@@ -1,0 +1,679 @@
+// PDF tokens (ISO 32000 §7.2, §7.3), lenient where real files are broken, and the object parser.
+namespace pdfblood
+
+pub const MAX_NESTING: u64 = 64
+pub const MAX_PARENS: u64 = 256
+
+pub fn is_space(c: u8) -> bool {
+    c == 32 || c == 10 || c == 13 || c == 9 || c == 0 || c == 12
+}
+
+/// White space in content streams also includes the vertical tab.
+pub fn is_content_space(c: u8) -> bool {
+    c == 32 || c == 10 || c == 13 || c == 9 || c == 0 || c == 12 || c == 11
+}
+
+pub fn is_delimiter(c: u8) -> bool {
+    c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%'
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+pub fn is_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// The byte at `i`, or 0 past the end.
+@inline
+pub fn at(d: [u8], i: u64) -> u8 {
+    if i < d.len() { d[i] } else { 0 }
+}
+
+pub fn skip_space(d: [u8], from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= d.len() {
+            break i
+        }
+        let c = d[i]
+        if is_space(c) {
+            continue(i + 1)
+        }
+        if c == '%' {
+            continue(line_end(d, i))
+        }
+        break i
+    }
+}
+
+
+/// The index of the next CR or LF at or after `from`, or the length.
+pub fn line_end(d: [u8], from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= d.len() || d[i] == 10 || d[i] == 13 {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+@derive(Copy)
+pub struct Number {
+    ok: bool
+    real: bool
+    int: i64
+    value: f64
+    end: u64
+}
+
+pub const POWERS_OF_TEN: [f64; 23] = [
+    1.0f64, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0,
+    100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
+    100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0, 100000000000000000000.0,
+    1000000000000000000000.0, 10000000000000000000000.0,
+]
+
+/// A number: optional sign, digits and at most one dot, at least one digit. Reals are correctly
+/// rounded: the digits are read as an integer and divided once by a power of ten.
+pub fn read_number(d: [u8], from: u64) -> Number {
+    let i = from
+    let negative = false
+    let c = at(d, i)
+    if c == '+' || c == '-' {
+        negative = c == '-'
+        i += 1
+    }
+    let mantissa: u64 = 0
+    let digits: u64 = 0
+    let fraction: u64 = 0
+    let dropped_integer: u64 = 0
+    let dot = false
+    let exact = true
+    while i < d.len() {
+        let c = d[i]
+        if c >= '0' && c <= '9' {
+            digits += 1
+            if mantissa < 1_000_000_000_000_000_000 {
+                mantissa = mantissa * 10 + (c - '0').to_u64()
+                if dot {
+                    fraction += 1
+                }
+            } else {
+                exact = false
+                if !dot {
+                    dropped_integer += 1
+                }
+            }
+        } else if c == '.' && !dot {
+            dot = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 {
+        return Number { ok: false, real: false, int: 0, value: 0.0, end: from + 1 }
+    }
+    let value: f64 = 0.0
+    if exact && mantissa <= 9_007_199_254_740_992 && fraction <= 22 {
+        value = mantissa.to_f64() / POWERS_OF_TEN[fraction]
+        if negative {
+            value = 0.0 - value
+        }
+    } else {
+        value = slow_number(d[from..i])
+    }
+    let int: i64 = 0
+    if !dot {
+        let limit: u64 = 1_000_000_000_000_000_000
+        let magnitude = if dropped_integer > 0 || mantissa > limit { limit } else { mantissa }
+        int = if negative { 0 - magnitude.to_i64() } else { magnitude.to_i64() }
+    }
+    Number { ok: true, real: dot, int, value, end: i }
+}
+
+/// Numbers with more digits than the fast path holds exactly.
+priv fn slow_number(text: [u8]) -> f64 {
+    // A number of thousands of digits says nothing more than its first few hundred.
+    let n = if text.len() > 400 { 400 } else { text.len() }
+    let s: str = ""
+    for i in 0..n {
+        let c = text[i]
+        if c != '+' && c < 128 {
+            if c == '.' {
+                s.push(".")
+            } else if c == '-' {
+                s.push("-")
+            } else {
+                s.push_u64((c - '0').to_u64())
+            }
+        }
+    }
+    if s.len() == 0 {
+        return 0.0
+    }
+    let v = std.num.parse_f64(s) ?? 0.0
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+/// A name after its `/`: appends the decoded bytes and returns where it ended.
+pub fn read_name(d: [u8], from: u64, mut out: Vec<u8>) -> u64 {
+    loop (i: u64 = from) {
+        if i >= d.len() {
+            break i
+        }
+        let c = d[i]
+        if is_content_space(c) || is_delimiter(c) {
+            break i
+        }
+        if c == '#' {
+            let high = hex_value(at(d, i + 1))
+            let low = hex_value(at(d, i + 2))
+            if high is .Some(h) {
+                if low is .Some(l) {
+                    out.push(h * 16 + l)
+                    continue(i + 3)
+                }
+            }
+            continue(i + 1)
+        }
+        out.push(c)
+        continue(i + 1)
+    }
+}
+
+@derive(Copy)
+pub struct StringRules {
+    /// An unknown escape `\q` gives `q` (ISO); otherwise both characters are dropped.
+    keep_escaped: bool
+    /// An end of line inside the string reads as a line feed (ISO).
+    normalise_eol: bool
+}
+
+@derive(Copy)
+pub struct StringEnd {
+    end: u64
+    closed: bool
+    too_deep: bool
+    /// A hexadecimal string holds something that is neither a digit nor white space, or a NUL.
+    odd: bool = false
+}
+
+/// A literal string after its `(`: appends the decoded bytes.
+pub fn read_literal(d: [u8], from: u64, rules: StringRules, mut out: Vec<u8>) -> StringEnd {
+    let depth: u64 = 1
+    let i = from
+    while i < d.len() {
+        let c = d[i]
+        if c == '\\' {
+            i += 1
+            if i >= d.len() {
+                break
+            }
+            let e = d[i]
+            if e >= '0' && e <= '7' {
+                let v: u32 = (e - '0').to_u32()
+                let k: u64 = 1
+                while k < 3 && at(d, i + 1) >= '0' && at(d, i + 1) <= '7' {
+                    i += 1
+                    k += 1
+                    v = v * 8 + (d[i] - '0').to_u32()
+                }
+                out.push((v % 256).to_u8())
+            } else if e == 'n' {
+                out.push(10)
+            } else if e == 'r' {
+                out.push(13)
+            } else if e == 't' {
+                out.push(9)
+            } else if e == 'b' {
+                out.push(8)
+            } else if e == 'f' {
+                out.push(12)
+            } else if e == '(' || e == ')' || e == '\\' {
+                out.push(e)
+            } else if e == 13 {
+                if at(d, i + 1) == 10 {
+                    i += 1
+                }
+            } else if e == 10 {
+                // line continuation
+            } else if rules.keep_escaped {
+                out.push(e)
+            }
+        } else if c == '(' {
+            depth += 1
+            if depth > MAX_PARENS {
+                return StringEnd { end: d.len(), closed: false, too_deep: true }
+            }
+            out.push(c)
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                return StringEnd { end: i + 1, closed: true, too_deep: false }
+            }
+            out.push(c)
+        } else if c == 13 && rules.normalise_eol {
+            if at(d, i + 1) == 10 {
+                i += 1
+            }
+            out.push(10)
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    StringEnd { end: d.len(), closed: false, too_deep: false }
+}
+
+/// A hexadecimal string after its `<`: appends the bytes. An odd last digit is followed by 0
+/// (ISO), or stands alone as the low half when `pad_high` is false.
+pub fn read_hex(d: [u8], from: u64, pad_high: bool, mut out: Vec<u8>) -> StringEnd {
+    let high: u8 = 0
+    let have = false
+    let odd = false
+    let i = from
+    while i < d.len() {
+        let c = d[i]
+        if c == '>' {
+            if have {
+                out.push(if pad_high { high * 16 } else { high })
+            }
+            return StringEnd { end: i + 1, closed: true, too_deep: false, odd }
+        }
+        if hex_value(c) is .Some(v) {
+            if have {
+                out.push(high * 16 + v)
+                have = false
+            } else {
+                high = v
+                have = true
+            }
+        } else if c == 0 || !is_content_space(c) {
+            odd = true
+        }
+        i += 1
+    }
+    StringEnd { end: i, closed: false, too_deep: false, odd }
+}
+
+/// State of one parse: where it is, and whether a limit cut something.
+pub struct Parser {
+    pos: u64
+    depth: u64 = 0
+    too_deep: bool = false
+    /// Set when the data ends inside a string, an array or a dictionary.
+    cut: bool = false
+    /// Set when something was there that no PDF writer puts there and had to be passed over: a
+    /// sign that the bytes changed after they were written.
+    junk: bool = false
+    scratch: Vec<u8> = []
+}
+
+pub fn Parser.new(pos: u64) -> Parser {
+    Parser { pos }
+}
+
+/// Whether the bytes at `i` spell `word` followed by a delimiter, space or the end.
+pub fn keyword_at(d: [u8], i: u64, word: str) -> bool {
+    let n = word.len()
+    if i + n > d.len() {
+        return false
+    }
+    if !same_bytes(d[i..i + n], word) {
+        return false
+    }
+    i + n == d.len() || is_space(d[i + n]) || is_delimiter(d[i + n])
+}
+
+pub fn keyword_end(d: [u8], from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= d.len() || is_space(d[i]) || is_delimiter(d[i]) || d[i] == '#' {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+/// One object at the parser's position. Strings are decrypted later, from the arena.
+pub fn Parser.value(mut p: Parser, d: [u8], mut o: Objects) -> u32 {
+    loop (tries: u64 = 0) {
+        p.skip(d)
+        if p.pos >= d.len() {
+            return 0
+        }
+        let c = d[p.pos]
+        if c == '<' {
+            if at(d, p.pos + 1) == '<' {
+                p.pos += 2
+                return p.dictionary(d, mut o)
+            }
+            p.scratch.clear()
+            let end = read_hex(d, p.pos + 1, true, mut p.scratch)
+            p.pos = end.end
+            if !end.closed {
+                p.cut = true
+            }
+            if end.odd {
+                p.junk = true
+            }
+            return o.add_bytes(.Text, p.scratch.view_of())
+        }
+        if c == '(' {
+            p.scratch.clear()
+            let end = read_literal(d, p.pos + 1, StringRules { keep_escaped: true, normalise_eol: true }, mut p.scratch)
+            p.pos = end.end
+            if end.too_deep {
+                p.too_deep = true
+            } else if !end.closed {
+                p.cut = true
+            }
+            return o.add_bytes(.Text, p.scratch.view_of())
+        }
+        if c == '[' {
+            p.pos += 1
+            return p.array(d, mut o)
+        }
+        if c == '/' {
+            p.scratch.clear()
+            let from = p.pos + 1
+            p.pos = read_name(d, from, mut p.scratch)
+            p.check_name(d, from)
+            return o.add_bytes(.Name, p.scratch.view_of())
+        }
+        if is_digit(c) || c == '+' || c == '-' || c == '.' {
+            let n = read_number(d, p.pos)
+            p.pos = n.end
+            if !n.ok {
+                // a sign or dot that starts no number is dropped
+                p.junk = true
+                continue(tries + 1)
+            }
+            if n.real {
+                return o.add_real(n.value)
+            }
+            return p.integer_or_reference(d, n, mut o)
+        }
+        if c == '>' {
+            // a lone `>` is dropped; `>>` ends the dictionary around us
+            if at(d, p.pos + 1) == '>' {
+                p.junk = true
+                return 0
+            }
+            p.junk = true
+            p.pos += 1
+            continue(tries + 1)
+        }
+        if c == ']' {
+            p.junk = true
+            return 0
+        }
+        if is_letter(c) {
+            let end = keyword_end(d, p.pos)
+            let word: [u8] = d[p.pos..end]
+            if same_bytes(word, "endobj") || same_bytes(word, "stream") || same_bytes(word, "endstream") {
+                p.junk = true
+                return 0
+            }
+            p.pos = end
+            if same_bytes(word, "true") {
+                return o.add_bool(true)
+            }
+            if same_bytes(word, "false") {
+                return o.add_bool(false)
+            }
+            if !same_bytes(word, "null") {
+                p.junk = true
+            }
+            return 0
+        }
+        // any other byte is a token of its own, and reads as null
+        p.junk = true
+        p.pos += 1
+        return 0
+    }
+}
+
+/// Skips white space inside an object, noting NUL bytes: white space by the letter of the standard, but no writer puts
+/// them there, and an overwritten block is made of them.
+priv fn Parser.skip(mut p: Parser, d: [u8]) {
+    let next = skip_space(d, p.pos)
+    for i in p.pos..next {
+        if d[i] == 0 {
+            p.junk = true
+            break
+        }
+    }
+    p.pos = next
+}
+
+/// A control character written raw in a name, from `from` up to here, is not something a writer
+/// emits (escaped as `#xx` it is fine).
+priv fn Parser.check_name(mut p: Parser, d: [u8], from: u64) {
+    for i in from..p.pos {
+        if d[i] < 0x20 {
+            p.junk = true
+        }
+    }
+}
+
+priv fn Parser.integer_or_reference(mut p: Parser, d: [u8], n: Number, mut o: Objects) -> u32 {
+    if n.int >= 0 && n.int <= 4_294_967_295 {
+        let i = skip_space(d, p.pos)
+        if i > p.pos && is_digit(at(d, i)) {
+            let gen = read_number(d, i)
+            if gen.ok && !gen.real && gen.int >= 0 && gen.int <= 4_294_967_295 {
+                let j = skip_space(d, gen.end)
+                if j > gen.end && at(d, j) == 'R' && keyword_at(d, j, "R") {
+                    p.pos = j + 1
+                    return o.add_ref(n.int.to_u64().to_u32(), gen.int.to_u64().to_u32())
+                }
+            }
+        }
+    }
+    o.add_int(n.int)
+}
+
+/// Whether what follows ends a container that lost its closing bracket.
+priv fn closes_object(d: [u8], i: u64) -> bool {
+    keyword_at(d, i, "endobj") || keyword_at(d, i, "stream") || keyword_at(d, i, "endstream")
+}
+
+/// The arena is full: reading on would only take time.
+priv fn Parser.give_up(mut p: Parser, d: [u8], mut o: Objects) {
+    o.full = true
+    p.too_deep = true
+    p.pos = d.len()
+}
+
+priv fn Parser.array(mut p: Parser, d: [u8], mut o: Objects) -> u32 {
+    if p.depth >= MAX_NESTING {
+        p.too_deep = true
+        p.pos = d.len()
+        return 0
+    }
+    p.depth += 1
+    let items: Vec<u32> = []
+    while true {
+        p.skip(d)
+        if p.pos >= d.len() {
+            p.cut = true
+            break
+        }
+        let c = d[p.pos]
+        if c == ']' {
+            p.pos += 1
+            break
+        }
+        if c == '>' && at(d, p.pos + 1) == '>' {
+            p.junk = true
+            p.pos += 2
+            continue
+        }
+        if closes_object(d, p.pos) {
+            p.junk = true
+            break
+        }
+        if c == '+' || c == '-' || c == '.' || c == '>' {
+            if !read_number(d, p.pos).ok {
+                p.pos += 1
+                continue
+            }
+        }
+        // odd words and numbers among the elements are read as the specification says; only a
+        // nested dictionary or array can show damage
+        let junk = p.junk
+        items.push(p.value(d, mut o))
+        if o.full || o.used() + 4 * items.len() >= o.room {
+            p.give_up(d, mut o)
+            break
+        }
+        if c != '<' && c != '[' {
+            p.junk = junk
+        }
+    }
+    p.depth -= 1
+    o.add_array(items.view_of())
+}
+
+priv fn Parser.dictionary(mut p: Parser, d: [u8], mut o: Objects) -> u32 {
+    if p.depth >= MAX_NESTING {
+        p.too_deep = true
+        p.pos = d.len()
+        return 0
+    }
+    p.depth += 1
+    let entries: Vec<Entry> = []
+    while true {
+        p.skip(d)
+        if p.pos >= d.len() {
+            p.cut = true
+            break
+        }
+        let c = d[p.pos]
+        if c == '>' && at(d, p.pos + 1) == '>' {
+            p.pos += 2
+            break
+        }
+        if closes_object(d, p.pos) {
+            p.junk = true
+            break
+        }
+        if c != '/' {
+            // a key that is not a name is skipped
+            p.junk = true
+            let before = p.pos
+            let _ = p.value(d, mut o)
+            if p.pos == before {
+                p.pos += 1
+            }
+            continue
+        }
+        p.scratch.clear()
+        let from = p.pos + 1
+        p.pos = read_name(d, from, mut p.scratch)
+        p.check_name(d, from)
+        let key = o.text.len()
+        for b in p.scratch {
+            o.text.push(b)
+        }
+        let key_len = p.scratch.len()
+        let i = skip_space(d, p.pos)
+        if at(d, i) == '>' && at(d, i + 1) == '>' {
+            // a key without a value
+            p.junk = true
+            p.pos = i + 2
+            break
+        }
+        let value = p.value(d, mut o)
+        entries.push(Entry { key: key.to_u32(), key_len: key_len.to_u32(), val: value })
+        if o.full || o.used() + 12 * entries.len() >= o.room {
+            p.give_up(d, mut o)
+            break
+        }
+    }
+    p.depth -= 1
+    o.add_dict(entries.view_of())
+}
+
+/// An indirect object `num gen obj ... endobj` at `pos`: its number and value, and where the data
+/// of a stream starts.
+@derive(Copy)
+pub struct Indirect {
+    num: u64
+    gen: u64
+    value: u32
+    stream_start: Option<u64>
+    end: u64
+    too_deep: bool
+    cut: bool
+    junk: bool
+}
+
+/// Reads the `num gen obj` header; `None` if there is none at `pos`.
+pub fn object_header(d: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    let i = skip_space(d, pos)
+    if !is_digit(at(d, i)) {
+        return .None
+    }
+    let num = read_number(d, i)
+    if !num.ok || num.real {
+        return .None
+    }
+    let j = skip_space(d, num.end)
+    if j == num.end || !is_digit(at(d, j)) {
+        return .None
+    }
+    let gen = read_number(d, j)
+    if !gen.ok || gen.real {
+        return .None
+    }
+    let k = skip_space(d, gen.end)
+    if !keyword_at(d, k, "obj") {
+        return .None
+    }
+    .Some((num.int.to_u64(), gen.int.to_u64(), k + 3))
+}
+
+pub fn parse_indirect(d: [u8], pos: u64, mut o: Objects) -> Option<Indirect> {
+    let .Some(header) = object_header(d, pos) else { return .None }
+    let p = Parser.new(header.2)
+    let value = p.value(d, mut o)
+    let stream_start: Option<u64> = .None
+    let i = skip_space(d, p.pos)
+    if keyword_at(d, i, "stream") || (i + 6 <= d.len() && same_bytes(d[i..i + 6], "stream")) {
+        let end = line_end(d, i + 6)
+        // the line ends there; spaces before its end are harmless, anything else is a lost beginning of the data
+        for k in i + 6..end {
+            if d[k] == 0 || !is_space(d[k]) {
+                p.junk = true
+                break
+            }
+        }
+        let start = end
+        if at(d, start) == 13 {
+            start += 1
+        }
+        if at(d, start) == 10 {
+            start += 1
+        }
+        stream_start = .Some(if start > d.len() { d.len() } else { start })
+    } else if !p.too_deep && !p.cut && i < d.len() && !keyword_at(d, i, "endobj") && object_header(d, i) is .None && !keyword_at(d, i, "xref") {
+        // neither a stream nor the end of the object: its value is not all of it
+        p.junk = true
+    }
+    .Some(Indirect { num: header.0, gen: header.1, value, stream_start, end: i, too_deep: p.too_deep, cut: p.cut, junk: p.junk })
+}

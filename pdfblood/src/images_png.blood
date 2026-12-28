@@ -1,0 +1,176 @@
+// Writes PNG files (ISO/IEC 15948): grey, colour or palette, 1 to 16 bits, with or without opacity.
+namespace pdfblood
+
+pub const PNG_GREY: u8 = 0
+pub const PNG_RGB: u8 = 2
+pub const PNG_PALETTE: u8 = 3
+pub const PNG_GREY_ALPHA: u8 = 4
+pub const PNG_RGB_ALPHA: u8 = 6
+
+/// Samples ready to be written: rows of whole bytes, the first sample in the high bits, 16-bit ones high byte first.
+pub struct Raster {
+    width: u64
+    height: u64
+    kind: u8
+    bits: u64
+    data: Vec<u8>
+    /// Three bytes for each colour of a palette, and how opaque the first ones are.
+    palette: Vec<u8> = []
+    clear: Vec<u8> = []
+    /// An ICC profile that says what the numbers mean; empty for sRGB.
+    profile: Vec<u8> = []
+}
+
+/// Samples of one pixel.
+pub fn png_parts(kind: u8) -> u64 {
+    if kind == PNG_RGB { 3 } else if kind == PNG_GREY_ALPHA { 2 } else if kind == PNG_RGB_ALPHA { 4 } else { 1 }
+}
+
+pub fn Raster.stride(r: Raster) -> u64 {
+    (r.width * png_parts(r.kind) * r.bits + 7) / 8
+}
+
+/// Compression level: the first that looks for matches with care. Those below save a third of the time and give files a
+/// tenth larger; those above take twice the time for less than one in a hundred.
+const PNG_LEVEL: u8 = 4
+/// Rows on which the filters are tried: 8 groups of 8.
+const TRIED_GROUPS: u64 = 8
+const TRIED_ROWS: u64 = 8
+
+const FILTER_ROW_NONE: u8 = 0
+const FILTER_ROW_SUB: u8 = 1
+const FILTER_ROW_UP: u8 = 2
+const FILTER_ROW_PAETH: u8 = 4
+
+priv fn put_be32(mut out: Vec<u8>, v: u64) {
+    out.push((v >> 24 & 255).to_u8())
+    out.push((v >> 16 & 255).to_u8())
+    out.push((v >> 8 & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn put_chunk(mut out: Vec<u8>, name: str, body: [u8]) {
+    put_be32(mut out, body.len())
+    let from = out.len()
+    push_text(mut out, name)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out.view_of()[from..])
+    put_be32(mut out, crc.to_u64())
+}
+
+/// One row through a filter: each byte less the one `pixel` bytes before it, the one above, or what is told from both.
+@overflow(wrap)
+priv fn filter_row(kind: u8, row: [u8], above: [u8], pixel: u64, mut out: Vec<u8>) {
+    out.push(kind)
+    if kind == FILTER_ROW_NONE {
+        out.push_bytes(row)
+        return
+    }
+    let base = out.len()
+    out.push_bytes(row)
+    let to: [u8] = out.slice_mut(base, base + row.len())
+    if kind == FILTER_ROW_SUB {
+        for i in pixel..row.len() {
+            to[i] = row[i] - row[i - pixel]
+        }
+    } else if kind == FILTER_ROW_UP {
+        for i in 0..row.len() {
+            to[i] = row[i] - above[i]
+        }
+    } else {
+        for i in 0..std.num.min(pixel, row.len()) {
+            to[i] = row[i] - above[i]
+        }
+        for i in pixel..row.len() {
+            to[i] = row[i] - paeth(row[i - pixel], above[i], above[i - pixel])
+        }
+    }
+}
+
+/// The filter that makes some rows of the picture smallest. Pictures keep to one kind of content, so one filter serves
+/// all rows nearly as well as a choice for each, which takes longer than compressing them.
+priv fn best_filter(r: Raster, stride: u64, pixel: u64, zeros: [u8]) -> u8 {
+    // the numbers of a palette, and samples smaller than a byte, have nothing to do with their neighbours
+    if r.kind == PNG_PALETTE || r.bits < 8 || r.height < 4 {
+        return FILTER_ROW_NONE
+    }
+    let best = FILTER_ROW_NONE
+    let least: u64 = std.u64.MAX
+    let d: [u8] = r.data.view_of()
+    let kinds: [u8; 4] = [FILTER_ROW_NONE, FILTER_ROW_SUB, FILTER_ROW_UP, FILTER_ROW_PAETH]
+    for kind in kinds {
+        let sample: Vec<u8> = []
+        let last: u64 = 0
+        for g in 0..TRIED_GROUPS {
+            let first = r.height * g / TRIED_GROUPS
+            for y in std.num.max(first, last)..std.num.min(first + TRIED_ROWS, r.height) {
+                filter_row(kind, d[y * stride..(y + 1) * stride], if y > 0 { d[(y - 1) * stride..y * stride] } else { zeros }, pixel, mut sample)
+                last = y + 1
+            }
+        }
+        let size = std.compress.deflate.deflate_zlib_level(sample.view_of(), 1).len()
+        if size < least {
+            least = size
+            best = kind
+        }
+    }
+    best
+}
+
+/// The chunks before the samples.
+priv fn png_head(width: u64, height: u64, bits: u64, kind: u8, palette: [u8], clear: [u8], profile: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x89, 'P', 'N', 'G', 13, 10, 26, 10]
+    let head: Vec<u8> = []
+    put_be32(mut head, width)
+    put_be32(mut head, height)
+    head.push_bytes([bits.to_u8(), kind, 0, 0, 0])
+    put_chunk(mut out, "IHDR", head.view_of())
+    if profile.len() > 0 {
+        let body: Vec<u8> = []
+        push_text(mut body, "ICC profile")
+        body.push_bytes([0u8, 0])
+        body.push_bytes(std.compress.deflate.deflate_zlib_level(profile, PNG_LEVEL).view_of())
+        put_chunk(mut out, "iCCP", body.view_of())
+    }
+    if kind == PNG_PALETTE {
+        put_chunk(mut out, "PLTE", palette)
+        if clear.len() > 0 {
+            put_chunk(mut out, "tRNS", clear)
+        }
+    }
+    out
+}
+
+/// The file. `r.data` has all its rows.
+pub fn png_file(r: Raster) -> Vec<u8> {
+    let stride = r.stride()
+    let pixel = std.num.max(png_parts(r.kind) * r.bits / 8, 1)
+    let zeros: Vec<u8> = Vec.filled(stride, 0u8)
+    let kind = best_filter(r, stride, pixel, zeros.view_of())
+    let rows: Vec<u8> = Vec.with_capacity((stride + 1) * r.height)
+    let d: [u8] = r.data.view_of()
+    for y in 0..r.height {
+        filter_row(kind, d[y * stride..(y + 1) * stride], if y > 0 { d[(y - 1) * stride..y * stride] } else { zeros.view_of() }, pixel, mut rows)
+    }
+    let out = png_head(r.width, r.height, r.bits, r.kind, r.palette.view_of(), r.clear.view_of(), r.profile.view_of())
+    put_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib_level(rows.view_of(), PNG_LEVEL).view_of())
+    put_chunk(mut out, "IEND", [])
+    out
+}
+
+/// The file around rows that are filtered and compressed already, as PDF keeps those with a PNG predictor.
+pub fn png_around(width: u64, height: u64, bits: u64, kind: u8, palette: [u8], profile: [u8], packed: [u8]) -> Vec<u8> {
+    let out = png_head(width, height, bits, kind, palette, [], profile)
+    put_chunk(mut out, "IDAT", packed)
+    put_chunk(mut out, "IEND", [])
+    out
+}
+
+test "a small picture becomes a PNG file that says what it is" {
+    let file = png_file(Raster { width: 3, height: 2, kind: PNG_GREY, bits: 8, data: [0, 128, 255, 1, 2, 3] })
+    assert same_bytes(file.view_of()[1..4], "PNG")
+    assert same_bytes(file.view_of()[12..16], "IHDR")
+    assert file[19] == 3 && file[23] == 2 && file[24] == 8 && file[25] == PNG_GREY
+    // the check value of IEND never changes
+    assert std.bytes.eq(file.view_of()[file.len() - 12..], [0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82])
+}

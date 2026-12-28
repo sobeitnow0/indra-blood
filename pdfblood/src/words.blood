@@ -1,0 +1,2175 @@
+// Characters into words.
+namespace pdfblood
+
+/// The word and text settings, under pdfplumber's names.
+pub struct WordSettings {
+    x_tolerance: f64 = 3.0
+    y_tolerance: f64 = 3.0
+    x_tolerance_ratio: Option<f64> = Option.None
+    /// Whether the user chose the horizontal tolerance.
+    x_tolerance_set: bool = false
+    keep_blank_chars: bool = false
+    use_text_flow: bool = false
+    split_at_punctuation: str = ""
+    expand_ligatures: bool = true
+    layout: bool = false
+    x_density: f64 = 7.25
+    y_density: f64 = 13.0
+}
+
+/// Whether two settings cut the same words.
+pub fn same_settings(a: WordSettings, b: WordSettings) -> bool {
+    let ratio = match a.x_tolerance_ratio {
+        .Some(x) => if b.x_tolerance_ratio is .Some(y) { x == y } else { false }
+        .None => b.x_tolerance_ratio is .None
+    }
+    ratio && a.x_tolerance == b.x_tolerance && a.y_tolerance == b.y_tolerance && a.x_tolerance_set == b.x_tolerance_set && a.keep_blank_chars == b.keep_blank_chars && a.use_text_flow == b.use_text_flow && a.split_at_punctuation == b.split_at_punctuation && a.expand_ligatures == b.expand_ligatures
+}
+
+pub struct Word {
+    at: u64
+    len: u64
+    x0: f64
+    x1: f64
+    top: f64
+    bottom: f64
+    upright: bool
+    direction: u8
+    /// Written right to left; its text is in reading order.
+    rtl: bool
+    /// The line it belongs to, when the list is `lined`.
+    line: u32
+    /// The word's characters: `count` entries of `WordList.members` from `first`.
+    first: u64
+    count: u64
+}
+
+pub struct WordList {
+    words: Vec<Word> = []
+    text: Vec<u8> = []
+    members: Vec<u32> = []
+    /// Whether the words know their lines; otherwise lines are told from the words' tops.
+    lined: bool = false
+    /// While words are made: whether accents and letters written right to left can occur.
+    marks: bool = false
+    turns: bool = false
+}
+
+pub const PUNCTUATION: str = "!\"#$$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+
+pub const SAME: f64 = 0.000000001
+
+/// Python's `str.isspace` over UTF-8 text: false for the empty string.
+pub fn is_blank(t: [u8]) -> bool {
+    if t.len() == 0 {
+        return false
+    }
+    // nearly every glyph is one printable ASCII character
+    if t.len() == 1 && t[0] > 32 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= t.len() {
+            break true
+        }
+        let c = t[i]
+        if c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) {
+            continue(i + 1)
+        }
+        if c < 0x80 {
+            break false
+        }
+        let second = if i + 1 < t.len() { t[i + 1] } else { 0 }
+        let third = if i + 2 < t.len() { t[i + 2] } else { 0 }
+        if c == 0xc2 && (second == 0x85 || second == 0xa0) {
+            continue(i + 2)
+        }
+        if c == 0xe1 && second == 0x9a && third == 0x80 {
+            continue(i + 3)
+        }
+        if c == 0xe2 && second == 0x80 && ((third >= 0x80 && third <= 0x8a) || third == 0xa8 || third == 0xa9 || third == 0xaf) {
+            continue(i + 3)
+        }
+        if c == 0xe2 && second == 0x81 && third == 0x9f {
+            continue(i + 3)
+        }
+        if c == 0xe3 && second == 0x80 && third == 0x80 {
+            continue(i + 3)
+        }
+        break false
+    }
+}
+
+priv fn substring_of(t: [u8], of: str) -> bool {
+    let n = t.len()
+    if n == 0 {
+        return true
+    }
+    if n > of.len() {
+        return false
+    }
+    for i in 0..of.len() - n + 1 {
+        let same = for k in 0..n {
+            if of.byte(i + k) != t[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends `t`, spelling the Latin ligatures out.
+priv fn push_expanded(mut out: Vec<u8>, t: [u8]) {
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        if t[i] == 0xef && i + 2 < n && t[i + 1] == 0xac && t[i + 2] >= 0x80 && t[i + 2] <= 0x86 {
+            let spelled: [str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"]
+            let s = spelled[(t[i + 2] - 0x80).to_u64()]
+            for k in 0..s.len() {
+                out.push(s.byte(k))
+            }
+            i += 3
+        } else {
+            out.push(t[i])
+            i += 1
+        }
+    }
+}
+
+priv fn text_of(pool: [u8], c: Char) -> [u8] from { pool } {
+    pool[c.at.to_u64()..c.at.to_u64() + c.len.to_u64()]
+}
+
+// ---- Which characters take part ----
+
+/// Zero width space, word joiner and byte order mark: they show nothing and separate nothing.
+priv fn is_invisible(t: [u8]) -> bool {
+    (t[0] == 0xe2 && ((t[1] == 0x80 && t[2] == 0x8b) || (t[1] == 0x81 && t[2] == 0xa0))) || (t[0] == 0xef && t[1] == 0xbb && t[2] == 0xbf)
+}
+
+priv fn text_hash(t: [u8], font: u32) -> u64 {
+    let h: u64 = 1469598103934665603
+    for b in t {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211)
+    }
+    (h ^ font.to_u64()).wrapping_mul(1099511628211)
+}
+
+/// The 4 pt cell a coordinate falls in; anything absurd shares one.
+@inline
+priv fn cell(v: f64) -> u64 {
+    if v > -1000000000.0 && v < 1000000000.0 {
+        // shifted to be positive, so that truncating rounds down
+        (v * 0.25 + 1000000000.0).to_u64()
+    } else {
+        0
+    }
+}
+
+@inline
+priv fn slot(hash: u64, across: u64, down: u64, mask: u64) -> u64 {
+    let mixed = (hash ^ across.wrapping_mul(0x9e3779b97f4a7c15)).wrapping_add(down.wrapping_mul(0xc2b2ae3d27d4eb4f))
+    (mixed.wrapping_mul(0x9e3779b97f4a7c15) >> 32) & mask
+}
+
+pub fn drawn_twice(a: Char, b: Char, pool: [u8]) -> bool {
+    // closer than a fraction of the glyph, so real double letters stay
+    let across = std.f64.min(1.0, if a.x1 - a.x0 < 0.07 * a.size && mark_of(text_of(pool, a)) != 0 { 0.03 * a.size } else { 0.45 * (a.x1 - a.x0) })
+    std.f64.abs(a.x0 - b.x0) < across && std.f64.abs(a.top - b.top) <= std.f64.min(1.0, 0.2 * a.size) && a.size == b.size && a.font == b.font && a.direction == b.direction && std.bytes.eq(text_of(pool, a), text_of(pool, b))
+}
+
+/// Marks the glyphs drawn again within about a point of the same glyph (fake bold). Glyphs are
+/// filed by text and position as they come, so each is compared only with those near it.
+priv fn mark_doubles(chars: [Char], pool: [u8], mut skip: Vec<bool>) {
+    let size: u64 = 16
+    while size < 2 * chars.len() {
+        size *= 2
+    }
+    let mask = size - 1
+    // the newest glyph of each slot, and the one filed before each glyph; 0 ends a chain
+    let heads: Vec<u32> = Vec.filled(size, 0u32)
+    let before: Vec<u32> = Vec.filled(chars.len(), 0u32)
+    // the rightmost glyph filed in each row of cells (rows share entries, which only costs a look)
+    let reach: Vec<f64> = Vec.filled(1024, -1000000000000.0)
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c.len == 0 {
+            continue
+        }
+        let t = text_of(pool, c)
+        let hash = if t.len() == 1 { (t[0].to_u64() | (c.font.to_u64() << 8)).wrapping_mul(1099511628211) } else { text_hash(t, c.font) }
+        let across0 = cell(c.x0 - 1.0)
+        let across1 = cell(c.x0 + 1.0)
+        let down0 = cell(c.top - 1.0)
+        let down1 = cell(c.top + 1.0)
+        // a glyph further right than all filed in its rows has no double: text mostly runs on
+        let ahead = c.x0 - 1.0 >= reach[down0 & 1023] && c.x0 - 1.0 >= reach[down1 & 1023]
+        let found = false
+        for corner in 0u64..(if ahead { 0u64 } else { 4u64 }) {
+            if found || (corner & 1 == 1 && across0 == across1) || (corner >= 2 && down0 == down1) {
+                continue
+            }
+            let across = if corner & 1 == 1 { across1 } else { across0 }
+            let down = if corner >= 2 { down1 } else { down0 }
+            let at = heads[slot(hash, across, down, mask)]
+            let looked: u64 = 0
+            while at > 0 && looked < 400 {
+                let j = at.to_u64() - 1
+                if drawn_twice(chars[j], c, pool) {
+                    found = true
+                    break
+                }
+                at = before[j]
+                looked += 1
+            }
+        }
+        if found {
+            skip[i] = true
+        }
+        let row = cell(c.top) & 1023
+        if c.x0 > reach[row] {
+            reach[row] = c.x0
+        }
+        let home = slot(hash, cell(c.x0), cell(c.top), mask)
+        before[i] = heads[home]
+        heads[home] = (i + 1).to_u32()
+    }
+}
+
+// ---- The gap that ends a word ----
+
+/// A share of the font size: word spaces are wider, kerning is narrower.
+const WORD_GAP: f64 = 0.17
+/// The same where the gaps between letters are all alike, so that kerning cannot be taken for a space,
+/// and the line has no blanks: narrow newspaper columns squeeze their spaces this far.
+const EVEN_WORD_GAP: f64 = 0.1
+
+/// Chinese and Japanese are written without word spaces and justified between characters, so beside
+/// them only a wider gap ends a word.
+const EAST_ASIAN_GAP: f64 = 0.3
+const EAST_ASIAN_SOLID_GAP: f64 = 0.2
+/// Between two of them, labels are often set half a size apart: where the whole stretch is, or where
+/// it is too short to tell.
+const EAST_ASIAN_LABEL_GAP: f64 = 0.6
+
+/// Whether the text starts with a Chinese or Japanese character or full-width form. Korean is left
+/// out: it has word spaces.
+priv fn is_east_asian(t: [u8]) -> bool {
+    if t.len() < 3 {
+        return false
+    }
+    let a = t[0]
+    let b = t[1]
+    (a == 0xe2 && b >= 0xba) || (a >= 0xe3 && a <= 0xe9) || (a == 0xef && ((b >= 0xa4 && b <= 0xab) || (b >= 0xbc && b <= 0xbf)))
+}
+
+/// The widest gap, as a share of the size, that can still be letter spacing.
+const WIDEST_SPACING: f64 = 0.4
+
+/// Where the stretch of line that starts at `from` ends: at the next line, or at a gap too wide to
+/// be letter spacing.
+priv fn stretch_end(run: [Placed], from: u64) -> u64 {
+    let reach = run[from].u1
+    let end = from + 1
+    while end < run.len() && run[end].group == run[from].group {
+        let b = run[end]
+        if b.u0 - reach > WIDEST_SPACING * b.em {
+            break
+        }
+        reach = if b.u0 < reach { std.f64.max(reach, b.u1) } else { b.u1 }
+        end += 1
+    }
+    end
+}
+
+/// The gap that ends a word in the stretch `run[from..to]`: its own letter spacing plus a share
+/// of the size. The spacing is the lower quartile of the gaps between neighbours; in a stretch with
+/// few gaps it counts only if they are all alike and small. Also says whether the letters are
+/// clearly set apart.
+priv fn line_gap(run: [Placed], from: u64, to: u64, chars: [Char], pool: [u8], mut gaps: Vec<f64>) -> (f64, bool, f64) {
+    gaps.clear()
+    let size: f64 = 0.0
+    let touching: u64 = 0
+    let blanks = false
+    // how far the glyphs before reach: a mark drawn over a letter ends inside it
+    let reach: f64 = run[from].u1
+    for i in from + 1..to {
+        let a = run[i - 1]
+        let b = run[i]
+        if i - from > 4096 {
+            break
+        }
+        let before = reach
+        reach = if b.u0 < reach { std.f64.max(reach, b.u1) } else { b.u1 }
+        if a.blank || b.blank {
+            blanks = true
+            continue
+        }
+        let gap = b.u0 - before
+        let em = a.em
+        size = std.f64.max(size, em)
+        if gap <= WIDEST_SPACING * em && gap >= -0.5 * em {
+            if gap <= 0.000001 {
+                touching += 1
+            }
+            gaps.push(gap)
+        } else {
+            gaps.push(1000000000.0)
+        }
+    }
+    // most glyphs touch: the lower quartile is nothing, with no need to sort
+    if gaps.len() < 2 || touching > (gaps.len() - 1) / 4 {
+        let even = even_spacing(gaps, size)
+        return match even {
+            .Some(spacing) => (spacing, false, if blanks { WORD_GAP } else { EVEN_WORD_GAP })
+            .None => (0.0, false, WORD_GAP)
+        }
+    }
+    gaps.sort_by { a, b => compare_f64(a, b) }
+    let spacing = gaps[(gaps.len() - 1) / 4]
+    if spacing >= 1000000000.0 || (gaps.len() < 4 && (gaps[gaps.len() - 1] - spacing > 0.05 * size || spacing > 0.25 * size)) {
+        return (0.0, false, WORD_GAP)
+    }
+    (std.f64.max(spacing, 0.0), spacing > 0.2 * size, WORD_GAP)
+}
+
+/// The gap that nearly three quarters of the letters of a line share, nothing or less, if there is one:
+/// kerning differs from pair to pair.
+priv fn even_spacing(gaps: Vec<f64>, size: f64) -> Option<f64> {
+    if gaps.len() < 8 {
+        return .None
+    }
+    // the middle one, or one a little further down where spaces are many
+    for guess in [gaps[gaps.len() / 2], gaps[gaps.len() / 3], gaps[gaps.len() * 2 / 3], gaps[1]] {
+        if guess > 0.000001 {
+            continue
+        }
+        let alike: u64 = 0
+        for g in gaps {
+            if std.f64.abs(g - guess) < 0.005 * size {
+                alike += 1
+            }
+        }
+        if alike * 10 >= gaps.len() * 7 {
+            return .Some(if guess < -0.01 * size { guess } else { 0.0 })
+        }
+    }
+    .None
+}
+
+// ---- Footnote markers ----
+
+/// Whether the text starts like a footnote marker: a figure, an asterisk, a dagger.
+priv fn is_marker(t: [u8]) -> bool {
+    if t.len() == 0 {
+        return false
+    }
+    is_digit(t[0]) || t[0] == '*' || (t.len() == 3 && t[0] == 0xe2 && t[1] == 0x80 && (t[2] == 0xa0 || t[2] == 0xa1))
+}
+
+/// A Latin letter, with or without accent, or anything written East Asian.
+priv fn is_prose_letter(t: [u8]) -> bool {
+    t.len() > 0 && (is_letter(t[0]) || t[0] == 0xc3 || t[0] >= 0xe3)
+}
+
+@inline
+priv fn is_underscore(t: [u8]) -> bool {
+    t.len() == 1 && t[0] == '_'
+}
+
+/// A closing quotation mark.
+priv fn is_quote(t: [u8]) -> bool {
+    (t.len() == 1 && t[0] == '"') || (t.len() == 3 && t[0] == 0xe2 && t[1] == 0x80 && (t[2] == 0x99 || t[2] == 0x9d))
+}
+
+/// How many figures the word ends in before `to`, if it is all a number.
+priv fn figures_before(chars: [Char], pool: [u8], members: [u32], first: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for k in first..to {
+        let t = text_of(pool, chars[members[k].to_u64()])
+        if is_digit(t[0]) {
+            n += 1
+        } else if t[0] != ',' && t[0] != '.' {
+            return 0
+        }
+    }
+    n
+}
+
+/// Whether a raised figure after this word is a note and not an exponent: the word ends in a
+/// quotation mark, in punctuation after text, in a bracketed word, or in four letters that are not
+/// Greek or mathematical.
+priv fn takes_note(chars: [Char], pool: [u8], members: [u32], first: u64) -> bool {
+    let n = members.len()
+    if n <= first {
+        return false
+    }
+    let end = text_of(pool, chars[members[n - 1].to_u64()])
+    if is_quote(end) {
+        return true
+    }
+    // how many characters before the last one must be letters
+    let stop = end.len() == 1 && (end[0] == '.' || end[0] == ',' || end[0] == ';' || end[0] == ':')
+    if stop {
+        if n - first < 2 {
+            return false
+        }
+        let before = text_of(pool, chars[members[n - 2].to_u64()])
+        // a sentence may end in a number too: exponents do not follow a stop
+        return is_prose_letter(before) || is_quote(before) || (before.len() == 1 && before[0] == ')') || figures_before(chars, pool, members, first, n - 1) >= 4
+    }
+    // a number of four figures or more takes no exponent: a year, an amount (not the cents of a price)
+    if is_digit(end[0]) && figures_before(chars, pool, members, first, n) >= 4 {
+        return true
+    }
+    let bracket = end.len() == 1 && end[0] == ')'
+    let to = if bracket { n - 1 } else { n }
+    let need: u64 = if bracket { 3 } else { 4 }
+    if to < first + need {
+        return false
+    }
+    for k in to - need..to {
+        if !is_prose_letter(text_of(pool, chars[members[k].to_u64()])) {
+            return false
+        }
+    }
+    true
+}
+
+// ---- Words ----
+
+/// A character in the frame of its writing direction: `u` runs along the line, `v` across.
+@derive(Copy)
+priv struct Placed {
+    u0: f64
+    u1: f64
+    /// Its place in the line: `u0`, but for a script set after the one it is stacked with.
+    key: f64 = 0.0
+    v0: f64
+    v1: f64
+    /// The baseline, growing in reading order from line to line.
+    base: f64
+    /// The size that gaps are measured by: that of the font, unless the font lies about it.
+    em: f64
+    index: u32
+    group: u32
+    script: bool
+    blank: bool = false
+    /// An accent drawn over the glyph before it.
+    mark: bool = false
+}
+
+/// A line of a run, `from..to`, as a look over its glyphs finds it.
+@derive(Copy)
+priv struct Seen {
+    from: u64
+    to: u64
+    base: f64
+    /// The largest size, and that of the first glyph that can be seen.
+    large: f64
+    first: f64
+    visible: u64
+    /// Letters of one size that touch, and blanks: its words end at the blanks.
+    plain: bool
+}
+
+/// What a page needs beyond cutting its lines at the blanks. Most pages need nothing.
+priv struct Survey {
+    lines: Vec<Seen> = []
+    /// Some glyph lies on the one before it: a double, an overlaid text, a covered blank.
+    over: bool = false
+    /// Sizes jump within a line.
+    jumps: bool = false
+}
+
+/// No gap that ends a word is narrower than this share of the size, however tight the line is set.
+const TOUCHING: f64 = 0.05
+
+priv fn survey(run: [Placed]) -> Survey {
+    let out = Survey {}
+    let n = run.len()
+    let i: u64 = 0
+    while i < n {
+        let from = i
+        let group = run[i].group
+        let base = run[i].base
+        let u0 = run[i].u0
+        let u1 = run[i].u1
+        let em = run[i].em
+        let blank = run[i].blank
+        let large = em
+        let first = if blank { 0.0 } else { em }
+        let visible: u64 = if blank { 0 } else { 1 }
+        let plain = !(run[i].script || run[i].mark)
+        i += 1
+        while i < n && run[i].group == group {
+            let b0 = run[i].u0
+            let b1 = run[i].u1
+            let empty = run[i].blank
+            let under = u1 - b0
+            if under > 0.0 {
+                if under > 0.4 * std.f64.min(u1 - u0, b1 - b0) {
+                    out.over = true
+                    plain = false
+                }
+            } else if !empty && !blank && 0.0 - under > TOUCHING * em {
+                plain = false
+            }
+            if run[i].em != em {
+                let next = run[i].em
+                plain = false
+                large = std.f64.max(large, next)
+                if next > 1.5 * em || em > 1.5 * next {
+                    out.jumps = true
+                }
+                em = next
+            }
+            if !empty {
+                visible += 1
+                if first == 0.0 {
+                    first = em
+                }
+            }
+            if b0 < u0 || run[i].script || run[i].mark {
+                plain = false
+            }
+            u0 = b0
+            u1 = b1
+            blank = empty
+            i += 1
+        }
+        out.lines.push(Seen { from, to: i, base, large, first, visible, plain })
+    }
+    out
+}
+
+/// The frame a run is read in: compat reads by uprightness, else by the writing direction.
+priv fn frame_of(c: Char, directional: bool) -> u8 {
+    if directional && c.direction < 4 {
+        c.direction
+    } else if directional && c.direction == 5 {
+        6
+    } else if c.upright {
+        4
+    } else {
+        5
+    }
+}
+
+priv fn layer_frame(c: Char) -> u8 {
+    frame_of(c, true) + (if c.shade & CHAR_OVER != 0 { 7 } else { 0 })
+}
+
+priv fn place(c: Char, frame: u8, index: u64) -> Placed {
+    let i = index.to_u32()
+    let p = Placed { u0: c.x0, u1: c.x1, v0: c.top, v1: c.bottom, base: c.base, em: 0.0, index: i, group: 0, script: false }
+    if frame == 4 {
+        // slanted: each glyph has a baseline of its own
+        p.base = c.top
+    } else if frame == 2 {
+        p = Placed { u0: 0.0 - c.x1, u1: 0.0 - c.x0, v0: 0.0 - c.bottom, v1: 0.0 - c.top, base: 0.0 - c.base, em: 0.0, index: i, group: 0, script: false }
+    } else if frame == 1 {
+        p = Placed { u0: 0.0 - c.bottom, u1: 0.0 - c.top, v0: c.x0, v1: c.x1, base: c.base, em: 0.0, index: i, group: 0, script: false }
+    } else if frame == 3 {
+        p = Placed { u0: c.top, u1: c.bottom, v0: 0.0 - c.x1, v1: 0.0 - c.x0, base: 0.0 - c.base, em: 0.0, index: i, group: 0, script: false }
+    } else if frame == 5 {
+        // not upright: down the page, lines from the left
+        p = Placed { u0: c.top, u1: c.bottom, v0: c.x0, v1: c.x1, base: c.x0, em: 0.0, index: i, group: 0, script: false }
+    } else if frame == 6 {
+        // vertical writing: down the page, lines from the right
+        p = Placed { u0: c.top, u1: c.bottom, v0: 0.0 - c.x1, v1: 0.0 - c.x0, base: (c.x0 + c.x1) * -0.5, em: 0.0, index: i, group: 0, script: false }
+    }
+    p.em = p.v1 - p.v0
+    p.key = p.u0
+    p
+}
+
+priv fn compare_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// Whether the run is already by line position: content order mostly is, and then needs no sort.
+priv fn descends(run: [Placed]) -> bool {
+    for i in 1..run.len() {
+        if run[i].v0 < run[i - 1].v0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn out_of_line_order(run: [Placed], vertical: bool) -> bool {
+    for i in 1..run.len() {
+        let a = run[i - 1]
+        let b = run[i]
+        if b.group < a.group || (b.group == a.group && (b.key < a.key || (b.key == a.key && ((vertical && b.u1 < a.u1) || b.index < a.index)))) {
+            return true
+        }
+    }
+    false
+}
+
+/// Gives each placed character its line: values more than `tolerance` above the one before start
+/// a new line. Leaves the slice ordered by line, then along it.
+priv fn group_lines(mut run: Vec<Placed>, tolerance: f64, vertical: bool) {
+    // characters arrive by index, so only the position can be out of order
+    if descends(run.view_of()) {
+        run.sort_by { a, b => if a.v0 != b.v0 { compare_f64(a.v0, b.v0) } else { a.index.cmp(b.index) } }
+    }
+    let group: u32 = 0
+    let previous: f64 = 0.0
+    for i in 0..run.len() {
+        let v = run[i].v0
+        if i > 0 && v > previous + tolerance {
+            group += 1
+        }
+        previous = v
+        run[i].group = group
+    }
+    order_lines(mut run, vertical)
+}
+
+/// How far apart, at most, the baselines of glyphs of one line may be, as a share of the size, and
+/// in points: lines of text are at least 0.9 of their size apart, so a quarter cannot join two.
+const LINE_SHARE: f64 = 0.25
+const LINE_MOST: f64 = 3.0
+/// Beside larger glyphs a small one is on the line only if it nearly shares its baseline: anything
+/// further off is a subscript or a superscript, whose place `join_scripts` finds.
+const SMALL_SHARE: f64 = 0.12
+const SMALL: f64 = 0.85
+
+/// Characters drawn one after another on one baseline, to the right and in one size: `from..to` of a run.
+@derive(Copy)
+priv struct Drawn {
+    from: u64
+    to: u64
+    base: f64
+    em: f64
+    u0: f64
+    /// Where its last character starts.
+    last: f64
+}
+
+/// Whether stretch `b`, the next one down, is on the line of `a`.
+priv fn same_line(a: Drawn, b: Drawn, fixed: Option<f64>) -> bool {
+    let step = b.base - a.base
+    if step <= 0.01 {
+        return true
+    }
+    let small = std.f64.min(a.em, b.em)
+    let large = std.f64.max(a.em, b.em)
+    let most = if fixed is .Some(tolerance) {
+        tolerance + SAME
+    } else if small < SMALL * large {
+        std.f64.min(LINE_MOST, SMALL_SHARE * large)
+    } else {
+        std.f64.min(LINE_MOST, LINE_SHARE * small)
+    }
+    step <= most
+}
+
+/// Gives the characters of a page drawn in reading order their lines, where nothing has to move; false
+/// where something has.
+priv fn number_in_place(mut run: Vec<Placed>, chunks: Vec<Drawn>, fixed: Option<f64>) -> bool {
+    let group: u32 = 0
+    for k in 0..chunks.len() {
+        if k > 0 {
+            if !same_line(chunks[k - 1], chunks[k], fixed) {
+                group += 1
+            } else if chunks[k].u0 <= chunks[k - 1].last {
+                return false
+            }
+        }
+        for m in chunks[k].from..chunks[k].to {
+            run[m].group = group
+        }
+    }
+    true
+}
+
+/// Groups placed characters into lines by their baselines, and orders them by line, then along it.
+/// Text is drawn in long stretches that are in order already, so stretches are sorted, and the
+/// characters of a line only where its stretches overlap.
+priv fn group_baselines(mut run: Vec<Placed>, fixed: Option<f64>, vertical: bool) {
+    let chunks: Vec<Drawn> = []
+    let sorted = true
+    let i: u64 = 0
+    let n = run.len()
+    while i < n {
+        let head = run[i]
+        let last = head.u0
+        let k = i + 1
+        while k < n {
+            let u = run[k].u0
+            // the same line drawn in pieces differs by rounding
+            if u < last || run[k].em != head.em || std.f64.abs(run[k].base - head.base) > 0.001 {
+                break
+            }
+            last = u
+            k += 1
+        }
+        if chunks.len() > 0 && head.base < chunks[chunks.len() - 1].base {
+            sorted = false
+        }
+        chunks.push(Drawn { from: i, to: k, base: head.base, em: head.em, u0: head.u0, last })
+        i = k
+    }
+    if !sorted {
+        chunks.sort_by { a, b => if a.base != b.base { compare_f64(a.base, b.base) } else { a.from.cmp(b.from) } }
+    }
+    if sorted && !vertical && number_in_place(mut run, chunks, fixed) {
+        return
+    }
+    let out: Vec<Placed> = Vec.with_capacity(n)
+    let group: u32 = 0
+    let first: u64 = 0
+    while first < chunks.len() {
+        let end = first + 1
+        while end < chunks.len() {
+            let a = chunks[end - 1]
+            let b = chunks[end]
+            if !same_line(a, b, fixed) {
+                break
+            }
+            end += 1
+        }
+        // the stretches of the line, from the left
+        let many = end - first > 64
+        for k in first + 1..(if many { first + 1 } else { end }) {
+            let c = chunks[k]
+            let at = k
+            while at > first && (chunks[at - 1].u0 > c.u0 || (chunks[at - 1].u0 == c.u0 && chunks[at - 1].from > c.from)) {
+                chunks[at] = chunks[at - 1]
+                at -= 1
+            }
+            chunks[at] = c
+        }
+        let start = out.len()
+        let tangled = many
+        for k in first..end {
+            if k > first && chunks[k].u0 <= chunks[k - 1].last {
+                tangled = true
+            }
+            for m in chunks[k].from..chunks[k].to {
+                let p = run[m]
+                p.group = group
+                out.push(p)
+            }
+        }
+        if tangled || vertical {
+            let line: Vec<Placed> = out.view_of()[start..out.len()].to_vec()
+            order_lines(mut line, vertical)
+            for m in 0..line.len() {
+                out[start + m] = line[m]
+            }
+        }
+        group += 1
+        first = end
+    }
+    run = move out
+}
+
+/// Whether two glyphs lie on each other: at least half of the narrower is covered.
+@inline
+priv fn on_top(a: Placed, b: Placed) -> bool {
+    std.f64.min(a.u1, b.u1) - std.f64.max(a.u0, b.u0) > 0.5 * std.f64.min(a.u1 - a.u0, b.u1 - b.u0)
+}
+
+/// Drops the glyphs drawn again within about a point of the same glyph (fake bold), keeping the first
+/// drawn. In a line, ordered from the left, the two are neighbours or nearly.
+priv fn drop_doubles(mut run: Vec<Placed>, chars: [Char], pool: [u8]) {
+    let any = false
+    for i in 1..run.len() {
+        let b = run[i]
+        for back in 1u64..7 {
+            if back > i || run[i - back].group != b.group || b.u0 - run[i - back].u0 > 1.0 {
+                break
+            }
+            let a = run[i - back]
+            if !a.script && drawn_twice(chars[a.index.to_u64()], chars[b.index.to_u64()], pool) {
+                run[if a.index < b.index { i } else { i - back }].script = true
+                any = true
+                break
+            }
+        }
+    }
+    if any {
+        remove_marked(mut run)
+    }
+}
+
+/// Takes out the entries whose `script` is set.
+priv fn remove_marked(mut run: Vec<Placed>) {
+    let kept: u64 = 0
+    for i in 0..run.len() {
+        let p = run[i]
+        if !p.script {
+            run[kept] = p
+            kept += 1
+        }
+    }
+    run.truncate(kept)
+}
+
+/// Drops the blanks drawn over glyphs of another string (padding, or the text under a highlight):
+/// they separate nothing. A blank drawn next to one of its neighbours stays, however tight.
+priv fn drop_covered_blanks(mut run: Vec<Placed>, chars: [Char], pool: [u8]) {
+    let any = false
+    for i in 0..run.len() {
+        let p = run[i]
+        let covered = false
+        if p.blank {
+            // the visible neighbours along the line, past other blanks
+            let under = false
+            let own = false
+            for back in 1u64..5 {
+                if i >= back && run[i - back].group == p.group && !run[i - back].blank {
+                    under = on_top(p, run[i - back])
+                    own = p.index == run[i - back].index + 1
+                    break
+                }
+            }
+            for ahead in 1u64..5 {
+                if i + ahead < run.len() && run[i + ahead].group == p.group && !run[i + ahead].blank {
+                    under = under || on_top(p, run[i + ahead])
+                    own = own || p.index + 1 == run[i + ahead].index
+                    break
+                }
+            }
+            covered = under && !own
+        }
+        any = any || covered
+        run[i].script = covered
+    }
+    any = mark_cancelled_blanks(mut run, chars, pool) || any
+    if any {
+        remove_marked(mut run)
+    }
+}
+
+/// Whether the blank `k` follows a letter and is taken back by a kern, so that the letters around it
+/// touch: programs hide such blanks in words.
+@inline
+priv fn is_cancelled(a: Placed, blank: Placed, b: Placed) -> bool {
+    let width = blank.u1 - blank.u0
+    // where letters are set closer than their widths the blank starts before the letter ends
+    width > 0.15 * b.em && b.u0 - blank.u0 < 0.3 * width && b.u0 - a.u1 < 0.05 * b.em && std.f64.abs(blank.u0 - a.u1) < 0.03 * b.em
+}
+
+priv fn is_small_letter(t: [u8]) -> bool {
+    (t.len() == 1 && t[0] >= 'a' && t[0] <= 'z') || (t.len() == 2 && t[0] == 0xc3 && t[1] >= 0xa0)
+}
+
+priv fn continues_word(t: [u8]) -> bool {
+    is_small_letter(t) || (t.len() == 1 && (t[0] == '.' || t[0] == ',' || t[0] == ';' || t[0] == ':' || t[0] == '!' || t[0] == '?' || t[0] == ')'))
+}
+
+/// Marks the cancelled blanks. Only where the other blanks of the line can be seen: in the text layer of
+/// a scan the letters fill the gaps.
+priv fn mark_cancelled_blanks(mut run: Vec<Placed>, chars: [Char], pool: [u8]) -> bool {
+    let any = false
+    let from: u64 = 0
+    while from < run.len() {
+        let to = from + 1
+        let open: u64 = 0
+        let closed: u64 = 0
+        while to < run.len() && run[to].group == run[from].group {
+            if run[to - 1].blank && to - 1 > from && !run[to].blank && !run[to - 2].blank {
+                let gap = run[to].u0 - run[to - 2].u1
+                if gap > 0.1 * run[to].em {
+                    open += 1
+                } else if is_cancelled(run[to - 2], run[to - 1], run[to]) {
+                    closed += 1
+                }
+            }
+            to += 1
+        }
+        if closed > 0 && open >= 2 * closed {
+            for k in from + 1..to - 1 {
+                if run[k].blank && !run[k - 1].blank && !run[k + 1].blank && is_cancelled(run[k - 1], run[k], run[k + 1]) {
+                    // inside a word, or before a stop: between words the same kern is only tight
+                    if !is_small_letter(text_of(pool, chars[run[k - 1].index.to_u64()])) || !continues_word(text_of(pool, chars[run[k + 1].index.to_u64()])) {
+                        continue
+                    }
+                    run[k].script = true
+                    any = true
+                }
+            }
+        }
+        from = to
+    }
+    any
+}
+
+/// Where each character stands in the run, counted from 1; 0 for those that are not in it.
+priv fn positions(run: Vec<Placed>) -> Vec<u32> {
+    let last: u64 = 0
+    for p in run {
+        last = std.num.max(last, p.index.to_u64())
+    }
+    let at: Vec<u32> = Vec.filled(last + 2, 0u32)
+    for i in 0..run.len() {
+        at[run[i].index.to_u64()] = (i + 1).to_u32()
+    }
+    at
+}
+
+/// Puts back glyphs that were drawn in the middle of a line but have a baseline of their own, as the
+/// signs of some mathematical fonts do: what was drawn before and after them stands in one line, with
+/// room between for just them.
+priv fn rejoin_strays(mut run: Vec<Placed>, lines: Vec<Seen>) -> bool {
+    let few: Vec<(u64, u64)> = []
+    for i in 0..lines.len() {
+        let l = lines[i]
+        // closer to a line beside it than lines of text are
+        let near = (i > 0 && l.base - lines[i - 1].base < 0.9 * lines[i - 1].large) || (i + 1 < lines.len() && lines[i + 1].base - l.base < 0.9 * lines[i + 1].large)
+        if near && l.to - l.from <= 64 {
+            few.push((l.from, l.to))
+        }
+    }
+    if few.len() == 0 {
+        return false
+    }
+    let at = positions(run)
+    let moved = false
+    for f in few {
+        // a string set a little higher or lower, right where the one drawn before it ends, goes on
+        // with its line
+        let head = run[f.0]
+        let whole = run[f.1 - 1].index == head.index + (f.1 - f.0 - 1).to_u32()
+        if whole && head.index > 0 && at[head.index.to_u64() - 1] > 0 {
+            let a = run[at[head.index.to_u64() - 1].to_u64() - 1]
+            if a.group != head.group && a.em < 1.1 * head.em && head.em < 1.1 * a.em && std.f64.abs(head.base - a.base) < 0.5 * a.em && std.f64.abs(head.u0 - a.u1) < 0.35 * a.em {
+                for i in f.0..f.1 {
+                    run[i].group = a.group
+                }
+                moved = true
+                continue
+            }
+        }
+        if f.1 - f.0 > 12 {
+            continue
+        }
+        for i in f.0..f.1 {
+            let p = run[i]
+            let index = p.index.to_u64()
+            if p.blank || index == 0 || at[index - 1] == 0 || at[index + 1] == 0 {
+                continue
+            }
+            let a = run[at[index - 1].to_u64() - 1]
+            let b = run[at[index + 1].to_u64() - 1]
+            let level = std.f64.abs(a.base - b.base) < 0.1 * a.em && a.group != p.group && b.group != p.group
+            if level && p.em > SMALL * a.em && std.f64.abs(p.base - a.base) < 0.9 * a.em && p.u0 >= a.u1 - 0.1 * a.em && p.u1 <= b.u0 + 0.1 * a.em && b.u0 - a.u1 < (p.u1 - p.u0) + 1.2 * a.em {
+                run[i].group = a.group
+                moved = true
+            }
+        }
+    }
+    if moved {
+        order_lines(mut run, false)
+    }
+    moved
+}
+
+/// Puts signs on their own (the bullet of a list, set in another size) on the line at whose middle they stand,
+/// apart from its letters: by their own baseline they are on none.
+priv fn seat_small_signs(mut run: Vec<Placed>, lines: Vec<Seen>, chars: [Char], pool: [u8]) -> bool {
+    let moved = false
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.visible == 0 || l.visible > 2 || l.to - l.from > 6 {
+            continue
+        }
+        let at = l.from
+        while run[at].blank {
+            at += 1
+        }
+        let p = run[at]
+        let t = text_of(pool, chars[p.index.to_u64()])
+        if is_letter(t[0]) || is_digit(t[0]) || t[0] == '*' || (t[0] >= 0xc3 && t[0] <= 0xdf) || is_east_asian(t) {
+            continue
+        }
+        let middle = (p.v0 + p.v1) * 0.5
+        for k in (if i > 1 { i - 2 } else { 0 })..std.num.min(i + 3, lines.len()) {
+            let o = lines[k]
+            // between the baseline and the height of small letters, about half the size
+            // a bullet may be set in a larger size than its text, but not much
+            if k == i || o.visible < 3 || l.large > 1.5 * o.large || middle > o.base || middle < o.base - 0.6 * o.large {
+                continue
+            }
+            let free = for m in o.from..o.to {
+                let b = run[m]
+                if !b.blank && b.u0 < p.u1 + 0.3 * o.large && b.u1 > p.u0 - 0.3 * o.large {
+                    break false
+                }
+            } else {
+                true
+            }
+            // the text begins not far from it
+            let near = run[o.from].u0 - p.u1 < 4.0 * o.large && p.u0 < run[o.to - 1].u1 + 4.0 * o.large
+            if free && near {
+                for m in l.from..l.to {
+                    run[m].group = run[o.from].group
+                }
+                moved = true
+                break
+            }
+        }
+    }
+    if moved {
+        order_lines(mut run, false)
+    }
+    moved
+}
+
+/// A piece of a line as it was drawn: glyphs that follow each other, `from..to` of the drawing order.
+@derive(Copy)
+priv struct Phrase {
+    from: u64
+    to: u64
+    u0: f64
+    u1: f64
+    visible: u64
+    layer: u32
+}
+
+/// More strings than this on one spot are not told apart.
+const LAYERS: u32 = 8
+
+/// Pulls apart texts drawn over each other on one line (a hidden layer, a slide's covered text, a
+/// repeated logo): read glyph by glyph from the left they would interleave. Each becomes a line of
+/// its own, in drawing order. A single glyph over another (an accent, a stroke) stays.
+priv fn untangle(mut run: Vec<Placed>, vertical: bool) -> bool {
+    let tangled: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let n = run.len()
+    while from < n {
+        let to = from + 1
+        let hits: u64 = 0
+        while to < n && run[to].group == run[from].group {
+            if !run[to].blank && !run[to - 1].blank && on_top(run[to - 1], run[to]) {
+                hits += 1
+            }
+            to += 1
+        }
+        if hits >= 2 {
+            tangled.push((from, to))
+        }
+        from = to
+    }
+    if tangled.len() == 0 {
+        return false
+    }
+    // room for the layers between the lines
+    for i in 0..n {
+        run[i].group *= LAYERS
+    }
+    let split = false
+    for t in tangled {
+        if t.1 - t.0 <= 4000 && lay_apart(mut run, t.0, t.1) {
+            split = true
+        }
+    }
+    if split {
+        order_lines(mut run, vertical)
+    }
+    split
+}
+
+/// Gives each phrase of line `from..to` the first layer where it collides with nothing.
+priv fn lay_apart(mut run: Vec<Placed>, from: u64, to: u64) -> bool {
+    let drawn: Vec<Placed> = []
+    for i in from..to {
+        drawn.push(run[i])
+    }
+    drawn.sort_by { a, b => a.index.cmp(b.index) }
+    let phrases: Vec<Phrase> = []
+    let blanks: u64 = 0
+    for i in 0..drawn.len() {
+        let p = drawn[i]
+        let joins = i > 0 && p.index - drawn[i - 1].index <= 1 && p.u0 >= drawn[i - 1].u0 - 0.2 * p.em && p.u0 - drawn[i - 1].u1 < p.em && blanks < 3
+        blanks = if p.blank { blanks + 1 } else { 0 }
+        if !joins {
+            phrases.push(Phrase { from: i, to: i, u0: p.u0, u1: p.u0, visible: 0, layer: 0 })
+        }
+        let last = phrases.len() - 1
+        phrases[last].to = i + 1
+        if !p.blank {
+            phrases[last].visible += 1
+            phrases[last].u1 = std.f64.max(phrases[last].u1, p.u1)
+        }
+    }
+    if phrases.len() > 400 {
+        return false
+    }
+    let split = false
+    for k in 1..phrases.len() {
+        let layer: u32 = 0
+        while layer + 1 < LAYERS {
+            let hit = for j in 0..k {
+                if phrases[j].layer == layer && collide(drawn.view_of(), phrases[j], phrases[k]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !hit {
+                break
+            }
+            layer += 1
+        }
+        phrases[k].layer = layer
+        split = split || layer > 0
+    }
+    if split {
+        let k = from
+        for phrase in phrases {
+            for i in phrase.from..phrase.to {
+                run[k] = drawn[i]
+                run[k].group += phrase.layer
+                k += 1
+            }
+        }
+    }
+    split
+}
+
+/// Whether at least two glyphs of `b` lie on glyphs of `a`.
+priv fn collide(drawn: [Placed], a: Phrase, b: Phrase) -> bool {
+    if a.visible < 2 || b.visible < 2 || a.u1 <= b.u0 || b.u1 <= a.u0 {
+        return false
+    }
+    let hits: u64 = 0
+    let i = a.from
+    for k in b.from..b.to {
+        let p = drawn[k]
+        if p.blank {
+            continue
+        }
+        while i < a.to && (drawn[i].blank || drawn[i].u1 <= p.u0) {
+            i += 1
+        }
+        if i < a.to && (on_top(drawn[i], p) || (i + 1 < a.to && !drawn[i + 1].blank && on_top(drawn[i + 1], p))) {
+            hits += 1
+            if hits >= 2 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn order_lines(mut run: Vec<Placed>, vertical: bool) {
+    if !out_of_line_order(run.view_of(), vertical) {
+        return
+    }
+    run.sort_by { a, b =>
+        if a.group != b.group {
+            a.group.cmp(b.group)
+        } else if a.key != b.key {
+            compare_f64(a.key, b.key)
+        } else if vertical && a.u1 != b.u1 {
+            compare_f64(a.u1, b.u1)
+        } else {
+            a.index.cmp(b.index)
+        }
+    }
+}
+
+/// A capital this many times larger than the text beside it, and sunk below its first line, is a
+/// drop capital: it spans two lines or more.
+pub const DROP_CAPITAL: f64 = 1.8
+/// The height of capitals, as a share of the size; common fonts have 0.66 to 0.73.
+const CAPITAL: f64 = 0.7
+
+/// Moves drop capitals up to the line whose first word they begin, the highest beside them (some rise a
+/// line above it); by their baseline they belong to
+/// a later one.
+priv fn raise_drop_capitals(mut run: Vec<Placed>, seen: Survey, chars: [Char], pool: [u8]) -> bool {
+    let possible = seen.jumps || (for l in seen.lines {
+        if l.visible == 1 && l.large >= 12.0 {
+            break true
+        }
+    } else {
+        false
+    })
+    if !possible {
+        return false
+    }
+    let starts: Vec<u64> = []
+    let found: Vec<u64> = []
+    for i in 0..run.len() {
+        let first = i == 0 || run[i].group != run[i - 1].group
+        if first {
+            starts.push(i)
+        }
+        let p = run[i]
+        let last = i + 1 == run.len() || run[i + 1].group != p.group
+        let before = first || run[i - 1].blank || run[i - 1].em * DROP_CAPITAL <= p.em
+        let after = last || run[i + 1].blank || run[i + 1].em * DROP_CAPITAL <= p.em
+        if before && after && !p.blank && !(first && i > 0 && last && p.em < 12.0) {
+            // nearly every one-letter word ends here: it is no larger than what stands beside it
+            let beside = if !last { run[i + 1].em } else if !first { run[i - 1].em } else { 0.0 }
+            if beside * DROP_CAPITAL <= p.em && is_prose_letter(text_of(pool, chars[p.index.to_u64()])) {
+                found.push(i)
+            }
+        }
+    }
+    if found.len() == 0 {
+        return false
+    }
+    starts.push(run.len())
+    let moved = false
+    for i in found {
+        let big = run[i]
+        let line: u64 = 0
+        while starts[line + 1] <= i {
+            line += 1
+        }
+        let top = big.base - CAPITAL * big.em
+        let best: Option<u64> = .None
+        // the text goes on beside it, on the line it stands on or on one between
+        let others = i + 1 < run.len() && run[i + 1].group == big.group && run[i + 1].u0 - big.u1 < 1.5 * run[i + 1].em
+        while line > 0 && run[starts[line - 1]].base > top {
+            line -= 1
+            for k in starts[line]..starts[line + 1] {
+                let g = run[k]
+                if g.blank || g.em * DROP_CAPITAL > big.em || g.u0 < big.u1 - 0.5 * g.em || g.u0 > big.u1 + 1.5 * g.em || big.base - g.base < 0.8 * g.em {
+                    continue
+                }
+                let begins = k == starts[line] || run[k - 1].blank || run[k - 1].u1 < big.u0
+                if begins && g.base - CAPITAL * g.em - top > -0.7 * g.em && g.base - CAPITAL * g.em - top < 1.4 * g.em {
+                    best = .Some(k)
+                    break
+                }
+                if begins {
+                    others = true
+                }
+            }
+        }
+        if others && best is .Some(k) {
+            let g = run[k]
+            run[i].group = g.group
+            run[i].key = g.key - 0.0001
+            // a space after the capital makes it a word
+            let next = big.index.to_u64() + 1
+            if !(next < chars.len() && is_blank(text_of(pool, chars[next]))) {
+                run[i].u1 = g.u0
+                run[i].u0 = std.f64.min(big.u0, g.u0)
+            }
+            run[i].em = g.em
+            moved = true
+        }
+    }
+    if moved {
+        order_lines(mut run, false)
+    }
+    moved
+}
+
+/// A stretch of small glyphs that could hang from a line beside it: entries `from..to` of the run.
+@derive(Copy)
+priv struct Hung {
+    from: u64
+    to: u64
+    /// Its own line, and the first entry of the line it would join.
+    line: u64
+    base: u64
+    u0: f64
+    u1: f64
+    /// Where the superscript over it ends, if there is one.
+    after: f64 = -1000000000.0
+}
+
+/// Moves small glyphs that touch larger ones above or below (subscripts, superscripts) into that
+/// line. A subscript stacked under a superscript is read after it. `run` is ordered by line, then along it.
+priv fn join_scripts(mut run: Vec<Placed>, seen: Vec<Seen>, chars: [Char], pool: [u8]) -> bool {
+    let lines = seen.len()
+    if lines < 2 {
+        return false
+    }
+    let hung: Vec<Hung> = []
+    for line in 0..lines {
+        let from = seen[line].from
+        let to = seen[line].to
+        if to - from > 64 || seen[line].visible == 0 {
+            continue
+        }
+        // the nearest lines, below first; lines of blanks or of other columns may lie between
+        for step in 0u64..6 {
+            let away = step / 2 + 1
+            let t = if step % 2 == 0 { line + away } else if line >= away { line - away } else { lines }
+            if t >= lines || seen[line].first >= SMALL * seen[t].large || seen[t].to - seen[t].from > 100_000 || std.f64.abs(seen[t].base - run[from].base) > 2.5 * run[from].em {
+                continue
+            }
+            if attaches(run.view_of(), from, to, seen[t].from, seen[t].to, chars, pool) {
+                // one entry per stretch: a line can hold several, far apart
+                let first = from
+                let end = run[from].u1
+                for i in from + 1..to + 1 {
+                    if i == to || run[i].u0 - end >= 0.3 * (run[i].v1 - run[i].v0) {
+                        if hung.len() < 4000 {
+                            hung.push(Hung { from: first, to: i, line, base: seen[t].from, u0: run[first].u0, u1: end })
+                        }
+                        if i < to {
+                            first = i
+                            end = run[i].u1
+                        }
+                    } else {
+                        end = std.f64.max(end, run[i].u1)
+                    }
+                }
+                break
+            }
+        }
+    }
+    if hung.len() == 0 {
+        return false
+    }
+    for i in 0..hung.len() {
+        for j in i + 1..hung.len() {
+            let a = hung[i]
+            let b = hung[j]
+            // one glyph over another can only swap places with it; two or more on each side
+            // would interleave, so the lower is read after the upper
+            if a.base == b.base && a.line != b.line && a.to - a.from > 1 && b.to - b.from > 1 && std.f64.min(a.u1, b.u1) - std.f64.max(a.u0, b.u0) > 0.1 * std.f64.min(a.u1 - a.u0, b.u1 - b.u0) {
+                hung[if a.line < b.line { j } else { i }].after = std.f64.max(a.u1, b.u1)
+            }
+        }
+    }
+    for h in hung {
+        let group = run[h.base].group
+        for i in h.from..h.to {
+            run[i].group = group
+            run[i].script = true
+            if h.after > run[i].key {
+                // past the end of the upper one, before what follows both
+                run[i].key = h.after - 0.001 + 0.000001 * (i - h.from).to_f64()
+            }
+        }
+    }
+    order_lines(mut run, false)
+    true
+}
+
+/// Whether every visible glyph of line `from..to` is a script of a glyph in `base_from..base_to`,
+/// or follows one that is.
+priv fn attaches(run: [Placed], from: u64, to: u64, base_from: u64, base_to: u64, chars: [Char], pool: [u8]) -> bool {
+    let any = false
+    let last_end: f64 = 0.0
+    let chained = false
+    // glyphs that sit on a small glyph already in the line
+    let crowded: u64 = 0
+    // the first glyph of the line that can be seen
+    let opening = base_from
+    while opening + 1 < base_to && run[opening].blank {
+        opening += 1
+    }
+    for i in from..to {
+        let s = run[i]
+        let c = chars[s.index.to_u64()]
+        if is_blank(text_of(pool, c)) {
+            continue
+        }
+        let height = s.v1 - s.v0
+        if height <= 0.0 {
+            return false
+        }
+        // bases are ordered along the line: look around the script's position
+        let low = base_from
+        let high = base_to
+        while low < high {
+            let mid = (low + high) / 2
+            if run[mid].u0 < s.u0 {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let found = false
+        let follows = chained && s.u0 - last_end < 0.3 * height && s.u0 >= last_end - height
+        if !follows {
+            crowded = 0
+        }
+        let first = if low > base_from + 4 { low - 4 } else { base_from }
+        let last = if low + 4 < base_to { low + 4 } else { base_to }
+        for k in first..last {
+            let b = run[k]
+            if is_blank(text_of(pool, chars[b.index.to_u64()])) {
+                continue
+            }
+            let tall = b.v1 - b.v0
+            // a script sits beside the letters of the line, never on one; over or under one small
+            // glyph is how a prime and a subscript stack
+            if std.f64.min(s.u1, b.u1) - std.f64.max(s.u0, b.u0) > 0.35 * (s.u1 - s.u0) {
+                if height < 0.85 * tall {
+                    return false
+                }
+                crowded += 1
+                if crowded > 1 {
+                    return false
+                }
+            }
+            // smaller than its base, but not tiny: a tall bracket is no base
+            if height >= 0.85 * tall || height < 0.4 * tall {
+                continue
+            }
+            let overlap = std.f64.min(s.v1, b.v1) - std.f64.max(s.v0, b.v0)
+            // after its base; before it only for a figure, as in an isotope, or with some room at the
+            // start of a line, as the number of a footnote. Marks of a chart's
+            // grid that happen to lie along a label follow nothing.
+            let t = text_of(pool, c)
+            let figure = t.len() > 0 && is_digit(t[0])
+            // a note may follow a blank, and so may anything drawn right after its base
+            let beside = std.f64.abs(s.u0 - b.u1) < (if figure || s.index > b.index && s.index <= b.index + 2 { 0.35 } else { 0.2 }) * tall || (figure && std.f64.abs(b.u0 - s.u1) < (if k == opening { 1.6 } else { 0.2 }) * tall)
+            if beside && overlap >= 0.4 * height {
+                found = true
+            }
+        }
+        if !found && !follows {
+            return false
+        }
+        any = true
+        chained = true
+        last_end = s.u1
+    }
+    any
+}
+
+priv fn WordList.close(mut list: WordList, chars: [Char], pool: [u8], first: u64, line: u32, expand: bool) {
+    let count = list.members.len() - first
+    if count == 0 {
+        return
+    }
+    let at = list.text.len()
+    let head = chars[list.members[first].to_u64()]
+    let x0 = head.x0
+    let x1 = head.x1
+    let top = head.top
+    let bottom = head.bottom
+    let special = false
+    let rtl = false
+    for k in first..list.members.len() {
+        let c = chars[list.members[k].to_u64()]
+        x0 = std.f64.min(x0, c.x0)
+        x1 = std.f64.max(x1, c.x1)
+        top = std.f64.min(top, c.top)
+        bottom = std.f64.max(bottom, c.bottom)
+        let t = text_of(pool, c)
+        if list.marks && k > first && mark_of(t) != 0 {
+            special = true
+        }
+        if list.turns && !rtl && t.len() > 1 && is_rtl_lead(t[0]) && is_rtl_text(t) {
+            rtl = true
+        }
+    }
+    if special || rtl {
+        let glyphs: Vec<u32> = []
+        for k in first..list.members.len() {
+            glyphs.push(list.members[k])
+        }
+        push_glyphs(mut list.text, glyphs.view_of(), chars, pool, rtl, list.marks, expand)
+    } else {
+        for k in first..list.members.len() {
+            let c = chars[list.members[k].to_u64()]
+            if expand {
+                push_expanded(mut list.text, text_of(pool, c))
+            } else {
+                for i in c.at.to_u64()..c.at.to_u64() + c.len.to_u64() {
+                    list.text.push(pool[i])
+                }
+            }
+        }
+    }
+    list.words.push(Word { at, len: list.text.len() - at, x0, x1, top, bottom, upright: head.upright, direction: head.direction, rtl, line, first, count })
+}
+
+// ---- Accents drawn as glyphs of their own ----
+
+/// The combining character that a mark stands for, 0 for anything else: marks proper, and the accents
+/// with a width of their own that old fonts put over letters.
+priv fn mark_of(t: [u8]) -> u32 {
+    if t.len() == 1 {
+        return if t[0] == '^' { 0x302 } else if t[0] == '~' { 0x303 } else if t[0] == '`' { 0x300 } else { 0 }
+    }
+    if t.len() != 2 {
+        return 0
+    }
+    let c = ((t[0].to_u32() & 0x1f) << 6) | (t[1].to_u32() & 0x3f)
+    if (c >= 0x300 && c <= 0x36f) || (c >= 0x591 && c <= 0x5c7 && c != 0x5be && c != 0x5c0 && c != 0x5c3 && c != 0x5c6) || (c >= 0x610 && c <= 0x61a) || (c >= 0x64b && c <= 0x65f) || c == 0x670 || (c >= 0x6d6 && c <= 0x6dc) {
+        return c
+    }
+    if c == 0xa8 { 0x308 } else if c == 0xb4 { 0x301 } else if c == 0xb8 { 0x327 } else if c == 0xaf || c == 0x2c9 { 0x304 } else if c == 0x2c6 { 0x302 } else if c == 0x2c7 { 0x30c } else if c == 0x2ca { 0x301 } else if c == 0x2cb { 0x300 } else if c == 0x2d8 { 0x306 } else if c == 0x2d9 { 0x307 } else if c == 0x2da { 0x30a } else if c == 0x2db { 0x328 } else if c == 0x2dc { 0x303 } else if c == 0x2dd { 0x30b } else { 0 }
+}
+
+/// Whether a mark is drawn over (or under) the glyph, rather than beside it.
+priv fn over_glyph(mark: Placed, b: Placed) -> bool {
+    let middle = (mark.u0 + mark.u1) * 0.5
+    let slack = 0.1 * (b.u1 - b.u0)
+    middle > b.u0 - slack && middle < b.u1 + slack && std.f64.min(mark.v1, b.v1) - std.f64.max(mark.v0, b.v0) > 0.3 * std.f64.min(mark.em, b.em)
+}
+
+/// Puts each mark right after the letter it is drawn over, wherever its own box begins.
+priv fn settle_marks(mut run: Vec<Placed>, chars: [Char], pool: [u8]) {
+    let moved = false
+    let at = positions(run)
+    for i in 0..run.len() {
+        let p = run[i]
+        if p.blank || mark_of(text_of(pool, chars[p.index.to_u64()])) == 0 {
+            continue
+        }
+        let best: Option<u64> = .None
+        let nearest: f64 = 1000000000.0
+        // some programs lift a mark by moving its baseline: then its letter is on another line, but
+        // drawn right before or after it
+        let index = p.index.to_u64()
+        for near in (if index > 3 { index - 3 } else { 0 })..std.num.min(index + 4, at.len()) {
+            let k = at[near].to_u64()
+            if k == 0 || near == index || run[k - 1].group == p.group || run[k - 1].blank || !over_glyph(p, run[k - 1]) {
+                continue
+            }
+            let t = text_of(pool, chars[near])
+            let away = std.f64.abs(p.u0 + p.u1 - run[k - 1].u0 - run[k - 1].u1)
+            // over a capital the accents of old fonts are lifted too
+            let beside = near + 1 == index || near == index + 1
+            if mark_of(t) == 0 && (t.len() > 1 || beside && is_letter(t[0])) && away < nearest {
+                nearest = away
+                best = .Some(k - 1)
+            }
+        }
+        // a combining character follows its letter, and starts where that ends or before
+        let own = text_of(pool, chars[index])[0]
+        if (own == 0xcc || own == 0xcd) && index > 0 && at[index - 1] > 0 {
+            let k = at[index - 1].to_u64() - 1
+            let b = run[k]
+            let t = text_of(pool, chars[index - 1])
+            if b.group == p.group && !b.blank && mark_of(t) == 0 && (t[0] >= 0xc3 || is_letter(t[0])) && p.u0 > b.u0 - 0.1 * b.em && p.u0 < b.u1 + 0.1 * b.em {
+                best = .Some(k)
+                nearest = -1.0
+            }
+        }
+        let low = if i > 6 { i - 6 } else { 0 }
+        for k in low..i + 7 {
+            if k == i || k >= run.len() || run[k].blank || run[k].group != p.group || !over_glyph(p, run[k]) {
+                continue
+            }
+            let t = text_of(pool, chars[run[k].index.to_u64()])
+            if mark_of(t) != 0 || t.len() == 0 || !(t[0] >= 0xc3 || is_letter(t[0])) {
+                continue
+            }
+            let away = std.f64.abs(p.u0 + p.u1 - run[k].u0 - run[k].u1)
+            if away < nearest {
+                nearest = away
+                best = .Some(k)
+            }
+        }
+        if best is .Some(k) {
+            // several marks on a letter keep the order they were drawn in
+            run[i].group = run[k].group
+            run[i].key = run[k].u0 + 0.0001 + 0.0000001 * (p.index % 512).to_f64()
+            run[i].u0 = std.f64.min(std.f64.max(p.u0, run[k].u0), run[k].u1)
+            // one that moves the pen on its own keeps its width
+            run[i].u1 = std.f64.max(if nearest < 0.0 { p.u1 } else { std.f64.min(p.u1, run[k].u1) }, run[i].u0)
+            run[i].mark = true
+            moved = true
+        }
+    }
+    if moved {
+        order_lines(mut run, false)
+    }
+}
+
+priv fn push_glyph(mut out: Vec<u8>, t: [u8], rtl: bool, expand: bool) {
+    if rtl && t.len() >= 3 && t[0] == 0xef {
+        // Arabic and Hebrew presentation forms are the letters themselves
+        let .Ok(text) = try std.text.from_utf8_slice(t) else { return }
+        for c in text.chars() {
+            let c: u32 = c
+            if (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc) {
+                let one: Vec<u32> = []
+                one.push(c)
+                for part in nfkc(one.view_of()) {
+                    if part != ' ' {
+                        push_utf8(mut out, part)
+                    }
+                }
+            } else {
+                push_utf8(mut out, c)
+            }
+        }
+    } else if expand {
+        push_expanded(mut out, t)
+    } else {
+        for b in t {
+            out.push(b)
+        }
+    }
+}
+
+/// Appends a letter and the marks over it, as one character where there is one.
+priv fn push_accented(mut out: Vec<u8>, letter: [u8], marks: [u32], rtl: bool, expand: bool) {
+    let c: u32 = if letter.len() == 1 { letter[0].to_u32() } else if letter.len() == 2 { ((letter[0].to_u32() & 0x1f) << 6) | (letter[1].to_u32() & 0x3f) } else { 0 }
+    if c == 0 || c >= 0x590 {
+        push_glyph(mut out, letter, rtl, expand)
+        for m in marks {
+            push_utf8(mut out, m)
+        }
+        return
+    }
+    let parts: Vec<u32> = []
+    // an accent takes the place of the dot
+    parts.push(if c == 0x131 { 0x69 } else if c == 0x237 { 0x6a } else { c })
+    for m in marks {
+        parts.push(m)
+    }
+    for part in nfkc(parts.view_of()) {
+        push_utf8(mut out, part)
+    }
+}
+
+/// Whether a glyph belongs to a stretch that runs left to right inside right-to-left text.
+priv fn runs_right(t: [u8]) -> bool {
+    t.len() > 0 && (is_digit(t[0]) || is_letter(t[0]) || (t[0] >= 0xc3 && t[0] <= 0xd5) || (t[0] == 0xd9 && t.len() > 1 && t[1] >= 0xa0 && t[1] <= 0xa9) || (t[0] == 0xdb && t.len() > 1 && t[1] >= 0xb0 && t[1] <= 0xb9))
+}
+
+priv fn is_joiner(t: [u8]) -> bool {
+    t.len() == 1 && (t[0] == '.' || t[0] == ',' || t[0] == ':' || t[0] == '/' || t[0] == '-' || t[0] == '%' || t[0] == '_' || t[0] == '@')
+}
+
+/// Appends the text of a word glyph by glyph: accents joined to their letters, and right-to-left
+/// words, which `glyphs` holds as seen from the left, in reading order.
+priv fn push_glyphs(mut out: Vec<u8>, glyphs: [u32], chars: [Char], pool: [u8], rtl: bool, marks: bool, expand: bool) {
+    // letters with the marks after them
+    let units: Vec<(u64, u64)> = []
+    for i in 0..glyphs.len() {
+        let c = chars[glyphs[i].to_u64()]
+        if marks && units.len() > 0 && mark_of(text_of(pool, c)) != 0 && touches(chars[glyphs[units[units.len() - 1].0].to_u64()], c) {
+            units[units.len() - 1].1 = i + 1
+        } else {
+            units.push((i, i + 1))
+        }
+    }
+    let order: Vec<u64> = []
+    if !rtl {
+        for i in 0..units.len() {
+            order.push(i)
+        }
+    } else {
+        let i = units.len()
+        while i > 0 {
+            i -= 1
+            if !runs_right(text_of(pool, chars[glyphs[units[i].0].to_u64()])) {
+                order.push(i)
+                continue
+            }
+            // figures and Latin letters, with the points and dashes between them, keep their order
+            let from = i
+            while from > 0 {
+                if runs_right(text_of(pool, chars[glyphs[units[from - 1].0].to_u64()])) {
+                    from -= 1
+                } else if from > 1 && is_joiner(text_of(pool, chars[glyphs[units[from - 1].0].to_u64()])) && runs_right(text_of(pool, chars[glyphs[units[from - 2].0].to_u64()])) {
+                    from -= 2
+                } else {
+                    break
+                }
+            }
+            for k in from..i + 1 {
+                order.push(k)
+            }
+            i = from
+        }
+    }
+    let over: Vec<u32> = []
+    for i in order {
+        let u = units[i]
+        let t = text_of(pool, chars[glyphs[u.0].to_u64()])
+        if u.1 == u.0 + 1 {
+            push_glyph(mut out, t, rtl, expand)
+            continue
+        }
+        over.clear()
+        for k in u.0 + 1..u.1 {
+            over.push(mark_of(text_of(pool, chars[glyphs[k].to_u64()])))
+        }
+        push_accented(mut out, t, over.view_of(), rtl, expand)
+    }
+}
+
+/// Whether the middle of a mark lies within the letter, across the page or along it.
+priv fn touches(letter: Char, mark: Char) -> bool {
+    let x = (mark.x0 + mark.x1) * 0.5
+    let y = (mark.top + mark.bottom) * 0.5
+    let sx = 0.1 * (letter.x1 - letter.x0)
+    let sy = 0.1 * (letter.bottom - letter.top)
+    let sideways = letter.direction == 1 || letter.direction == 3
+    if sideways { y > letter.top - sy && y < letter.bottom + sy } else { x > letter.x0 - sx && x < letter.x1 + sx }
+}
+
+// ---- Right to left ----
+
+@inline
+priv fn is_rtl_lead(lead: u8) -> bool {
+    // U+0580 to U+07FF, U+0800 to U+0FFF, and the presentation forms
+    (lead >= 0xd6 && lead <= 0xdf) || lead == 0xe0 || lead == 0xef
+}
+
+/// Whether the text starts with a Hebrew, Arabic, Syriac, Thaana or N'Ko letter.
+pub fn is_rtl_text(t: [u8]) -> bool {
+    if t.len() == 2 || (t.len() > 2 && t[0] < 0xe0) {
+        let c = ((t[0].to_u32() & 0x1f) << 6) | (t[1].to_u32() & 0x3f)
+        // not the figures, which run left to right
+        return c >= 0x590 && c <= 0x7ff && !(c >= 0x660 && c <= 0x669) && !(c >= 0x6f0 && c <= 0x6f9)
+    }
+    if t.len() < 3 {
+        return false
+    }
+    let c = ((t[0].to_u32() & 0x0f) << 12) | ((t[1].to_u32() & 0x3f) << 6) | (t[2].to_u32() & 0x3f)
+    (c >= 0x800 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc)
+}
+
+/// Whether a word holds a letter that runs left to right.
+priv fn is_latin_word(list: WordList, w: Word) -> bool {
+    for i in w.at..w.at + w.len {
+        let c = list.text[i]
+        if is_letter(c) || (c >= 0xc3 && c <= 0xd5) || (c >= 0xe1 && c <= 0xed) {
+            return true
+        }
+    }
+    false
+}
+
+/// Puts the words from `first` in reading order, line by line: a line mostly written right to left is
+/// read from the right, but for the stretches in it that run left to right; in any other line the
+/// stretches of right-to-left words are turned.
+priv fn order_right_to_left(mut list: WordList, first: u64) {
+    let from = first
+    let n = list.words.len()
+    while from < n {
+        let to = from
+        let turned: u64 = 0
+        let latin: u64 = 0
+        while to < n && list.words[to].line == list.words[from].line {
+            if list.words[to].rtl {
+                turned += 1
+            } else if is_latin_word(list, list.words[to]) {
+                latin += 1
+            }
+            to += 1
+        }
+        if turned > 0 {
+            let base = turned >= latin
+            if base {
+                reverse_words(mut list, from, to)
+            }
+            // stretches against the direction of the line, neutral words between them included
+            let i = from
+            while i < to {
+                let against = if base { !list.words[i].rtl && is_latin_word(list, list.words[i]) } else { list.words[i].rtl }
+                if !against {
+                    i += 1
+                    continue
+                }
+                let end = i + 1
+                for k in i + 1..to {
+                    let w = list.words[k]
+                    let strong = w.rtl || is_latin_word(list, w)
+                    if strong && w.rtl == base {
+                        break
+                    }
+                    if strong {
+                        end = k + 1
+                    }
+                }
+                reverse_words(mut list, i, end)
+                i = end
+            }
+            mirror_brackets(mut list, from, to)
+        }
+        from = to
+    }
+}
+
+priv fn reverse_words(mut list: WordList, from: u64, to: u64) {
+    let a = from
+    let b = to
+    while a + 1 < b {
+        b -= 1
+        let w = list.words[a]
+        list.words[a] = list.words[b]
+        list.words[b] = w
+        a += 1
+    }
+}
+
+/// Some files hold brackets and guillemets in right-to-left text as they look, others as they are meant. Where the
+/// first one of a line closes, they are as they look and are swapped.
+priv fn mirror_brackets(mut list: WordList, from: u64, to: u64) {
+    let closes: Option<bool> = .None
+    let quotes: Option<bool> = .None
+    for k in from..to {
+        let w = list.words[k]
+        for i in w.at..w.at + w.len {
+            let c = list.text[i]
+            if closes is .None && (c == '(' || c == ')' || c == '[' || c == ']') {
+                closes = .Some(c == ')' || c == ']')
+            }
+            if quotes is .None && c == 0xc2 && i + 1 < w.at + w.len && (list.text[i + 1] == 0xab || list.text[i + 1] == 0xbb) {
+                quotes = .Some(list.text[i + 1] == 0xbb)
+            }
+        }
+    }
+    let brackets = closes is .Some(true)
+    let guillemets = quotes is .Some(true)
+    if !brackets && !guillemets {
+        return
+    }
+    for k in from..to {
+        let w = list.words[k]
+        for i in w.at..w.at + w.len {
+            let c = list.text[i]
+            if guillemets && c == 0xc2 && i + 1 < w.at + w.len && (list.text[i + 1] == 0xab || list.text[i + 1] == 0xbb) {
+                list.text[i + 1] = list.text[i + 1] ^ 0x10
+            }
+            if !brackets {
+                continue
+            }
+            list.text[i] = if c == '(' { ')' } else if c == ')' { '(' } else if c == '[' { ']' } else if c == ']' { '[' } else { c }
+        }
+    }
+}
+
+/// Sizes as fonts state them are of no use where a font draws glyphs far wider than its size, as
+/// bitmap fonts with a matrix of their own do. Gives each font the factor that makes its average
+/// glyph half as wide as its size.
+priv fn font_scales(chars: [Char], skip: Vec<bool>) -> Vec<f64> {
+    let sums: Vec<(f64, f64)> = []
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let f = c.font.to_u64()
+        if skip[i] || f > 100_000 {
+            continue
+        }
+        while sums.len() <= f {
+            sums.push((0.0, 0.0))
+        }
+        let along = if c.direction == 1 || c.direction == 3 { c.bottom - c.top } else { c.x1 - c.x0 }
+        let s = sums[f]
+        sums[f] = (s.0 + along, s.1 + (if c.direction == 1 || c.direction == 3 { c.x1 - c.x0 } else { c.size }))
+    }
+    let out: Vec<f64> = []
+    for s in sums {
+        // no script is set wider than one size per character on average
+        out.push(if s.1 > 0.0 && s.0 > 1.3 * s.1 { 2.0 * s.0 / s.1 } else { 1.0 })
+    }
+    out
+}
+
+/// Words of `chars`, in reading order: line by line, in each writing direction.
+///
+/// With pdfplumber's rules the runs of equal direction come in content order, each cut into lines by
+/// the tops of its characters. By default the characters of one direction are read together, the
+/// most used direction first, and lines follow the baselines.
+pub fn extract_words(chars: [Char], pool: [u8], settings: WordSettings, rules: Rules) -> WordList {
+    let list = WordList {}
+    let n = chars.len()
+    let skip: Vec<bool> = Vec.filled(n, false)
+    if rules.has(RULE_EMPTY_GLYPH) {
+        for i in 0..n {
+            let c = chars[i]
+            if c.len == 0 || c.len == 3 && is_invisible(text_of(pool, c)) {
+                skip[i] = true
+            }
+        }
+    }
+    if rules.has(RULE_CROP_BOX) {
+        for i in 0..n {
+            if chars[i].shade & CHAR_CROPPED != 0 {
+                skip[i] = true
+            }
+        }
+    }
+    let directional = rules.has(RULE_DIRECTION)
+    let lined = directional && rules.has(RULE_BASELINE) && !settings.use_text_flow
+    if rules.has(RULE_FAKE_BOLD) && !lined {
+        mark_doubles(chars, pool, mut skip)
+    }
+    let run: Vec<Placed> = []
+    let punctuation: str = if settings.split_at_punctuation == "true" { PUNCTUATION.clone() } else { settings.split_at_punctuation.clone() }
+    let gaps: Vec<f64> = []
+    if lined {
+        list.lined = true
+        // by direction; what lies over the page's text comes apart, after it
+        let count: [u64; 14] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        // glyphs much wider than their size: a font may lie about it
+        let wide = false
+        for i in 0..n {
+            if !skip[i] {
+                let c = chars[i]
+                count[layer_frame(c).to_u64()] += 1
+                wide = wide || c.x1 - c.x0 > 1.3 * c.size
+            }
+        }
+        let scales: Vec<f64> = if wide { font_scales(chars, skip) } else { [] }
+        let alone = count[0] == n
+        let fixed: Option<f64> = if settings.y_tolerance != 3.0 { .Some(settings.y_tolerance) } else { .None }
+        let line: u32 = 0
+        let turns: u64 = 0
+        loop {
+            let frame: u64 = 0
+            for f in 1u64..14 {
+                if count[f] > count[frame] && (f < 7 || count[frame] == 0 || frame >= 7) {
+                    frame = f
+                }
+            }
+            if count[frame] == 0 {
+                break
+            }
+            let place_of = frame.to_u8()
+            // of what lies over the page the letters of one size are read first, then those of another: a
+            // signature has its name in large letters beside several small lines. Letters up to twice as large or as
+            // small stay together, since raised figures and capitals are within that. Each turn goes over the
+            // whole page, so there are only as many as stay a small part of the work on it
+            let apart = place_of >= 7 && turns * n < 50_000_000
+            if place_of < 7 || !apart {
+                count[frame] = 0
+            } else {
+                turns += 1
+            }
+            let frame = (frame % 7).to_u8()
+            let marked = false
+            let right_to_left = false
+            run.clear()
+            let lead_size: Option<f64> = .None
+            for i in 0..n {
+                let c = chars[i]
+                if !alone && (skip[i] || layer_frame(c) != place_of) {
+                    continue
+                }
+                if apart {
+                    // up or down the page the size says how wide a letter is
+                    let high = if c.direction == 1 || c.direction == 3 { c.x1 - c.x0 } else { c.size }
+                    if lead_size is .Some(first) {
+                        if high > 2.0 * first || first > 2.0 * high {
+                            continue
+                        }
+                    } else {
+                        lead_size = .Some(high)
+                    }
+                    skip[i] = true
+                    count[place_of.to_u64()] -= 1
+                }
+                let next = place(c, frame, i)
+                let lead = pool[c.at.to_u64()]
+                if c.len == 1 && lead > 32 {
+                    // nearly every glyph is one printable ASCII character
+                    marked = marked || lead == '^' || lead == '~' || lead == '`'
+                } else {
+                    let t = text_of(pool, c)
+                    next.blank = is_blank(t)
+                    marked = marked || mark_of(t) != 0
+                    right_to_left = right_to_left || is_rtl_lead(lead)
+                }
+                if wide && c.font.to_u64() < scales.len() {
+                    next.em *= scales[c.font.to_u64()]
+                }
+                run.push(next)
+            }
+            group_baselines(mut run, fixed, frame == 5)
+            let seen = survey(run.view_of())
+            if seen.over && rules.has(RULE_FAKE_BOLD) {
+                drop_doubles(mut run, chars, pool)
+            }
+            if seen.over {
+                drop_covered_blanks(mut run, chars, pool)
+            }
+            if marked {
+                settle_marks(mut run, chars, pool)
+            }
+            if frame < 4 {
+                if seen.over || marked {
+                    seen = survey(run.view_of())
+                }
+                if rejoin_strays(mut run, seen.lines) {
+                    seen = survey(run.view_of())
+                }
+                if seat_small_signs(mut run, seen.lines, chars, pool) {
+                    seen = survey(run.view_of())
+                }
+                if raise_drop_capitals(mut run, seen, chars, pool) {
+                    seen = survey(run.view_of())
+                }
+                if join_scripts(mut run, seen.lines, chars, pool) {
+                    seen = survey(run.view_of())
+                }
+            }
+            if seen.over && untangle(mut run, frame == 5) || frame >= 4 {
+                seen = survey(run.view_of())
+            }
+            list.marks = marked
+            list.turns = right_to_left && rules.has(RULE_RIGHT_TO_LEFT)
+            let first = list.words.len()
+            let simple = rules.has(RULE_GAP) && !settings.x_tolerance_set && settings.x_tolerance_ratio is .None && !settings.keep_blank_chars && punctuation.len() == 0 && frame != 5
+            for l in seen.lines {
+                let slice = run.view_of()[l.from..l.to]
+                if simple && l.plain {
+                    cut_at_blanks(mut list, slice, line, chars, pool, settings.expand_ligatures)
+                } else {
+                    let _ = cut_words(mut list, slice, frame, line, chars, pool, settings, rules, punctuation, mut gaps)
+                }
+                line += 1
+            }
+            if list.turns {
+                order_right_to_left(mut list, first)
+            }
+        }
+        return list
+    }
+    let slack: f64 = if rules.has(RULE_EXACT_GAP) { SAME } else { 0.0 }
+    let start: u64 = 0
+    while start < n {
+        let frame = frame_of(chars[start], directional)
+        // taken in content order, rotated text is cut into words as upright text is
+        let placed: u8 = if settings.use_text_flow && frame == 5 { 4 } else { frame }
+        run.clear()
+        let end = start
+        while end < n && (skip[end] || frame_of(chars[end], directional) == frame) {
+            if !skip[end] {
+                let next = place(chars[end], placed, end)
+                next.blank = is_blank(text_of(pool, chars[end]))
+                run.push(next)
+            }
+            end += 1
+        }
+        start = end
+        if run.len() == 0 {
+            continue
+        }
+        if !settings.use_text_flow {
+            let sideways = placed == 5 || frame == 1 || frame == 3
+            group_lines(mut run, (if sideways { settings.x_tolerance } else { settings.y_tolerance }) + slack, placed == 5)
+        }
+        let _ = cut_words(mut list, run.view_of(), placed, 0, chars, pool, settings, rules, punctuation, mut gaps)
+    }
+    list
+}
+
+/// Cuts a plain line into words: at its blanks and nowhere else.
+priv fn cut_at_blanks(mut list: WordList, run: [Placed], line: u32, chars: [Char], pool: [u8], expand: bool) {
+    let first = list.members.len()
+    for p in run {
+        if p.blank {
+            list.close(chars, pool, first, line, expand)
+            first = list.members.len()
+        } else {
+            list.members.push(p.index)
+        }
+    }
+    list.close(chars, pool, first, line, expand)
+}
+
+/// Cuts a run, ordered by line and then along it, into words. Lines are numbered from `line`; returns
+/// the next free number.
+priv fn cut_words(mut list: WordList, run: [Placed], frame: u8, line: u32, chars: [Char], pool: [u8], settings: WordSettings, rules: Rules, punctuation: str, mut gaps: Vec<f64>) -> u32 {
+    let slack: f64 = if rules.has(RULE_EXACT_GAP) { SAME } else { 0.0 }
+    let proportional = rules.has(RULE_GAP) && !settings.x_tolerance_set && settings.x_tolerance_ratio is .None
+    let non_upright = frame == 5
+    let across_tolerance = if frame == 1 || frame == 3 { settings.x_tolerance } else { settings.y_tolerance }
+    let notes = rules.has(RULE_BASELINE) && frame < 5
+    let line = line
+    let first = list.members.len()
+    if run.len() == 0 {
+        return line
+    }
+    let previous: Placed = run[0]
+    let spacing: (f64, bool, f64) = (0.0, false, WORD_GAP)
+    let stretch: u64 = 0
+    let begun: u64 = 0
+    for i in 0..run.len() {
+        let apart = false
+        if proportional && !non_upright && !settings.use_text_flow && i == stretch {
+            stretch = stretch_end(run, i)
+            begun = i
+            spacing = line_gap(run, i, stretch, chars, pool, mut gaps)
+            apart = i > 0 && run[i].group == run[i - 1].group
+        }
+        let p = run[i]
+        if i > 0 && p.group != run[i - 1].group {
+            list.close(chars, pool, first, line, settings.expand_ligatures)
+            first = list.members.len()
+            line += 1
+        }
+        let c = chars[p.index.to_u64()]
+        let t = text_of(pool, c)
+        if !settings.keep_blank_chars && p.blank {
+            list.close(chars, pool, first, line, settings.expand_ligatures)
+            first = list.members.len()
+            continue
+        }
+        // an empty text counts as part of any punctuation set, the default empty one too
+        let alone = t.len() == 0 || (punctuation.len() > 0 && substring_of(t, punctuation))
+        if list.members.len() > first {
+            let gap = settings.x_tolerance
+            let last = chars[previous.index.to_u64()]
+            if settings.x_tolerance_ratio is .Some(ratio) {
+                gap = ratio * last.size
+            } else if proportional && !non_upright {
+                let em = previous.em
+                gap = spacing.0 + spacing.2 * em
+                let before = is_east_asian(text_of(pool, last))
+                let after = is_east_asian(t)
+                if before && after && (spacing.1 || stretch - begun <= 3) {
+                    gap = std.f64.max(gap, EAST_ASIAN_LABEL_GAP * em)
+                } else if before || after {
+                    // set solid, any gap is meant; beside a Latin letter a quarter of an em is usual
+                    let solid = before && after && spacing.2 == EVEN_WORD_GAP
+                    gap = std.f64.max(gap, (if solid { EAST_ASIAN_SOLID_GAP } else { EAST_ASIAN_GAP }) * em)
+                }
+            }
+            // lines made by baselines are lines already
+            let new_line = !list.lined && std.f64.abs(p.v0 - previous.v0) > across_tolerance + slack
+            let split = if non_upright {
+                p.u0 < previous.u0 || p.u0 > previous.u1 + settings.y_tolerance + slack || std.f64.abs(p.v0 - previous.v0) > gap + slack
+            } else {
+                p.u0 < previous.u0 - slack || p.u0 > previous.u1 + gap + slack || new_line
+            }
+            // a small raised figure after a word: a footnote marker, a word of its own
+            let base = previous.v1 - previous.v0
+            let note = notes && p.v1 - p.v0 < 0.85 * base && p.v1 < previous.v1 - 0.2 * base && is_marker(t) && takes_note(chars, pool, list.members.view_of(), first)
+            // what is filled in over a line of underscores is not part of it
+            let rule = notes && is_underscore(t) != is_underscore(text_of(pool, last)) && p.u0 < previous.u1 - 0.3 * std.f64.min(p.u1 - p.u0, previous.u1 - previous.u0)
+            // a wide gap ends the stretch, but half a size between two East Asian characters
+            // is still a label
+            let label = apart && is_east_asian(text_of(pool, last)) && is_east_asian(t)
+            if !p.mark && (split || alone || (apart && !label) || note || rule) {
+                list.close(chars, pool, first, line, settings.expand_ligatures)
+                first = list.members.len()
+            }
+        }
+        // by the line's own measure, the next gap starts where the glyphs so far reach
+        let reach = previous.u1
+        let over = proportional && !non_upright && list.members.len() > first && p.u0 < reach
+        list.members.push(p.index)
+        previous = p
+        if over {
+            previous.u1 = std.f64.max(previous.u1, reach)
+        }
+        if alone {
+            list.close(chars, pool, first, line, settings.expand_ligatures)
+            first = list.members.len()
+        }
+    }
+    list.close(chars, pool, first, line, settings.expand_ligatures)
+    line + 1
+}

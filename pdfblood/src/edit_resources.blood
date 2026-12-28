@@ -1,0 +1,486 @@
+// Fonts, images and the like of a single page. Many programs give every page, and every drawing on it, the list of all that
+// the document uses, so a page that is taken alone would bring the images of all the others. What its content never names
+// is left out: from the list of the page, and from those of the forms, patterns, appearances and drawn letters on it.
+namespace pdfblood
+
+/// The kinds of resources that content calls by name (ISO 32000 §7.8.3). Of others only `/ProcSet` has a meaning.
+const NAMED_RESOURCES: str = "ExtGState ColorSpace Pattern Shading XObject Font Properties"
+/// The kinds among them that can hold content of their own.
+const DRAWING_RESOURCES: str = "XObject Pattern Font ExtGState"
+/// Colour spaces that stand for the device's own without being named.
+const IMPLIED_SPACES: str = "DefaultGray DefaultRGB DefaultCMYK"
+/// Content of one page that is searched for names; more is not looked at and everything is kept.
+const MOST_SEARCHED: u64 = 67_108_864
+/// How deep forms inside forms are searched.
+const MOST_FORM_DEPTH: u64 = 16
+/// What even an empty stream counts for in `Source.search_left`.
+const LEAST_SEARCHED: u64 = 256
+/// The names of a page that took more than this to find are remembered.
+const WORTH_KEEPING: u64 = 65_536
+/// Lists with more entries than this are searched by a table.
+const SMALL_LIST: u64 = 64
+
+/// Values longer than this that many objects have in common are written once.
+pub const SMALL_VALUE: u64 = 256
+
+/// Different names that one page may use. No real one comes near it.
+const MOST_NAMES: u64 = 100_000
+
+/// Names in some content, each by a digest: two that share one only make more stay than has to.
+pub struct NameSet {
+    seed: u64
+    /// In the order in which they were added.
+    seen: Map<u64, bool> = []
+}
+
+priv fn NameSet.add(mut n: NameSet, name: [u8]) {
+    n.seen.insert(std.hash.xxh64(name, n.seed), true)
+}
+
+priv fn NameSet.has(n: NameSet, name: [u8]) -> bool {
+    n.seen.contains(std.hash.xxh64(name, n.seed))
+}
+
+/// Adds the names in some content; false when there are too many.
+pub fn NameSet.read(mut n: NameSet, content: [u8]) -> bool {
+    let size = content.len()
+    let name: Vec<u8> = []
+    let i: u64 = 0
+    while true {
+        i = std.bytes.find_byte(content, i, size, '/')
+        if i >= size {
+            break
+        }
+        name.clear()
+        i = read_name(content, i + 1, mut name)
+        n.add(name.view_of())
+        if n.seen.len() > MOST_NAMES {
+            return false
+        }
+    }
+    true
+}
+
+pub fn NameSet.add_all(mut n: NameSet, names: Vec<u64>) {
+    for name in names {
+        n.seen.insert(name, true)
+    }
+}
+
+/// What a form, a pattern or a font with drawn letters takes from lists of resources.
+pub struct Needs {
+    /// What its content names, and what is named on the way and not found there.
+    names: Vec<u64> = []
+    /// What its own list does not have: that is looked for in the page.
+    missing: Vec<u64> = []
+    /// Otherwise it could not be found out, and all that is listed has to stay.
+    known: bool = false
+}
+
+/// Adds the names in the content streams of `h`, a stream or a list of them; false when one could not be read.
+priv fn Source.names_of(mut s: Source, h: u32, mut out: NameSet) -> bool {
+    let content = s.doc.resolve(h)
+    let streams: Vec<u32> = []
+    if s.doc.objs.kind(content) == .Array {
+        for i in 0..s.doc.objs.array_len(content) {
+            streams.push(s.doc.item(content, i))
+        }
+    } else if !s.doc.objs.is_null(content) {
+        streams.push(content)
+    }
+    // a name can be cut in two by the end of a stream
+    let all: Vec<u8> = []
+    for one in streams {
+        if s.doc.objs.kind(one) != .Stream {
+            continue
+        }
+        if s.search_left == 0 {
+            return false
+        }
+        let decoded = s.doc.decode_stream(one, MOST_SEARCHED)
+        s.search_left -= std.num.min(decoded.data.len() + LEAST_SEARCHED, s.search_left)
+        if decoded.status & DECODE_DAMAGED != 0 {
+            s.c.broken += 1
+        }
+        if decoded.status != 0 || all.len() + decoded.data.len() > MOST_SEARCHED {
+            return false
+        }
+        if streams.len() == 1 {
+            return out.read(decoded.data.view_of())
+        }
+        all.push_bytes(decoded.data.view_of())
+        all.push(' ')
+    }
+    out.read(all.view_of())
+}
+
+/// The number of the object that `h` leads to in the end; 0 when it stands in its place.
+priv fn Source.number_of(mut s: Source, h: u32) -> u32 {
+    let num: u32 = 0
+    let current = h
+    for _ in 0u64..8 {
+        let node = s.doc.objs.node(current)
+        if node.kind != .Ref {
+            break
+        }
+        num = node.a
+        current = s.doc.load(num.to_u64())
+    }
+    num
+}
+
+/// The places in `list`, a dictionary, of the names from the one numbered `from` on. In a short list those of all names are
+/// given. Of a name that is there twice the last counts.
+priv fn Source.listed(mut s: Source, list: u32, names: NameSet, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = s.doc.objs.dict_len(list)
+    if n <= SMALL_LIST {
+        let counts = last_ones(s.doc.objs, list)
+        for i in 0..n {
+            if counts[i] && names.has(s.doc.objs.dict_key(list, i)) {
+                out.push(i)
+            }
+        }
+        return out
+    }
+    s.index(list, names.seed)
+    let keys: [u64] = names.seen.keys_view()
+    if s.lists.get_view(list) is .Some(table) {
+        for key in keys[from..] {
+            if table.lookup(key) is .Some(i) {
+                out.push(i.to_u64())
+            }
+        }
+    }
+    out
+}
+
+/// Makes the table of a long list, once.
+priv fn Source.index(mut s: Source, list: u32, seed: u64) {
+    if s.lists.contains(list) {
+        return
+    }
+    let table: Map<u64, u32> = []
+    for i in 0..s.doc.objs.dict_len(list) {
+        table.insert(std.hash.xxh64(s.doc.objs.dict_key(list, i), seed), i.to_u32())
+    }
+    s.lists.insert(list, table)
+}
+
+/// Adds the objects with content of their own that a resource stands for. False when there is one without a number.
+priv fn Source.drawers(mut s: Source, kind: str, entry: u32, mut out: Vec<u32>) -> bool {
+    let value = s.doc.resolve(entry)
+    if kind == "XObject" || (kind == "Pattern" && s.doc.objs.kind(value) == .Stream) {
+        out.push(s.number_of(entry))
+        return true
+    }
+    if kind == "Font" {
+        if !s.doc.objs.is_name(s.doc.get(value, "Subtype"), "Type3") {
+            return true
+        }
+        let num = s.number_of(entry)
+        out.push(num)
+        return num != 0
+    }
+    let state = if kind == "Pattern" { s.doc.get(value, "ExtGState") } else { value }
+    let mask = s.doc.get(state, "SMask")
+    let group = s.doc.objs.lookup(mask, "G")
+    if group != 0 {
+        out.push(s.number_of(group))
+    }
+    let font = s.doc.objs.item(s.doc.get(state, "Font"), 0)
+    font == 0 || s.drawers("Font", font, mut out)
+}
+
+/// Adds to `names` what is missing in the things that they stand for in the dictionary `resources`, and to `passed` those
+/// alone. False when that could not all be found out.
+priv fn Source.follow(mut s: Source, resources: u32, mut names: NameSet, mut passed: NameSet, depth: u64) -> bool {
+    let done: Map<u32, bool> = []
+    let from: u64 = 0
+    let known = true
+    while known && from < names.seen.len() {
+        let end = names.seen.len()
+        for kind in DRAWING_RESOURCES.split(" ") {
+            let list = s.doc.get(resources, kind)
+            for i in s.listed(list, names, from) {
+                let found: Vec<u32> = []
+                known = s.drawers(kind, s.doc.objs.dict_value(list, i), mut found) && known
+                for num in found {
+                    if num == 0 || done.contains(num) {
+                        continue
+                    }
+                    done.insert(num, true)
+                    s.look_into(num, depth + 1)
+                    if s.needs.get_view(num) is .Some(inner) {
+                        known = known && inner.known
+                        names.add_all(inner.missing)
+                        passed.add_all(inner.missing)
+                    }
+                }
+            }
+        }
+        from = end
+        known = known && names.seen.len() <= MOST_NAMES
+    }
+    known
+}
+
+/// Finds out what object `num` needs, once. Not to be called while objects are only passed by.
+priv fn Source.look_into(mut s: Source, num: u32, depth: u64) {
+    if s.needs.contains(num) {
+        return
+    }
+    // one that draws itself is met again before this is known; no viewer draws it
+    s.needs.insert(num, Needs {})
+    s.mark_part(num, DRAWN_ELSEWHERE)
+    if depth > MOST_FORM_DEPTH {
+        return
+    }
+    let h = s.doc.resolve(s.doc.load(num.to_u64()))
+    let names = NameSet { seed: s.seed }
+    let known = true
+    let subtype = s.doc.get(h, "Subtype")
+    if s.doc.objs.kind(h) == .Stream {
+        known = s.doc.objs.is_name(subtype, "Image") || s.names_of(h, mut names)
+    } else if s.doc.objs.is_name(subtype, "Type3") {
+        let letters = s.doc.get(h, "CharProcs")
+        for i in 0..s.doc.objs.dict_len(letters) {
+            let letter = s.doc.objs.dict_value(letters, i)
+            let drawn = s.number_of(letter)
+            s.mark_part(drawn, DRAWN_ELSEWHERE)
+            known = known && s.names_of(letter, mut names)
+        }
+    }
+    let resources = s.doc.get(h, "Resources")
+    let passed = NameSet { seed: s.seed }
+    known = known && s.follow(resources, mut names, mut passed, depth)
+    let needs = Needs { known }
+    if known {
+        let here: Map<u64, bool> = []
+        for kind in NAMED_RESOURCES.split(" ") {
+            let list = s.doc.get(resources, kind)
+            for i in s.listed(list, names, 0) {
+                here.insert(std.hash.xxh64(s.doc.objs.dict_key(list, i), s.seed), true)
+            }
+        }
+        for name in names.seen.keys_view() {
+            needs.names.push(name)
+            if !here.contains(name) || passed.seen.contains(name) {
+                needs.missing.push(name)
+            }
+        }
+        // what is remembered counts like what is read
+        s.search_left -= std.num.min(16 * names.seen.len(), s.search_left)
+    }
+    s.needs.insert(num, needs)
+}
+
+/// What the annotations of a page name and do not have themselves: that is looked for in the page and in the form.
+pub fn Source.needs_of_notes(mut s: Source, page: PageRef) -> Needs {
+    let list = s.doc.objs.node(s.doc.objs.lookup(page.dict, "Annots"))
+    if list.kind == .Ref && s.note_needs.get_view(list.a) is .Some(known) {
+        return known.to_owned()
+    }
+    let notes = s.annotations(page)
+    let names = NameSet { seed: s.seed }
+    let known = true
+    let found: Vec<u32> = []
+    let scanned = s.doc.scanned
+    let mark = s.doc.pass_by()
+    for note in notes {
+        let one = s.doc.resolve(note.0)
+        known = names.read(s.doc.objs.bytes(s.doc.get(one, "DA"))) && known
+        let looks = s.doc.get(one, "AP")
+        let icons = s.doc.get(one, "MK")
+        let faces: Vec<u32> = [s.doc.objs.lookup(looks, "N"), s.doc.objs.lookup(looks, "R"), s.doc.objs.lookup(looks, "D"), s.doc.objs.lookup(icons, "I"), s.doc.objs.lookup(icons, "RI"), s.doc.objs.lookup(icons, "IX")]
+        for face in faces {
+            let states = s.doc.resolve(face)
+            if s.doc.objs.kind(states) == .Dict {
+                for i in 0..s.doc.objs.dict_len(states) {
+                    found.push(s.number_of(s.doc.objs.dict_value(states, i)))
+                }
+            } else if face != 0 {
+                found.push(s.number_of(face))
+            }
+        }
+    }
+    s.doc.let_go(mark, scanned)
+    for num in found {
+        if num != 0 {
+            s.look_into(num, 0)
+            if s.needs.get_view(num) is .Some(inner) {
+                known = known && inner.known
+                names.add_all(inner.missing)
+            }
+        }
+    }
+    let out = Needs { known: known && names.seen.len() <= MOST_NAMES }
+    for name in names.seen.keys_view() {
+        out.missing.push(name)
+    }
+    if list.kind == .Ref {
+        s.note_needs.insert(list.a, out.clone())
+    }
+    out
+}
+
+/// What a page names in its resources; none when that is not certain, and then all of them have to stay.
+priv fn Source.names_of_page(mut s: Source, page: PageRef) -> Option<NameSet> {
+    let names = NameSet { seed: s.seed }
+    if page.num != 0 && s.page_names.get_view(page.num) is .Some(found) {
+        names.add_all(found)
+        return .Some(names)
+    }
+    let before = s.search_left
+    let known = s.names_of(s.doc.objs.lookup(page.dict, "Contents"), mut names)
+    let notes = s.needs_of_notes(page)
+    names.add_all(notes.missing)
+    let passed = NameSet { seed: s.seed }
+    if !known || !notes.known || !s.follow(s.doc.resolve(page.resources), mut names, mut passed, 0) {
+        return .None
+    }
+    // a page can be asked for again and again
+    if page.num != 0 && before - s.search_left > WORTH_KEEPING {
+        s.page_names.insert(page.num, names.seen.keys_view().to_vec())
+        s.search_left -= std.num.min(16 * names.seen.len(), s.search_left)
+    }
+    .Some(names)
+}
+
+/// The resources of a page without what it does not use. Not to be called while objects are only passed by.
+pub fn Assembly.resources_of_page(mut a: Assembly, mut s: Source, page: PageRef) -> Vec<u8> {
+    let used = s.names_of_page(page)
+    let out: Vec<u8> = []
+    a.put_used(mut s, page.resources, used, mut out)
+    out
+}
+
+/// Has object `num`, which has a list of resources, written with only those that it uses.
+pub fn Assembly.trim(mut a: Assembly, mut s: Source, num: u32) {
+    s.look_into(num, 0)
+    let used: Option<NameSet> = .None
+    if s.needs.get_view(num) is .Some(needs) && needs.known && 4 * needs.names.len() <= s.list_room {
+        let names = NameSet { seed: s.seed }
+        names.add_all(needs.names)
+        used = .Some(names)
+    }
+    let h = s.doc.resolve(s.doc.load(num.to_u64()))
+    let out: Vec<u8> = []
+    a.put_used(mut s, s.doc.objs.lookup(h, "Resources"), used, mut out)
+    s.c.set(num, "Resources", out.view_of())
+    s.c.settled = num
+}
+
+/// Writes a dictionary of resources with those that are used. When that is not known, or when the lists would grow out of
+/// proportion, it stays what it was: one list for all that name it.
+priv fn Assembly.put_used(mut a: Assembly, mut s: Source, h: u32, used: Option<NameSet>, mut out: Vec<u8>) {
+    if used is .Some(names) && 4 * names.seen.len() <= s.list_room {
+        let list: Vec<u8> = []
+        a.put_some(mut s, h, names, mut list)
+        if list.len() <= s.list_room {
+            s.list_room -= list.len()
+            if list.len() <= SMALL_VALUE {
+                put_value(mut out, list.view_of())
+                return
+            }
+            // many pages and drawings use the same
+            let digest = std.hash.xxh64(list.view_of(), s.seed)
+            if !s.same_lists.contains(digest) {
+                let num = a.w.reserve()
+                a.w.add(num, list.view_of())
+                s.same_lists.insert(digest, num)
+            }
+            put_ref(mut out, s.same_lists.lookup(digest) ?? 0)
+            return
+        }
+    }
+    if s.doc.objs.dict_len(s.doc.resolve(h)) > 0 {
+        a.dropped.unsure = true
+    }
+    if s.doc.objs.node(h).kind == .Dict {
+        a.put_shared(mut s, h, mut out)
+        return
+    }
+    if s.doc.objs.kind(s.doc.resolve(h)) != .Dict {
+        // it is lost
+        put(mut out, "<<>>")
+        return
+    }
+    let start = out.len()
+    s.c.role = ROLE_RESOURCES
+    s.c.value(mut a.w, mut s.doc, h, mut out)
+    if ends_in_null(out.view_of()[start..]) {
+        // it leads to something that is no list
+        out.truncate(start)
+        put(mut out, "<<>>")
+    }
+}
+
+/// Writes a list of resources that stands in its place, but may do so for many, as one object.
+pub fn Assembly.put_shared(mut a: Assembly, mut s: Source, h: u32, mut out: Vec<u8>) {
+    if !s.shared_lists.contains(h) {
+        let list: Vec<u8> = []
+        s.c.role = ROLE_RESOURCES
+        s.c.value(mut a.w, mut s.doc, h, mut list)
+        let num = a.w.reserve()
+        a.w.add(num, list.view_of())
+        s.shared_lists.insert(h, num)
+    }
+    put_ref(mut out, s.shared_lists.lookup(h) ?? 0)
+}
+
+/// Writes the resources with these names, in the order in which they are listed.
+priv fn Assembly.put_some(mut a: Assembly, mut s: Source, h: u32, names: NameSet, mut out: Vec<u8>) {
+    let resources = s.doc.resolve(h)
+    put(mut out, "<<")
+    let sets = s.doc.objs.lookup(resources, "ProcSet")
+    if sets != 0 && !s.doc.objs.is_null(s.doc.resolve(sets)) {
+        put_key(mut out, "ProcSet")
+        s.c.value(mut a.w, mut s.doc, sets, mut out)
+    }
+    for kind in NAMED_RESOURCES.split(" ") {
+        let list = s.doc.get(resources, kind)
+        let places = s.listed(list, names, 0)
+        if kind == "ColorSpace" {
+            let implied = NameSet { seed: s.seed }
+            for name in IMPLIED_SPACES.split(" ") {
+                implied.add(std.bytes.of_str(name).view_of())
+            }
+            for i in s.listed(list, implied, 0) {
+                places.push(i)
+            }
+        }
+        let start = out.len()
+        put_key(mut out, kind)
+        put(mut out, "<<")
+        let first = out.len()
+        let order = sorted_order(places.len(), { x, y => places[x] > places[y] })
+        for k in 0..order.len() {
+            let i = places[order[k]]
+            if k > 0 && places[order[k - 1]] == i {
+                continue
+            }
+            let at = out.len()
+            put_name(mut out, s.doc.objs.dict_key(list, i))
+            let after = out.len()
+            s.c.value(mut a.w, mut s.doc, s.doc.objs.dict_value(list, i), mut out)
+            if ends_in_null(out.view_of()[after..]) {
+                out.truncate(at)
+            }
+        }
+        if out.len() > first {
+            put(mut out, ">>")
+        } else {
+            out.truncate(start)
+        }
+    }
+    put(mut out, ">>")
+}
+
+/// The places in a list of the form of what the fields of the taken pages name.
+pub fn Source.listed_styles(mut s: Source, list: u32) -> Vec<u64> {
+    let names = std.mem.replace(mut s.styles, NameSet { seed: s.seed })
+    let out = s.listed(list, names, 0)
+    s.styles = names
+    out
+}

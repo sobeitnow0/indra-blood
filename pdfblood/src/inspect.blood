@@ -1,0 +1,501 @@
+// What each page holds, whether reading it needs OCR, why, and where.
+//
+// The kind of a page:
+//   readable    characters that are not blank, not `(cid:N)`, not U+FFFD and not private-use
+//   unreadable  the other characters that are not blank
+//   coverage    the share of the page under images, sampled on a 64 x 64 grid
+//
+//   text   10 or more readable characters (or any, with coverage below 0.5) and coverage below 0.5;
+//          or only unreadable text on a page that is not a scan
+//   mixed  readable characters as above, and coverage 0.5 or more
+//   scan   otherwise, with coverage 0.05 or more, or with text drawn as shapes
+//   empty  none of these
+//
+// A page needs OCR when a reader would lose a real part of the visible text without it:
+//   damaged        part of the page could not be read, and there is no text in the rest
+//   undecodable    a font's codes do not say what its letters are (wording.blood)
+//   poor_layer     the text layer of a scan is mostly noise (wording.blood)
+//   drawn_text     letters are drawn as shapes (look.blood)
+//   annotation_text  a note or a filled form field shows text, which annotations keep to themselves
+//   picture_text   with `--look`: rows of writing in a picture that the text does not have
+//   unread_picture without it, or for a picture that cannot be decoded here: a picture that looks
+//                  like a page, with next to no text on it: black and white, grey or almost as large
+//                  as the page, covering a fifth of it or more, with fewer than one readable character
+//                  per 1000 square points. A page of text has one per 150 to 250, so a fax header or
+//                  a stamp over a scan does not hide it. Several strips of a scan count together.
+namespace pdfblood
+
+/// A picture below this share of the page is not looked into.
+const LISTED_SHARE: f64 = 0.05
+/// The share of the page from which a picture can hold text worth reading.
+const PICTURE_SHARE: f64 = 0.2
+/// A picture with fewer readable characters than one per this many square points has none to speak of.
+const POINTS_PER_CHARACTER: f64 = 1000.0
+/// From this share on, even a colour picture is taken for a page.
+const PAGE_SHARE: f64 = 0.7
+/// Characters from which a text layer is taken for the page's, and not for a stamp or a page number.
+const FULL_LAYER: u64 = 50
+/// Letters in annotations from which leaving them out loses something.
+const FEW_NOTE_LETTERS: u64 = 20
+const MAX_NOTES_LOOKED: u64 = 5000
+/// Bytes of the drawings of annotations that are read on a page.
+const MAX_APPEARANCES: u64 = 4_000_000
+const MAX_LISTED: u64 = 64
+
+/// A large picture: the share of the page it covers, the readable characters over it, and what it
+/// is made of.
+@derive(Copy)
+pub struct LargeImage {
+    box: Box4
+    share: f64
+    characters: u64
+    kind: u8
+}
+
+pub const REASON_UNDECODABLE: u8 = 0
+pub const REASON_LAYER: u8 = 1
+pub const REASON_DRAWN: u8 = 2
+pub const REASON_WRITING: u8 = 3
+pub const REASON_PICTURE: u8 = 4
+pub const REASON_ANNOTATION: u8 = 5
+pub const REASON_DAMAGED: u8 = 6
+
+/// A part of the page to send to OCR, and why.
+@derive(Copy)
+pub struct OcrArea {
+    reason: u8
+    box: Box4
+}
+
+pub struct Inspection {
+    kind: str
+    areas: Vec<OcrArea> = []
+    /// Characters in the text layer of a scan, and whether they are mostly noise.
+    layer: u64
+    layer_poor: bool
+    readable: u64
+    unreadable: u64
+    images: u64
+    coverage: f64
+    large: Vec<LargeImage> = []
+}
+
+pub fn readable_text(t: [u8]) -> bool {
+    if t.len() == 0 {
+        return false
+    }
+    if t.len() >= 5 && same_bytes(t[0..5], "(cid:") {
+        return false
+    }
+    // U+FFFD, and the private use area U+E000..U+F8FF
+    if t[0] == 0xef && t.len() >= 3 && t[1] == 0xbf && t[2] == 0xbd {
+        return false
+    }
+    if t[0] == 0xee || (t[0] == 0xef && t.len() >= 2 && t[1] <= 0xa3) {
+        return false
+    }
+    // control characters
+    !(t.len() == 1 && t[0] < 32)
+}
+
+/// The share of the page under `images`, sampled on a 64 x 64 grid; `cells` is left marked.
+priv fn image_coverage(images: Vec<Picture>, page: Box4, mut cells: Vec<bool>) -> f64 {
+    let width = page.x1 - page.x0
+    let height = page.y1 - page.y0
+    if images.len() == 0 || width <= 0.0 || height <= 0.0 {
+        return 0.0
+    }
+    let step_x = width / 64.0
+    let step_y = height / 64.0
+    let work: u64 = 0
+    for picture in images {
+        let image = picture.seen
+        // grid points are cell centres
+        let from_x = std.f64.clamp(std.f64.ceil((image.x0 - page.x0) / step_x - 0.5), 0.0, 64.0).to_u64()
+        let to_x = std.f64.clamp(std.f64.floor((image.x1 - page.x0) / step_x - 0.5) + 1.0, 0.0, 64.0).to_u64()
+        let from_y = std.f64.clamp(std.f64.ceil((image.y0 - page.y0) / step_y - 0.5), 0.0, 64.0).to_u64()
+        let to_y = std.f64.clamp(std.f64.floor((image.y1 - page.y0) / step_y - 0.5) + 1.0, 0.0, 64.0).to_u64()
+        for y in from_y..to_y {
+            for x in from_x..to_x {
+                cells[y * 64 + x] = true
+                work += 1
+            }
+        }
+        if work > 20_000_000 {
+            break
+        }
+    }
+    let covered: u64 = 0
+    for c in cells {
+        if c {
+            covered += 1
+        }
+    }
+    covered.to_f64() / 4096.0
+}
+
+/// Whether a picture of this kind and size is likely to be a page of text rather than a photograph.
+priv fn like_a_page(kind: u8, share: f64) -> bool {
+    kind != IMAGE_COLOUR || share >= PAGE_SHARE
+}
+
+/// Lists the large pictures, and gives the boxes of those that look like a page that has not been
+/// read. `judged` says which pictures to judge that way.
+priv fn unread_pictures(page: PageContent, centres: [(f64, f64)], judged: Vec<bool>, mut listed: Vec<LargeImage>, mut areas: Vec<OcrArea>) {
+    let box = page.geometry.box
+    let page_area = (box.x1 - box.x0) * (box.y1 - box.y0)
+    if page.images.len() == 0 || !(page_area > 0.0) {
+        return
+    }
+    let before = areas.len()
+    let strips: Vec<Picture> = []
+    let around: Option<Box4> = .None
+    for i in 0..page.images.len() {
+        let picture = page.images[i]
+        let seen = Box4 {
+            x0: std.f64.max(picture.seen.x0, box.x0),
+            y0: std.f64.max(picture.seen.y0, box.y0),
+            x1: std.f64.min(picture.seen.x1, box.x1),
+            y1: std.f64.min(picture.seen.y1, box.y1),
+        }
+        if !(seen.x1 > seen.x0 && seen.y1 > seen.y0) {
+            continue
+        }
+        let share = (seen.x1 - seen.x0) * (seen.y1 - seen.y0) / page_area
+        if judged[i] && picture.kind != IMAGE_COLOUR && strips.len() < 10_000 {
+            strips.push(picture)
+            around = .Some(if around is .Some(a) { union_of(a, seen) } else { seen })
+        }
+        if share < LISTED_SHARE || listed.len() >= MAX_LISTED {
+            continue
+        }
+        let inside: u64 = 0
+        for centre in centres {
+            if centre.0 >= seen.x0 && centre.0 < seen.x1 && centre.1 >= seen.y0 && centre.1 < seen.y1 {
+                inside += 1
+            }
+        }
+        listed.push(LargeImage { box: seen, share, characters: inside, kind: picture.kind })
+        if judged[i] && share >= PICTURE_SHARE && like_a_page(picture.kind, share) && inside.to_f64() * POINTS_PER_CHARACTER < share * page_area {
+            add_area(mut areas, REASON_PICTURE, seen)
+        }
+    }
+    // a scan cut into strips or tiles: the pictures that are not in colour, together
+    if areas.len() == before && strips.len() > 1 {
+        let cells: Vec<bool> = Vec.filled(4096, false)
+        let share = image_coverage(strips, box, mut cells)
+        if share >= PICTURE_SHARE {
+            let inside: u64 = 0
+            for centre in centres {
+                let x = std.f64.clamp((centre.0 - box.x0) / (box.x1 - box.x0) * 64.0, 0.0, 63.0).to_u64()
+                let y = std.f64.clamp((centre.1 - box.y0) / (box.y1 - box.y0) * 64.0, 0.0, 63.0).to_u64()
+                if cells[y * 64 + x] {
+                    inside += 1
+                }
+            }
+            if inside.to_f64() * POINTS_PER_CHARACTER < share * page_area {
+                if around is .Some(a) {
+                    add_area(mut areas, REASON_PICTURE, a)
+                }
+            }
+        }
+    }
+}
+
+/// Adds a part to send to OCR; the same box is not given twice for one reason.
+priv fn add_area(mut areas: Vec<OcrArea>, reason: u8, box: Box4) {
+    for a in areas {
+        if a.reason == reason && a.box.x0 == box.x0 && a.box.y0 == box.y0 && a.box.x1 == box.x1 && a.box.y1 == box.y1 {
+            return
+        }
+    }
+    if areas.len() < MAX_LISTED {
+        areas.push(OcrArea { reason, box })
+    }
+}
+
+/// About how many letters the strings of a content stream hold.
+priv fn letters_shown(d: [u8]) -> u64 {
+    let n: u64 = 0
+    let digits: u64 = 0
+    let depth: u64 = 0
+    let hex = false
+    loop (i: u64 = 0) {
+        if i >= d.len() {
+            break
+        }
+        let c = d[i]
+        if depth > 0 {
+            if c == 92 {
+                n += 1
+                continue(i + 2)
+            }
+            if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth -= 1
+            } else if c > 32 {
+                n += 1
+            }
+        } else if c == '(' {
+            depth = 1
+        } else if c == '<' {
+            hex = i + 1 < d.len() && d[i + 1] != '<'
+            if !hex {
+                continue(i + 2)
+            }
+        } else if c == '>' {
+            hex = false
+        } else if hex {
+            digits += 1
+        }
+        continue(i + 1)
+    }
+    // written in hexadecimal, a letter usually takes two bytes
+    n + digits / 4
+}
+
+/// Finds text that is shown by annotations and form fields, which the page's text leaves out.
+priv fn annotation_text(mut doc: Document, page: PageContent, dict: u32, mut areas: Vec<OcrArea>) {
+    let list = doc.get(dict, "Annots")
+    let count = doc.objs.array_len(list)
+    let found: Vec<Box4> = []
+    let letters: u64 = 0
+    let left = MAX_APPEARANCES
+    let broken = doc.broken_hits
+    let g = page.geometry
+    for i in 0..(if count > MAX_NOTES_LOOKED { MAX_NOTES_LOOKED } else { count }) {
+        let note = doc.item(list, i)
+        // links, which are most of them, draw nothing
+        if doc.objs.lookup(note, "AP") == 0 {
+            continue
+        }
+        let flags = doc.get_int(note, "F") ?? 0
+        // hidden, or not for the screen
+        if flags < 0 || flags & 34 != 0 {
+            continue
+        }
+        let shown = doc.get(doc.get(note, "AP"), "N")
+        // a choice of appearances belongs to a check box; a popup shows only when asked for
+        if doc.objs.kind(shown) != .Stream || doc.objs.is_name(doc.get(note, "Subtype"), "Popup") {
+            continue
+        }
+        let drawn = doc.decode_stream(shown, left).data
+        left -= drawn.len()
+        let n = letters_shown(drawn.view_of())
+        if n == 0 {
+            continue
+        }
+        letters += n
+        let rect = doc.get(note, "Rect")
+        if doc.objs.array_len(rect) != 4 {
+            continue
+        }
+        let v: [f64; 4] = [0.0f64; 4]
+        for k in 0u64..4 {
+            let side = doc.item(rect, k)
+            v[k] = doc.objs.number(side) ?? 0.0
+        }
+        let m = g.matrix
+        let ax = m.a * v[0] + m.c * v[1] + m.e
+        let ay = m.b * v[0] + m.d * v[1] + m.f
+        let bx = m.a * v[2] + m.c * v[3] + m.e
+        let by = m.b * v[2] + m.d * v[3] + m.f
+        found.push(g.output(std.f64.min(ax, bx), std.f64.min(ay, by), std.f64.max(ax, bx), std.f64.max(ay, by)))
+    }
+    // only looked at: the page's text does not miss it
+    doc.broken_hits = broken
+    // a word or a date is no real part of a page
+    if letters >= FEW_NOTE_LETTERS {
+        for b in found {
+            add_area(mut areas, REASON_ANNOTATION, b)
+        }
+    }
+}
+
+pub fn inspect_page(mut doc: Document, page: PageContent, dict: u32, look: bool) -> Inspection {
+    let centres: Vec<(f64, f64)> = []
+    let wording = check_wording(page, mut centres)
+    let readable = wording.readable
+    let unreadable = wording.unreadable
+    let cells: Vec<bool> = Vec.filled(4096, false)
+    let coverage = image_coverage(page.images, page.geometry.box, mut cells)
+    let areas: Vec<OcrArea> = []
+    if wording.undecoded is .Some(box) {
+        add_area(mut areas, REASON_UNDECODABLE, box)
+    }
+    // with the rule on, the text has it
+    if !doc.rules.has(RULE_ANNOTATIONS) {
+        annotation_text(mut doc, page, dict, mut areas)
+    }
+    let sight = look_at(mut doc, page, look, readable)
+    let drawn = false
+    for a in sight.areas {
+        drawn = drawn || a.drawn
+        add_area(mut areas, if a.drawn { REASON_DRAWN } else { REASON_WRITING }, a.box)
+    }
+    // pictures nobody has looked into are judged by their size and the text over them
+    let judged: Vec<bool> = Vec.filled(page.images.len(), !look)
+    for k in sight.closed {
+        judged[k] = true
+    }
+    // a text layer that reads well says what the picture under it holds
+    if wording.layer >= FULL_LAYER && !wording.layer_poor {
+        for k in 0..judged.len() {
+            judged[k] = false
+        }
+    }
+    let large: Vec<LargeImage> = []
+    unread_pictures(page, centres.view_of(), judged, mut large, mut areas)
+    if wording.layer_poor {
+        for picture in large {
+            if picture.characters > 0 {
+                add_area(mut areas, REASON_LAYER, picture.box)
+            }
+        }
+    }
+    if readable == 0 && (page.damaged || page.limit || page.failed is .Some(_)) {
+        add_area(mut areas, REASON_DAMAGED, page.geometry.box)
+    }
+    let has_words = readable >= 10 || (readable > 0 && coverage < 0.5)
+    let kind: str = if has_words {
+        if coverage >= 0.5 { "mixed" } else { "text" }
+    } else if coverage >= LISTED_SHARE || drawn {
+        "scan"
+    } else if unreadable > 0 {
+        // there is text, but it cannot be decoded
+        "text"
+    } else {
+        "empty"
+    }
+    Inspection { kind, areas, layer: wording.layer, layer_poor: wording.layer_poor, readable, unreadable, images: page.images.len(), coverage, large }
+}
+
+priv fn reason_name(reason: u8) -> str {
+    let names: [str; 7] = ["undecodable", "poor_layer", "drawn_text", "picture_text", "unread_picture", "annotation_text", "damaged"]
+    names[reason.to_u64()].clone()
+}
+
+priv fn json_box(mut out: std.bytes.Bytes, b: Box4) {
+    let sides: [f64; 4] = [b.x0, b.y0, b.x1, b.y1]
+    out.push_byte('[')
+    for i in 0u64..4 {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        json_number(mut out, std.f64.round(sides[i] * 100.0) / 100.0)
+    }
+    out.push_byte(']')
+}
+
+pub fn inspect_value(mut doc: Document, page: PageContent, dict: u32, look: bool, format: u8, mut out: std.bytes.Bytes, job: Job, number: u64) {
+    let found = inspect_page(mut doc, page, dict, look)
+    let coverage = std.f64.round(found.coverage * 1000.0) / 1000.0
+    let needs_ocr = found.areas.len() > 0
+    if format == FORMAT_JSON || format == FORMAT_JSONL {
+        out.push_str("\"width\":")
+        json_number(mut out, page.geometry.width)
+        out.push_str(",\"height\":")
+        json_number(mut out, page.geometry.height)
+        out.push_str(",\"kind\":\"")
+        out.push_str(found.kind)
+        out.push_str("\",\"has_text\":")
+        out.push_str(if found.readable + found.unreadable > 0 { "true" } else { "false" })
+        out.push_str(",\"needs_ocr\":")
+        out.push_str(if needs_ocr { "true" } else { "false" })
+        out.push_str(",\"ocr_areas\":[")
+        for i in 0..found.areas.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_str("{\"reason\":\"")
+            out.push_str(reason_name(found.areas[i].reason))
+            out.push_str("\",\"box\":")
+            json_box(mut out, found.areas[i].box)
+            out.push_byte('}')
+        }
+        out.push_str("],\"text_layer\":")
+        out.push_str(if found.layer < 10 { "null" } else if found.layer_poor { "\"poor\"" } else { "\"usable\"" })
+        out.push_str(",\"characters\":")
+        out.push_u64(found.readable)
+        out.push_str(",\"unreadable_characters\":")
+        out.push_u64(found.unreadable)
+        out.push_str(",\"images\":")
+        out.push_u64(found.images)
+        out.push_str(",\"image_coverage\":")
+        json_number(mut out, coverage)
+        out.push_str(",\"large_images\":[")
+        for i in 0..found.large.len() {
+            let picture = found.large[i]
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_str("{\"coverage\":")
+            json_number(mut out, std.f64.round(picture.share * 1000.0) / 1000.0)
+            out.push_str(",\"characters\":")
+            out.push_u64(picture.characters)
+            out.push_str(",\"type\":\"")
+            out.push_str(if picture.kind == IMAGE_BILEVEL { "bilevel" } else if picture.kind == IMAGE_GRAY { "grey" } else if picture.kind == IMAGE_COLOUR { "colour" } else { "unknown" })
+            out.push_str("\"}")
+        }
+        out.push_byte(']')
+        return
+    }
+    if job.named {
+        out.push_str(job.name)
+        out.push_byte('\t')
+    }
+    out.push_u64(number)
+    out.push_byte('\t')
+    out.push_str(found.kind)
+    out.push_str(if needs_ocr { "\tneeds_ocr\t" } else { "\t-\t" })
+    out.push_u64(found.readable)
+    out.push_str(" characters\t")
+    out.push_u64(found.images)
+    out.push_str(" images\t")
+    json_number(mut out, coverage)
+    out.push_str(" covered")
+    let said: Vec<u8> = []
+    for a in found.areas {
+        if !said.contains(a.reason) {
+            out.push_str(if said.len() == 0 { "\t" } else { "," })
+            out.push_str(reason_name(a.reason))
+            said.push(a.reason)
+        }
+    }
+    out.push_byte('\n')
+}
+
+/// The `/Producer` of the information dictionary, as UTF-8.
+pub fn producer_of(mut doc: Document) -> str {
+    let info = doc.information()
+    let value = doc.get(info, "Producer")
+    let bytes = doc.objs.bytes(value).to_vec()
+    text_string(bytes.view_of())
+}
+
+/// A PDF text string (ISO 32000 §7.9.2): UTF-16BE or UTF-8 with a mark, else PDFDocEncoding.
+pub fn text_string(bytes: [u8]) -> str {
+    text_up_to(bytes, 4096)
+}
+
+/// The same, of at most `limit` bytes.
+pub fn text_up_to(bytes: [u8], limit: u64) -> str {
+    let out: Vec<u8> = []
+    let n = if bytes.len() > limit { limit } else { bytes.len() }
+    if n >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        utf16be_text(bytes[2..n], mut out)
+    } else if n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        for i in 3..n {
+            out.push(bytes[i])
+        }
+    } else {
+        for i in 0..n {
+            let c = base_code_point(3, bytes[i].to_u64())
+            if c != 0 {
+                push_utf8(mut out, c)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

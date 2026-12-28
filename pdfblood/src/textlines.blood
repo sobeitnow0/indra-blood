@@ -1,0 +1,363 @@
+// Finds lines of writing in a grey picture, without reading them.
+//
+// Writing, in any script, is a row of small marks of about the same height, close together, each of
+// one shade on a ground that is even around it. Leaves, faces and brickwork have marks too, but on
+// an uneven ground and not in rows. Every step is linear in the pixels.
+namespace pdfblood
+
+/// A row of marks that looks like writing, in pixels of the picture.
+@derive(Copy)
+pub struct WritingLine {
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+    /// The usual height of a mark.
+    height: u32
+    marks: u32
+    /// About how many letters it holds, judging by the width of its marks.
+    letters: u32
+    /// Lighter than its ground.
+    light: bool
+}
+
+/// Where a mark is, for telling writing, whose marks stand in rows, from leaves and bricks.
+@derive(Copy)
+pub struct MarkSpot {
+    x: u32
+    y: u32
+    light: bool
+}
+
+@derive(Copy)
+pub struct InkSpot {
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+    area: u32
+    ink: u64
+}
+
+@derive(Copy)
+priv struct Run {
+    x0: u32
+    x1: u32
+    y: u32
+    root: u32
+}
+
+@derive(Copy)
+priv struct OpenLine {
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+    /// The mark at its right end.
+    last_y0: u32
+    last_y1: u32
+    last_width: u32
+    marks: u32
+    heights: u32
+    letters: u32
+    /// Marks of the very size of the one before.
+    repeats: u32
+    /// Sum and count of the steps between neighbouring marks' bottoms, in quarter pixels.
+    wander: u32
+}
+
+/// The half width of the square whose mean a pixel is compared with: wider than the strokes of the
+/// largest letters looked for, narrower than most changes of ground.
+const REACH: u64 = 12
+/// How far from that mean, in levels of 255, a pixel must be to be ink. Noise of a scan or of JPEG
+/// stays below it, and faint print is above.
+const INK_STEP: u32 = 16
+const MIN_MARK: u32 = 5
+const MAX_MARK: u32 = 36
+const MAX_MARKS: u64 = 60_000
+
+priv fn mark_root(mut parent: Vec<u32>, i: u32) -> u32 {
+    let r = i
+    while parent[r.to_u64()] != r {
+        let up = parent[parent[r.to_u64()].to_u64()]
+        parent[r.to_u64()] = up
+        r = up
+    }
+    r
+}
+
+/// Marks of ink darker (or lighter) than what is around them.
+priv fn marks_of(grey: [u8], width: u64, height: u64, sums: [u32], light: bool, mut marks: Vec<InkSpot>) {
+    let runs: Vec<Run> = []
+    let parent: Vec<u32> = []
+    let before: u64 = 0
+    let before_end: u64 = 0
+    for y in 0..height {
+        let start = runs.len()
+        let y_from = if y > REACH { y - REACH } else { 0 }
+        let y_to = if y + REACH + 1 < height { y + REACH + 1 } else { height }
+        let above = y_from * (width + 1)
+        let below = y_to * (width + 1)
+        let row: [u8] = grey[y * width..(y + 1) * width]
+        let open = false
+        for x in 0..width {
+            let x_from = if x > REACH { x - REACH } else { 0 }
+            let x_to = if x + REACH + 1 < width { x + REACH + 1 } else { width }
+            let sum = sums[below + x_to].wrapping_sub(sums[below + x_from]).wrapping_sub(sums[above + x_to]).wrapping_add(sums[above + x_from])
+            let n = ((y_to - y_from) * (x_to - x_from)).to_u32()
+            let v = row[x].to_u32()
+            let ink = if light { v * n > sum + INK_STEP * n } else { (v + INK_STEP) * n < sum }
+            if ink {
+                if open {
+                    let k = runs.len() - 1
+                    runs[k].x1 = x.to_u32() + 1
+                } else {
+                    let id = parent.len().to_u32()
+                    parent.push(id)
+                    runs.push(Run { x0: x.to_u32(), x1: x.to_u32() + 1, y: y.to_u32(), root: id })
+                    open = true
+                }
+            } else {
+                open = false
+            }
+        }
+        // join the runs that touch those of the row above, corners included
+        let a = before
+        for i in start..runs.len() {
+            let r = runs[i]
+            while a < before_end && runs[a].x1 < r.x0 {
+                a += 1
+            }
+            let b = a
+            while b < before_end && runs[b].x0 <= r.x1 {
+                let p = mark_root(mut parent, runs[b].root)
+                let q = mark_root(mut parent, r.root)
+                if p != q {
+                    if p < q {
+                        parent[q.to_u64()] = p
+                    } else {
+                        parent[p.to_u64()] = q
+                    }
+                }
+                b += 1
+            }
+            if b > a {
+                a = b - 1
+            }
+        }
+        before = start
+        before_end = runs.len()
+    }
+    let slot: Vec<u32> = Vec.filled(parent.len(), std.u32.MAX)
+    let all: Vec<InkSpot> = []
+    for r in runs {
+        let p = mark_root(mut parent, r.root).to_u64()
+        if slot[p] == std.u32.MAX {
+            slot[p] = all.len().to_u32()
+            all.push(InkSpot { x0: r.x0, y0: r.y, x1: r.x1, y1: r.y + 1, area: 0, ink: 0 })
+        }
+        let k = slot[p].to_u64()
+        let m = all[k]
+        let ink: u64 = 0
+        for v in grey[r.y.to_u64() * width + r.x0.to_u64()..r.y.to_u64() * width + r.x1.to_u64()] {
+            ink += v.to_u64()
+        }
+        all[k] = InkSpot {
+            x0: if r.x0 < m.x0 { r.x0 } else { m.x0 },
+            y0: m.y0,
+            x1: if r.x1 > m.x1 { r.x1 } else { m.x1 },
+            y1: r.y + 1,
+            area: m.area + (r.x1 - r.x0),
+            ink: m.ink + ink,
+        }
+    }
+    for m in all {
+        if marks.len() >= MAX_MARKS {
+            break
+        }
+        let w = m.x1 - m.x0
+        let h = m.y1 - m.y0
+        // a word of joined letters is long; a rule is longer still
+        if h < MIN_MARK || h > MAX_MARK || w > 16 * h || m.area * 12 < w * h {
+            continue
+        }
+        if even_ground(grey, width, height, m) {
+            marks.push(m)
+        }
+    }
+}
+
+/// Whether the ground just outside a mark's box is of one shade, well apart from its ink.
+priv fn even_ground(grey: [u8], width: u64, height: u64, m: InkSpot) -> bool {
+    let ink = (m.ink / m.area.to_u64()).to_i64()
+    let x0 = if m.x0 >= 2 { m.x0.to_u64() - 2 } else { 0 }
+    let y0 = if m.y0 >= 2 { m.y0.to_u64() - 2 } else { 0 }
+    let x1 = if m.x1.to_u64() + 2 <= width { m.x1.to_u64() + 2 } else { width }
+    let y1 = if m.y1.to_u64() + 2 <= height { m.y1.to_u64() + 2 } else { height }
+    let n: i64 = 0
+    let sum: i64 = 0
+    // above and below only: to the sides are the neighbouring letters
+    for x in x0..x1 {
+        sum += grey[y0 * width + x].to_i64() + grey[(y1 - 1) * width + x].to_i64()
+        n += 2
+    }
+    let mean = sum / n
+    let apart = std.i64.abs(mean - ink)
+    if apart < 32 {
+        return false
+    }
+    let off: i64 = 0
+    for x in x0..x1 {
+        off += std.i64.abs(grey[y0 * width + x].to_i64() - mean) + std.i64.abs(grey[(y1 - 1) * width + x].to_i64() - mean)
+    }
+    off * 5 < apart * n
+}
+
+/// Joins marks, left to right, into rows.
+pub fn writing_rows(mut marks: Vec<InkSpot>, height: u64, scale: u32, light: bool, mut out: Vec<WritingLine>) {
+    marks.sort_by { a, b => if a.x0 != b.x0 { a.x0.cmp(b.x0) } else { a.y0.cmp(b.y0) } }
+    let lines: Vec<OpenLine> = []
+    // the lines that end in each band of 8 rows
+    let bands: Vec<Vec<u32>> = []
+    for _ in 0..height / 8 + 1 {
+        bands.push([])
+    }
+    for m in marks {
+        let h = m.y1 - m.y0
+        let w = m.x1 - m.x0
+        let best = std.u32.MAX
+        let best_gap: i64 = 1_000_000
+        let from = m.y0.to_u64() / 8
+        let to = (m.y1.to_u64() - 1) / 8
+        for band in from..to + 1 {
+            for k in bands[band] {
+                let l = lines[k.to_u64()]
+                let lh = l.last_y1 - l.last_y0
+                let usual = l.heights / l.marks
+                let taller = if h > usual { h } else { usual }
+                let shorter = if h > usual { usual } else { h }
+                if taller * 2 > shorter * 5 {
+                    continue
+                }
+                let gap = m.x0.to_i64() - l.x1.to_i64()
+                if gap * 10 > taller.to_i64() * 16 || gap * 2 < 0 - taller.to_i64() || gap >= best_gap {
+                    continue
+                }
+                let top = if m.y0 > l.last_y0 { m.y0 } else { l.last_y0 }
+                let bottom = if m.y1 < l.last_y1 { m.y1 } else { l.last_y1 }
+                let less = if h < lh { h } else { lh }
+                if bottom <= top || (bottom - top) * 2 < less {
+                    continue
+                }
+                best = k
+                best_gap = gap
+            }
+        }
+        let letters = if w * 4 > h * 5 { (w * 5 / 3 + h / 2) / h } else { 1 }
+        let key = lines.len().to_u32()
+        if best == std.u32.MAX {
+            lines.push(OpenLine { x0: m.x0, y0: m.y0, x1: m.x1, y1: m.y1, last_y0: m.y0, last_y1: m.y1, last_width: w, marks: 1, heights: h, letters, repeats: 0, wander: 0 })
+        } else {
+            key = best
+            let l = lines[best.to_u64()]
+            let step = if m.y1 > l.last_y1 { m.y1 - l.last_y1 } else { l.last_y1 - m.y1 }
+            lines[best.to_u64()] = OpenLine {
+                x0: l.x0,
+                y0: if m.y0 < l.y0 { m.y0 } else { l.y0 },
+                x1: if m.x1 > l.x1 { m.x1 } else { l.x1 },
+                y1: if m.y1 > l.y1 { m.y1 } else { l.y1 },
+                last_y0: m.y0,
+                last_y1: m.y1,
+                marks: l.marks + 1,
+                heights: l.heights + h,
+                letters: l.letters + letters,
+                repeats: l.repeats + (if w == l.last_width && h == l.last_y1 - l.last_y0 { 1 } else { 0 }),
+                last_width: w,
+                wander: l.wander + step * 4,
+            }
+        }
+        for band in from..to + 1 {
+            if !bands[band].contains(key) {
+                if bands[band].len() >= 64 {
+                    // the ones that ended longest ago are out of reach
+                    let kept: Vec<u32> = []
+                    for k in bands[band] {
+                        if lines[k.to_u64()].x1 + 2 * MAX_MARK >= m.x0 {
+                            kept.push(k)
+                        }
+                    }
+                    bands[band] = move kept
+                }
+                bands[band].push(key)
+            }
+        }
+    }
+    for l in lines {
+        let usual = l.heights / l.marks
+        // letters stand on a line: their feet step by less than a third of their height on average
+        let steps = if l.marks > 1 { l.marks - 1 } else { 1 }
+        if l.letters < 4 || l.marks < 2 || l.wander * 3 > steps * usual * 4 {
+            continue
+        }
+        // letters differ in size; dots, hatching and tiles do not
+        if l.marks >= 5 && l.repeats * 2 >= l.marks {
+            continue
+        }
+        // a row of writing is wider than it is high
+        if (l.x1 - l.x0) < (l.y1 - l.y0) * 3 / 2 {
+            continue
+        }
+        out.push(WritingLine { x0: l.x0 * scale, y0: l.y0 * scale, x1: l.x1 * scale, y1: l.y1 * scale, height: usual * scale, marks: l.marks, letters: l.letters, light })
+    }
+}
+
+/// The rows of writing in a grey picture of `width` by `height`, small and large letters.
+/// `spots` gets every mark, in a row or not.
+pub fn writing_lines(grey: [u8], width: u64, height: u64, mut out: Vec<WritingLine>, mut spots: Vec<MarkSpot>) {
+    if width < 8 || height < 8 {
+        return
+    }
+    writing_at(grey, width, height, 1, mut out, mut spots)
+    // letters taller than the window are looked for in a third of the size, and titles in a ninth
+    let larger = grey.to_vec()
+    let w = width
+    let h = height
+    let scale: u32 = 1
+    while scale < 9 && w >= 48 && h >= 48 {
+        let small: Vec<u8> = Vec.with_capacity((w / 3) * (h / 3))
+        for y in 0..h / 3 {
+            for x in 0..w / 3 {
+                let sum: u32 = 0
+                for k in 0u64..3 {
+                    let at = (y * 3 + k) * w + x * 3
+                    sum += larger[at].to_u32() + larger[at + 1].to_u32() + larger[at + 2].to_u32()
+                }
+                small.push((sum / 9).to_u8())
+            }
+        }
+        w /= 3
+        h /= 3
+        scale *= 3
+        writing_at(small.view_of(), w, h, scale, mut out, mut spots)
+        larger = move small
+    }
+}
+
+priv fn writing_at(grey: [u8], width: u64, height: u64, scale: u32, mut out: Vec<WritingLine>, mut spots: Vec<MarkSpot>) {
+    let sums: Vec<u32> = Vec.filled((width + 1) * (height + 1), 0u32)
+    for y in 0..height {
+        let line: u32 = 0
+        for x in 0..width {
+            line += grey[y * width + x].to_u32()
+            sums[(y + 1) * (width + 1) + x + 1] = sums[y * (width + 1) + x + 1].wrapping_add(line)
+        }
+    }
+    for light in [false, true] {
+        let marks: Vec<InkSpot> = []
+        marks_of(grey, width, height, sums.view_of(), light, mut marks)
+        for m in marks {
+            spots.push(MarkSpot { x: (m.x0 + m.x1) / 2 * scale, y: (m.y0 + m.y1) / 2 * scale, light })
+        }
+        writing_rows(mut marks, height, scale, light, mut out)
+    }
+}

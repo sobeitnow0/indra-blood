@@ -1,0 +1,23 @@
+# The public PDFs of the benchmark and of the examples in README.md: digest, use, name, address.
+# The "speed" files were picked by one rule and not by their results: documents of 15 to 60 pages from the test files
+# of five PDF projects (not all there are), and five papers from arXiv. The addresses name a fixed revision.
+eab9c73ae2ceda884b94830bda99312254bac4806f6c9f045cbab90721ecda31 speed adam-paper.pdf https://arxiv.org/pdf/1412.6980v9
+ac419e4e084ea7a7a33a7be3f129dd07bc705b1a9e45ad751e33357f17d60f5c speed airworthiness-rule.pdf https://raw.githubusercontent.com/jsvine/pdfplumber/9478f2d99d63bf118ff953ee0691a105307e1db7/tests/pdfs/federal-register-2020-17221.pdf
+bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697 speed attention-paper.pdf https://arxiv.org/pdf/1706.03762v7
+fc525b8899da31779b6143c16053779cd560d4417018a901472de33c71252352 speed barrier-free-chapter-german.pdf https://raw.githubusercontent.com/opendataloader-project/opendataloader-pdf/5396a1de8fd88c57312e5b0d01896bf3d5131f17/samples/pdf/pdfua-1-reference-suite-1-1/PDFUA-Ref-2-05_BookChapter-german.pdf
+5692a5514787a8c6727b4ff3b726a3385798bc68e12138d1d4af83947e2acf6e speed bert-paper.pdf https://arxiv.org/pdf/1810.04805v2
+2f6bc92861997d1434c069040dc63447c3e415e8e9eadbd1a8129ba2327ddba5 speed db2-guide.pdf https://raw.githubusercontent.com/docling-project/docling/168a5cba42d953604ff1c2fd7c6fe6e848e0efcb/tests/data/pdf/sources/redp5110_sampled.pdf
+467dd159f063cf01dc30d6f18bb7108534242f608d329d075a10f2507a025112 speed layout-parser-paper.pdf https://raw.githubusercontent.com/Unstructured-IO/unstructured/dae314e4a25ac0f6e5fc85263be3d810bb90e948/test_unstructured_ingest/example-docs/layout-parser-paper.pdf
+c09d9b2b905785b1d666551186b85d3e835c9abaf522bec8eb7af37281203870 speed medicare-forms.pdf https://raw.githubusercontent.com/pymupdf/PyMuPDF/cd8be6339b0ae51cb83c128098bcb15de0ac4f5e/tests/resources/cms-etc-filled.pdf
+2b958600daec79373736f413f2712fcd9c604de2c352cbc1ec9d67cc5d7932f1 speed physical-development-chapter.pdf https://raw.githubusercontent.com/opendataloader-project/opendataloader-pdf/5396a1de8fd88c57312e5b0d01896bf3d5131f17/samples/pdf/pdfua-1-reference-suite-1-1/PDFUA-Ref-2-08_BookChapter.pdf
+517c394a000b3dc2c0f3b21198e0fad725ff65cd82c90915bbeca4f60383d176 speed quarterly-report-chinese.pdf https://raw.githubusercontent.com/jsvine/pdfplumber/9478f2d99d63bf118ff953ee0691a105307e1db7/tests/pdfs/issue-67-example.pdf
+0acf672dc1143f49baaa12e1e130ca131070b0d54eb487e48b24921d21e53b11 speed claims-report-french.pdf https://raw.githubusercontent.com/jsvine/pdfplumber/9478f2d99d63bf118ff953ee0691a105307e1db7/tests/pdfs/issue-71-duplicate-chars-2.pdf
+4af517af0abd01ef0f85ae9c873aa4d0074af76464ed8dea635295e84eae958f speed pymupdf-manual.pdf https://raw.githubusercontent.com/pymupdf/PyMuPDF/cd8be6339b0ae51cb83c128098bcb15de0ac4f5e/tests/resources/2.pdf
+945e278613c45ea1ab617b28c3095783d0e68958dc0546dfcfa9b42b9674fbe1 speed ricci-flow-paper.pdf https://arxiv.org/pdf/math/0211159v1
+691ad42cb91667e54639ddbb04f16a88b059d445c094d79d021ae6e450685558 speed scene-text-paper.pdf https://raw.githubusercontent.com/opendataloader-project/opendataloader-pdf/5396a1de8fd88c57312e5b0d01896bf3d5131f17/samples/pdf/1901.03003.pdf
+19b0ab7b2e0cddc96c1bfaf96fd928547811d1dd2e451d0410b618308fe986f9 speed shift-work-article.pdf https://raw.githubusercontent.com/jsvine/pdfplumber/9478f2d99d63bf118ff953ee0691a105307e1db7/tests/pdfs/issue-316-example.pdf
+b711c300aac9a8c93d84451675554da8829d4b7d3c1ae23cdd16e94523975f06 speed string-theory-paper.pdf https://arxiv.org/pdf/hep-th/9711200v3
+f52f80bd057313c8abec2e854c65c4d96658e72744c836e81d3048d8a5861046 speed warn-report.pdf https://raw.githubusercontent.com/jsvine/pdfplumber/9478f2d99d63bf118ff953ee0691a105307e1db7/tests/pdfs/WARN-Report-for-7-1-2015-to-03-25-2016.pdf
+f0a8fb8a293a192ca896ff4100b7b7113149ca89145ba61da662bd9d9fec3acf example server-energy.pdf https://raw.githubusercontent.com/tabulapdf/tabula-java/2cdf3b4fd3f7e921dca8cc6814cdd9316be40f0f/src/test/resources/technology/tabula/spanning_cells.pdf
+fbae08464f192f532205833215505b78266e86df6283d9b0c439cb06927ce0b9 example inbox/invoice.pdf https://raw.githubusercontent.com/opendataloader-project/opendataloader-pdf/5396a1de8fd88c57312e5b0d01896bf3d5131f17/samples/pdf/pdfua-1-reference-suite-1-1/PDFUA-Ref-2-02_Invoice.pdf
+972b342ff5a87f3bf6e1a4df8a81168e56fb42f61128709f5eb9a5c04945ae3c example inbox/annual-report-scan.pdf https://raw.githubusercontent.com/opendataloader-project/opendataloader-pdf/5396a1de8fd88c57312e5b0d01896bf3d5131f17/samples/pdf/chinese_scan.pdf

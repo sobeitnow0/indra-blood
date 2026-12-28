@@ -1,0 +1,710 @@
+// Code to CID maps (Adobe Tech Note 5014, ISO 32000 §9.7.5) and ToUnicode maps (§9.10.3).
+namespace pdfblood
+
+pub const MAX_FONT_ENTRIES: u64 = 1_200_000
+
+/// Codes `low..high` of `length` bytes map to `cid..`.
+@derive(Copy)
+pub struct CodeRange {
+    length: u8
+    low: u32
+    high: u32
+    cid: u32
+}
+
+/// The ranges of one map: those of a CMap found in the file, or a predefined table read where it
+/// lies in the program, so that any number of fonts costs nothing more.
+pub struct Layer {
+    /// From a file: sorted by length, then first code.
+    ranges: Vec<CodeRange> = []
+    predefined: bool = false
+    /// Predefined: the constant, and for each code length where its records start and how many.
+    chunk: u64 = 0
+    at: [u64; 4] = [0u64, 0, 0, 0]
+    count: [u64; 4] = [0u64, 0, 0, 0]
+}
+
+/// One map and the ones it extends: a child's ranges come before its parent's.
+pub struct CMap {
+    layers: Vec<Layer> = []
+    /// Code space ranges (length, low, high), only for maps embedded in a file.
+    spaces: Vec<CodeRange> = []
+    vertical: bool = false
+    /// After a broken code, the byte that broke it is read again rather than dropped with it.
+    reread: bool = true
+    /// Read `UniJIS-UTF8` as older Adobe data has it, where no code starts with E0.
+    without_e0: bool = false
+    /// From a file, and damaged there.
+    odd: bool = false
+}
+
+priv fn index_u32(at: u64) -> u64 {
+    (cmap_index_byte(at).to_u64() << 24) | (cmap_index_byte(at + 1).to_u64() << 16) | (cmap_index_byte(at + 2).to_u64() << 8) | cmap_index_byte(at + 3).to_u64()
+}
+
+/// The record of a predefined CMap in the index.
+priv fn predefined_record(name: [u8]) -> Option<u64> {
+    let low: u64 = 0
+    let high = index_u32(0)
+    while low < high {
+        let mid = (low + high) / 2
+        let at = index_u32(4 + 4 * mid)
+        let n = cmap_index_byte(at).to_u64()
+        let order: i32 = 0
+        let shared = if n < name.len() { n } else { name.len() }
+        for k in 0..shared {
+            let c = cmap_index_byte(at + 1 + k)
+            if c != name[k] {
+                order = if c < name[k] { -1 } else { 1 }
+                break
+            }
+        }
+        if order == 0 {
+            order = if n < name.len() { -1 } else if n > name.len() { 1 } else { 0 }
+        }
+        if order == 0 {
+            return .Some(at)
+        }
+        if order < 0 {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    .None
+}
+
+pub fn is_predefined_cmap(name: [u8]) -> bool {
+    predefined_record(name) is .Some(_)
+}
+
+/// Appends a predefined CMap and its parents to `map`.
+pub fn load_predefined(name: [u8], mut map: CMap) -> bool {
+    let wanted: Vec<u8> = name.to_vec()
+    for _ in 0..4 {
+        let .Some(at) = predefined_record(wanted.view_of()) else { return false }
+        let n = cmap_index_byte(at).to_u64()
+        let parent_at = at + 1 + n
+        let parent_len = cmap_index_byte(parent_at).to_u64()
+        let parent: Vec<u8> = []
+        for k in 0..parent_len {
+            parent.push(cmap_index_byte(parent_at + 1 + k))
+        }
+        let fields = parent_at + 1 + parent_len
+        let layer = Layer { predefined: true, chunk: cmap_index_byte(fields + 1).to_u64() }
+        // the table: four counts, then 8-byte records
+        let table = index_u32(fields + 2)
+        let next = table + 16
+        for k in 0u64..4 {
+            let count = cmap_blob_word(layer.chunk, table + 4 * k).to_u64()
+            layer.at[k] = next
+            layer.count[k] = count
+            next += 8 * count
+        }
+        map.layers.push(move layer)
+        if parent.len() == 0 {
+            return true
+        }
+        wanted = parent
+    }
+    true
+}
+
+/// The first of the file's ranges (sorted by length then low) that is greater than `(length, code)`.
+priv fn upper_bound(ranges: [CodeRange], length: u8, code: u64) -> u64 {
+    let low: u64 = 0
+    let high = ranges.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let r = ranges[mid]
+        if r.length < length || (r.length == length && r.low.to_u64() <= code) {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+/// The last range of codes of `length` bytes that starts at or before `code`: first code, last
+/// code and first CID.
+priv fn Layer.last_from(l: Layer, length: u8, code: u64) -> Option<(u32, u32, u32)> {
+    if !l.predefined {
+        let i = upper_bound(l.ranges.view_of(), length, code)
+        if i == 0 || l.ranges[i - 1].length != length {
+            return .None
+        }
+        let r = l.ranges[i - 1]
+        return .Some((r.low, r.high, r.cid))
+    }
+    let k = length.to_u64() - 1
+    let low: u64 = 0
+    let high = l.count[k]
+    while low < high {
+        let mid = (low + high) / 2
+        if cmap_blob_word(l.chunk, l.at[k] + 8 * mid).to_u64() <= code {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low == 0 {
+        return .None
+    }
+    let record = l.at[k] + 8 * (low - 1)
+    let first = cmap_blob_word(l.chunk, record)
+    let rest = cmap_blob_word(l.chunk, record + 4)
+    .Some((first, first + (rest >> 16), rest & 0xffff))
+}
+
+/// The CID of a code of `length` bytes.
+pub fn CMap.lookup(m: CMap, length: u8, code: u32) -> Option<u32> {
+    for layer in m.layers {
+        if layer.last_from(length, code.to_u64()) is .Some(r) {
+            if code >= r.0 && code <= r.1 {
+                return .Some(r.2 + (code - r.0))
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `code` of `length` bytes begins a longer code of the map.
+pub fn CMap.is_prefix(m: CMap, length: u8, code: u32) -> bool {
+    for longer in length + 1..5 {
+        let shift = (8 * (longer - length).to_u32()).to_u64()
+        let last = ((code.to_u64() + 1) << shift) - 1
+        for layer in m.layers {
+            if layer.last_from(longer, last) is .Some(r) {
+                if (r.1.to_u64() >> shift) >= code.to_u64() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn in_code_space(spaces: [CodeRange], length: u8, code: u32) -> bool {
+    for r in spaces {
+        if r.length == length {
+            // every byte must lie in its own bounds
+            let inside = true
+            for k in 0..length {
+                let shift = (8 * k.to_u32())
+                let c = (code >> shift) & 255
+                if c < ((r.low >> shift) & 255) || c > ((r.high >> shift) & 255) {
+                    inside = false
+                }
+            }
+            if inside {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether the `length` bytes read so far lie within the bounds a longer code space sets on them.
+priv fn starts_code_space(spaces: [CodeRange], length: u8, code: u32) -> bool {
+    for r in spaces {
+        if r.length > length {
+            let inside = true
+            for k in 0..length {
+                let low_shift = 8 * (length - 1 - k).to_u32()
+                let shift = 8 * (r.length - 1 - k).to_u32()
+                let c = (code >> low_shift) & 255
+                if c < ((r.low >> shift) & 255) || c > ((r.high >> shift) & 255) {
+                    inside = false
+                }
+            }
+            if inside {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The next code from `at`: `(cid, end)`, with no CID for bytes that are dropped.
+///
+/// A byte that cannot continue the code begun is not dropped with it: reading starts again there.
+pub fn CMap.next(m: CMap, d: [u8], at: u64) -> (Option<u32>, u64) {
+    let code: u32 = 0
+    loop (i: u64 = at, length: u8 = 0) {
+        if i >= d.len() || length >= 4 {
+            return (.None, i)
+        }
+        if length == 0 && m.without_e0 && d[i] == 0xe0 {
+            return (.None, i + 1)
+        }
+        code = (code << 8) | d[i].to_u32()
+        let n = length + 1
+        let goes_on = if m.spaces.len() > 0 {
+            if in_code_space(m.spaces.view_of(), n, code) {
+                return (.Some(m.lookup(n, code) ?? 0), i + 1)
+            }
+            starts_code_space(m.spaces.view_of(), n, code)
+        } else {
+            if m.lookup(n, code) is .Some(cid) {
+                return (.Some(cid), i + 1)
+            }
+            m.is_prefix(n, code)
+        }
+        if !goes_on {
+            // a first byte that starts nothing is dropped; a later one is read again
+            return (.None, if length == 0 || !m.reread { i + 1 } else { i })
+        }
+        continue(i + 1, n)
+    }
+}
+
+// ---- CMap programs found in files ----
+
+const TOKEN_END: u8 = 0
+const TOKEN_HEX: u8 = 1
+const TOKEN_NUMBER: u8 = 2
+const TOKEN_NAME: u8 = 3
+const TOKEN_OPEN: u8 = 4
+const TOKEN_CLOSE: u8 = 5
+const TOKEN_KEYWORD: u8 = 6
+const TOKEN_OTHER: u8 = 7
+
+/// Reads PostScript-like tokens; the bytes of the last one are in `text`.
+priv struct Scanner {
+    pos: u64 = 0
+    text: Vec<u8> = []
+    number: i64 = 0
+    /// Something in a section is not what a writer puts there: an entry may be lost.
+    odd: bool = false
+}
+
+/// Compares the entries a section announces with those it had, once it ends.
+priv fn Scanner.count(mut s: Scanner, announced: i64, had: i64) {
+    if announced != had {
+        s.odd = true
+    }
+}
+
+priv fn Scanner.next(mut s: Scanner, d: [u8]) -> u8 {
+    s.pos = skip_space(d, s.pos)
+    if s.pos >= d.len() {
+        return TOKEN_END
+    }
+    s.text.clear()
+    let c = d[s.pos]
+    if c == '<' {
+        if at(d, s.pos + 1) == '<' {
+            s.pos += 2
+            return TOKEN_OTHER
+        }
+        let end = read_hex(d, s.pos + 1, true, mut s.text)
+        s.pos = end.end
+        if end.odd || !end.closed {
+            s.odd = true
+        }
+        return TOKEN_HEX
+    }
+    if c == '(' {
+        let end = read_literal(d, s.pos + 1, StringRules { keep_escaped: true, normalise_eol: false }, mut s.text)
+        s.pos = end.end
+        return TOKEN_HEX
+    }
+    if c == '[' {
+        s.pos += 1
+        return TOKEN_OPEN
+    }
+    if c == ']' {
+        s.pos += 1
+        return TOKEN_CLOSE
+    }
+    if c == '/' {
+        s.pos = read_name(d, s.pos + 1, mut s.text)
+        return TOKEN_NAME
+    }
+    if is_digit(c) || c == '+' || c == '-' || c == '.' {
+        let n = read_number(d, s.pos)
+        s.pos = n.end
+        if !n.ok {
+            return TOKEN_OTHER
+        }
+        s.number = if n.real { n.value.to_i64() } else { n.int }
+        return TOKEN_NUMBER
+    }
+    if is_letter(c) {
+        let end = keyword_end(d, s.pos)
+        for i in s.pos..end {
+            s.text.push(d[i])
+        }
+        s.pos = end
+        return TOKEN_KEYWORD
+    }
+    s.pos += 1
+    TOKEN_OTHER
+}
+
+priv fn code_of(bytes: [u8]) -> u32 {
+    let v: u32 = 0
+    for b in bytes {
+        v = (v << 8) | b.to_u32()
+    }
+    v
+}
+
+@derive(Copy)
+pub struct UnicodeEntry {
+    code: u32
+    order: u32
+    at: u32
+    len: u32
+}
+
+/// Text for codes, collected from a ToUnicode CMap: each code maps to a piece of `pool`. Entries
+/// are gathered in file order, then sorted by `finish`.
+pub struct UnicodeMap {
+    entries: Vec<UnicodeEntry> = []
+    pool: Vec<u8> = []
+    /// The most bytes the map may hold.
+    room: u64 = 0
+    /// Set when a limit cut the map short.
+    cut: bool = false
+    /// A destination of one byte is the character of that number, and the ends of a range may differ in length.
+    one_byte: bool = false
+    /// Set when what the file has is damaged.
+    odd: bool = false
+}
+
+pub fn UnicodeMap.new() -> UnicodeMap {
+    UnicodeMap {}
+}
+
+/// Sorts the entries and keeps the last definition of each code; a later no-break space does not
+/// replace a space.
+pub fn UnicodeMap.finish(mut m: UnicodeMap) {
+    m.entries.sort_by { a, b => if a.code != b.code { a.code.cmp(b.code) } else { a.order.cmp(b.order) } }
+    let kept: u64 = 0
+    for i in 0..m.entries.len() {
+        let e = m.entries[i]
+        if kept > 0 && m.entries[kept - 1].code == e.code {
+            let old = m.entries[kept - 1]
+            let no_break = e.len == 2 && m.pool[e.at.to_u64()] == 0xc2 && m.pool[e.at.to_u64() + 1] == 0xa0
+            if no_break && old.len == 1 && m.pool[old.at.to_u64()] == 32 {
+                continue
+            }
+            m.entries[kept - 1] = e
+        } else {
+            m.entries[kept] = e
+            kept += 1
+        }
+    }
+    m.entries.truncate(kept)
+}
+
+/// The piece of `pool` for `code`, as (offset, length).
+pub fn UnicodeMap.find(m: UnicodeMap, code: u32) -> Option<(u64, u64)> {
+    let low: u64 = 0
+    let high = m.entries.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let e = m.entries[mid]
+        if e.code == code {
+            return .Some((e.at.to_u64(), e.len.to_u64()))
+        }
+        if e.code < code {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    .None
+}
+
+priv fn UnicodeMap.set(mut m: UnicodeMap, code: u32, text: [u8]) {
+    if m.entries.len() >= MAX_FONT_ENTRIES || m.pool.len() + 16 * m.entries.len() > m.room {
+        m.cut = true
+        return
+    }
+    let n = if text.len() > 0xffff { 0xffff } else { text.len() }
+    let at = m.pool.len()
+    for i in 0..n {
+        m.pool.push(text[i])
+    }
+    m.entries.push(UnicodeEntry { code, order: m.entries.len().to_u32(), at: at.to_u32(), len: n.to_u32() })
+}
+
+/// UTF-16BE to UTF-8: surrogate pairs are joined; unpaired surrogates and an odd byte are dropped.
+pub fn utf16be_text(bytes: [u8], mut out: Vec<u8>) {
+    let n = bytes.len() / 2
+    let high: u32 = 0
+    for k in 0..n {
+        let unit = (bytes[2 * k].to_u32() << 8) | bytes[2 * k + 1].to_u32()
+        if unit >= 0xd800 && unit <= 0xdbff {
+            high = unit
+            continue
+        }
+        if unit >= 0xdc00 && unit <= 0xdfff {
+            if high != 0 {
+                push_utf8(mut out, 0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00))
+            }
+        } else {
+            push_utf8(mut out, unit)
+        }
+        high = 0
+    }
+}
+
+/// Reads `bfchar`, `bfrange`, `cidchar` and `cidrange` sections.
+pub fn UnicodeMap.parse(mut m: UnicodeMap, d: [u8]) {
+    let s = Scanner {}
+    let section: u8 = 0
+    let strings: Vec<Vec<u8>> = []
+    let text: Vec<u8> = []
+    let any = false
+    let announced: i64 = 0
+    let had: i64 = 0
+    while !m.cut {
+        let token = s.next(d)
+        if token == TOKEN_END {
+            if section != 0 {
+                // the end of the data, or of a string that swallowed it, inside a section
+                s.odd = true
+            }
+            break
+        }
+        if token == TOKEN_KEYWORD {
+            if section != 0 {
+                s.count(announced, had)
+            }
+            let word: [u8] = s.text.view_of()
+            if section == 0 && (same_bytes(word, "endbfchar") || same_bytes(word, "endbfrange") || same_bytes(word, "endcidchar") || same_bytes(word, "endcidrange")) {
+                // the beginning of this section is lost
+                s.odd = true
+            }
+            announced = s.number
+            had = 0
+            section = if same_bytes(word, "beginbfchar") {
+                1
+            } else if same_bytes(word, "beginbfrange") {
+                2
+            } else if same_bytes(word, "begincidchar") {
+                3
+            } else if same_bytes(word, "begincidrange") {
+                4
+            } else {
+                0
+            }
+            if section != 0 || same_bytes(word, "begincmap") {
+                any = true
+            }
+            strings.clear()
+            continue
+        }
+        if section == 1 {
+            if token == TOKEN_HEX {
+                strings.push(s.text.view_of().to_vec())
+            }
+            if strings.len() == 2 {
+                text.clear()
+                m.destination(strings[1].view_of(), mut text)
+                m.set(code_of(strings[0].view_of()), text.view_of())
+                had += 1
+                strings.clear()
+            }
+        } else if section == 2 {
+            if token == TOKEN_HEX {
+                strings.push(s.text.view_of().to_vec())
+                if strings.len() == 3 {
+                    // for pdfplumber a range whose ends differ in length says nothing; as numbers they do, unless the last is
+                    // too large for the length of the first, which holds one to four bytes
+                    let low = code_of(strings[0].view_of())
+                    let high = code_of(strings[1].view_of())
+                    let size = strings[0].len()
+                    if size == strings[1].len() || (m.one_byte && size > 0 && size < 4 && high.to_u64() < 1u64 << (8 * size).to_u32()) {
+                        m.set_range(low, high, strings[2].view_of())
+                    }
+                    had += 1
+                    strings.clear()
+                }
+            } else if token == TOKEN_OPEN && strings.len() == 2 {
+                let code = code_of(strings[0].view_of()).to_u64()
+                let high = code_of(strings[1].view_of()).to_u64()
+                while true {
+                    let t = s.next(d)
+                    if t == TOKEN_END || t == TOKEN_CLOSE {
+                        break
+                    }
+                    if t != TOKEN_HEX && t != TOKEN_NAME && t != TOKEN_NUMBER {
+                        s.odd = true
+                    }
+                    if code > high || m.cut {
+                        continue
+                    }
+                    text.clear()
+                    if t == TOKEN_HEX {
+                        m.destination(s.text.view_of(), mut text)
+                    } else if t == TOKEN_NAME {
+                        let _ = glyph_text(s.text.view_of(), false, mut text)
+                    } else if t == TOKEN_NUMBER && s.number >= 0 && s.number <= 0x10ffff {
+                        push_utf8(mut text, s.number.to_u64().to_u32())
+                    }
+                    m.set(code.to_u32(), text.view_of())
+                    code += 1
+                }
+                if code <= high {
+                    // fewer texts than codes
+                    s.odd = true
+                }
+                had += 1
+                strings.clear()
+            }
+        } else if section == 3 || section == 4 {
+            let codes = if section == 3 { 1 } else { 2 }
+            if token == TOKEN_HEX && strings.len() < codes {
+                strings.push(s.text.view_of().to_vec())
+            } else if token == TOKEN_NUMBER && strings.len() == codes {
+                let low = code_of(strings[0].view_of()).to_u64()
+                let high = code_of(strings[codes - 1].view_of()).to_u64()
+                if s.number >= 0 && s.number <= 0x10ffff && high >= low {
+                    let value = s.number.to_u64()
+                    loop (code: u64 = low) {
+                        if code > high || m.cut || value + (code - low) > 0x10ffff {
+                            break
+                        }
+                        text.clear()
+                        push_utf8(mut text, (value + (code - low)).to_u32())
+                        m.set(code.to_u32(), text.view_of())
+                        continue(code + 1)
+                    }
+                }
+                had += 1
+                strings.clear()
+            }
+        }
+    }
+    // an empty map is still a map; data that opens none is something else, such as a stream that lost its filter
+    m.odd = s.odd || (d.len() > 0 && !any)
+}
+
+/// The text a destination stands for. Some scanners write characters below 256 in one byte.
+priv fn UnicodeMap.destination(m: UnicodeMap, bytes: [u8], mut text: Vec<u8>) {
+    if m.one_byte && bytes.len() == 1 {
+        if bytes[0] != 0 {
+            push_utf8(mut text, bytes[0].to_u32())
+        }
+        return
+    }
+    utf16be_text(bytes, mut text)
+}
+
+/// A `bfrange` with one destination string: its last four bytes count up.
+priv fn UnicodeMap.set_range(mut m: UnicodeMap, low: u32, high: u32, first: [u8]) {
+    if high < low {
+        return
+    }
+    let n = first.len()
+    let k = if n > 4 { 4 } else { n }
+    let base: u64 = 0
+    for i in n - k..n {
+        base = (base << 8) | first[i].to_u64()
+    }
+    let bytes: Vec<u8> = first.to_vec()
+    let text: Vec<u8> = []
+    loop (code: u64 = low.to_u64()) {
+        if code > high.to_u64() || m.cut {
+            break
+        }
+        let value = base + (code - low.to_u64())
+        for j in 0..k {
+            bytes[n - 1 - j] = ((value >> (8 * j)) & 255).to_u8()
+        }
+        text.clear()
+        if n == 1 && m.one_byte && value > 255 {
+            break
+        }
+        m.destination(bytes.view_of(), mut text)
+        m.set(code.to_u32(), text.view_of())
+        continue(code + 1)
+    }
+}
+
+/// Parses a CMap embedded in a file: code space, CID ranges, `usecmap` and the writing mode.
+pub fn parse_embedded_cmap(d: [u8], mut map: CMap) {
+    let s = Scanner {}
+    let section: u8 = 0
+    let strings: Vec<Vec<u8>> = []
+    let ranges: Vec<CodeRange> = []
+    let announced: i64 = 0
+    let had: i64 = 0
+    let last_name: Vec<u8> = []
+    let parent: Vec<u8> = []
+    let in_wmode = false
+    while ranges.len() < MAX_FONT_ENTRIES {
+        let token = s.next(d)
+        if token == TOKEN_END {
+            if section != 0 {
+                // the end of the data, or of a string that swallowed it, inside a section
+                s.odd = true
+            }
+            break
+        }
+        if token == TOKEN_KEYWORD {
+            if section != 0 {
+                s.count(announced, had)
+            }
+            announced = s.number
+            had = 0
+            let word: [u8] = s.text.view_of()
+            if same_bytes(word, "usecmap") {
+                parent = last_name.clone()
+            }
+            section = if same_bytes(word, "begincodespacerange") {
+                1
+            } else if same_bytes(word, "begincidchar") {
+                3
+            } else if same_bytes(word, "begincidrange") {
+                4
+            } else {
+                0
+            }
+            strings.clear()
+            continue
+        }
+        if section == 0 {
+            if token == TOKEN_NAME {
+                last_name = s.text.view_of().to_vec()
+                in_wmode = same_bytes(s.text.view_of(), "WMode")
+            } else if token == TOKEN_NUMBER && in_wmode {
+                map.vertical = s.number == 1
+                in_wmode = false
+            }
+            continue
+        }
+        let codes = if section == 3 { 1 } else { 2 }
+        if token == TOKEN_HEX && strings.len() < codes {
+            strings.push(s.text.view_of().to_vec())
+            if section == 1 && strings.len() == 2 {
+                let n = strings[0].len()
+                if n >= 1 && n <= 4 && map.spaces.len() < 4096 {
+                    map.spaces.push(CodeRange { length: n.to_u8(), low: code_of(strings[0].view_of()), high: code_of(strings[1].view_of()), cid: 0 })
+                }
+                had += 1
+                strings.clear()
+            }
+        } else if token == TOKEN_NUMBER && section != 1 && strings.len() == codes {
+            let n = strings[0].len()
+            let low = code_of(strings[0].view_of())
+            let high = code_of(strings[codes - 1].view_of())
+            if n >= 1 && n <= 4 && high >= low && s.number >= 0 && s.number <= 0xffffff {
+                ranges.push(CodeRange { length: n.to_u8(), low, high, cid: s.number.to_u64().to_u32() })
+            }
+            had += 1
+            strings.clear()
+        }
+    }
+    ranges.sort_by { a, b => if a.length != b.length { a.length.cmp(b.length) } else { a.low.cmp(b.low) } }
+    map.odd = s.odd
+    map.layers.push(Layer { ranges })
+    if parent.len() > 0 {
+        let _ = load_predefined(parent.view_of(), mut map)
+    }
+}

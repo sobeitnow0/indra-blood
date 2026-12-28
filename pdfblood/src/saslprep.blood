@@ -1,0 +1,201 @@
+// SASLprep (RFC 4013) mapping and NFKC normalisation, for revision 5 and 6 passwords. The caller
+// also tries the raw bytes, so prohibited characters need no check here.
+namespace pdfblood
+
+priv fn table_u32(at: u64) -> u64 {
+    (nfkc_byte(at).to_u64() << 24) | (nfkc_byte(at + 1).to_u64() << 16) | (nfkc_byte(at + 2).to_u64() << 8) | nfkc_byte(at + 3).to_u64()
+}
+
+/// Binary search over `count` records of `width` bytes from `from`, keyed by a u32.
+priv fn find_record(from: u64, count: u64, width: u64, key: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let mid = (low + high) / 2
+        let at = from + mid * width
+        let k = table_u32(at)
+        if k == key {
+            return .Some(at)
+        }
+        if k < key {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Layout {
+    decompositions: u64
+    records: u64
+    classes: u64
+    class_count: u64
+    compose: u64
+    compose_count: u64
+}
+
+priv fn layout() -> Layout {
+    let decompositions = table_u32(0)
+    let after = 4 + 8 * decompositions
+    let record_bytes = table_u32(after)
+    let records = after + 4
+    let classes_at = records + record_bytes
+    let class_count = table_u32(classes_at)
+    let compose_at = classes_at + 4 + 5 * class_count
+    Layout {
+        decompositions,
+        records,
+        classes: classes_at + 4,
+        class_count,
+        compose: compose_at + 4,
+        compose_count: table_u32(compose_at),
+    }
+}
+
+priv fn combining_class(l: Layout, c: u32) -> u8 {
+    match find_record(l.classes, l.class_count, 5, c.to_u64()) {
+        .Some(at) => nfkc_byte(at + 4)
+        .None => 0
+    }
+}
+
+priv fn decompose(l: Layout, c: u32, depth: u64, mut out: Vec<u32>) {
+    // Hangul syllables decompose by arithmetic.
+    if c >= 0xac00 && c <= 0xd7a3 {
+        let s = c - 0xac00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + (s % 588) / 28)
+        if s % 28 != 0 {
+            out.push(0x11a7 + s % 28)
+        }
+        return
+    }
+    if depth < 8 && out.len() < 1024 {
+        if find_record(4, l.decompositions, 8, c.to_u64()) is .Some(at) {
+            let record = l.records + table_u32(at + 4)
+            let n = nfkc_byte(record).to_u64()
+            for k in 0..n {
+                let p = record + 1 + 3 * k
+                let part = (nfkc_byte(p).to_u32() << 16) | (nfkc_byte(p + 1).to_u32() << 8) | nfkc_byte(p + 2).to_u32()
+                decompose(l, part, depth + 1, mut out)
+            }
+            return
+        }
+    }
+    out.push(c)
+}
+
+priv fn compose_pair(l: Layout, a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175 {
+        return .Some(0xac00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28)
+    }
+    if a >= 0xac00 && a <= 0xd7a3 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b <= 0x11c2 {
+        return .Some(a + b - 0x11a7)
+    }
+    let low: u64 = 0
+    let high = l.compose_count
+    while low < high {
+        let mid = (low + high) / 2
+        let at = l.compose + mid * 12
+        let first = table_u32(at)
+        let second = table_u32(at + 4)
+        if first == a.to_u64() && second == b.to_u64() {
+            return .Some(table_u32(at + 8).to_u32())
+        }
+        if first < a.to_u64() || (first == a.to_u64() && second < b.to_u64()) {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    .None
+}
+
+pub fn nfkc(input: [u32]) -> Vec<u32> {
+    let l = layout()
+    let parts: Vec<u32> = []
+    for c in input {
+        decompose(l, c, 0, mut parts)
+    }
+    // canonical ordering
+    for i in 1..parts.len() {
+        let j = i
+        while j > 0 {
+            let a = combining_class(l, parts[j - 1])
+            let b = combining_class(l, parts[j])
+            if b == 0 || a <= b {
+                break
+            }
+            let t = parts[j]
+            parts[j] = parts[j - 1]
+            parts[j - 1] = t
+            j -= 1
+        }
+    }
+    let out: Vec<u32> = []
+    let starter: Option<u64> = .None
+    let last_class: u8 = 0
+    for c in parts {
+        let class = combining_class(l, c)
+        if starter is .Some(s) {
+            let adjacent = s + 1 == out.len()
+            if adjacent || (last_class != 0 && last_class < class) {
+                if compose_pair(l, out[s], c) is .Some(composite) {
+                    out[s] = composite
+                    continue
+                }
+            }
+        }
+        if class == 0 {
+            starter = .Some(out.len())
+        }
+        last_class = class
+        out.push(c)
+    }
+    out
+}
+
+/// The SASLprep form of a UTF-8 password, or `None` when it is not UTF-8.
+pub fn saslprep(password: [u8]) -> Option<Vec<u8>> {
+    let .Ok(text) = try std.text.from_utf8_slice(password) else { return .None }
+    let mapped: Vec<u32> = []
+    for c in text.chars() {
+        let c: u32 = c
+        if c == 0x00a0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200b) || c == 0x202f || c == 0x205f || c == 0x3000 {
+            mapped.push(32)
+        } else if c == 0x00ad || c == 0x034f || c == 0x1806 || (c >= 0x180b && c <= 0x180d) || c == 0x200c || c == 0x200d || c == 0x2060 || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff {
+            // mapped to nothing
+        } else {
+            mapped.push(c)
+        }
+    }
+    let out: Vec<u8> = []
+    for c in nfkc(mapped.view_of()) {
+        push_utf8(mut out, c)
+    }
+    .Some(out)
+}
+
+/// Appends the UTF-8 form of a scalar value; surrogates and values past U+10FFFF are dropped.
+pub fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        if c >= 0xd800 && c <= 0xdfff {
+            return
+        }
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c <= 0x10ffff {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}

@@ -1,0 +1,251 @@
+// RC4 and AES (FIPS 197) with CBC, for opening the user's own encrypted files. MD5 and SHA-2 come
+// from the standard library. Unaudited, and not constant time.
+namespace pdfblood
+
+pub fn rc4(key: [u8], input: [u8], mut out: Vec<u8>) {
+    if key.len() == 0 {
+        out.append_copy(input.to_vec())
+        return
+    }
+    let s: [u8; 256] = [0u8; 256]
+    for i in 0u64..256 {
+        s[i] = i.to_u8()
+    }
+    let j: u64 = 0
+    for i in 0u64..256 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    for c in input {
+        a = (a + 1) & 255
+        b = (b + s[a].to_u64()) & 255
+        let t = s[a]
+        s[a] = s[b]
+        s[b] = t
+        out.push(c ^ s[(s[a].to_u64() + s[b].to_u64()) & 255])
+    }
+}
+
+priv fn xtime(a: u32) -> u32 {
+    let d = a << 1
+    (if d & 0x100 != 0 { d ^ 0x11b } else { d }) & 0xff
+}
+
+priv fn gf_mul(a: u32, b: u32) -> u32 {
+    let result: u32 = 0
+    let x = a
+    let y = b
+    while y != 0 {
+        if y & 1 != 0 {
+            result ^= x
+        }
+        x = xtime(x)
+        y >>= 1
+    }
+    result
+}
+
+/// The substitution boxes and the round tables, built once per document.
+pub struct AesTables {
+    sbox: Vec<u8>
+    inverse: Vec<u8>
+    encrypt: Vec<u32>
+    decrypt: Vec<u32>
+}
+
+priv fn rotate8(v: u32, n: u32) -> u32 {
+    ((v << n) | (v >> (8 - n))) & 0xff
+}
+
+pub fn AesTables.new() -> AesTables {
+    let sbox: Vec<u8> = Vec.filled(256, 0u8)
+    let inverse: Vec<u8> = Vec.filled(256, 0u8)
+    // Powers of 3 walk every non-zero element; `q` walks the inverses.
+    let p: u32 = 1
+    let q: u32 = 1
+    for _ in 0..255 {
+        p = p ^ xtime(p)
+        q = gf_mul(q, 0xf6)
+        let x = q ^ rotate8(q, 1) ^ rotate8(q, 2) ^ rotate8(q, 3) ^ rotate8(q, 4) ^ 0x63
+        sbox[p.to_u64()] = x.to_u8()
+    }
+    sbox[0] = 0x63
+    for i in 0u64..256 {
+        inverse[sbox[i].to_u64()] = i.to_u8()
+    }
+    let encrypt: Vec<u32> = Vec.filled(1024, 0u32)
+    let decrypt: Vec<u32> = Vec.filled(1024, 0u32)
+    for i in 0u64..256 {
+        let s = sbox[i].to_u32()
+        let e = (gf_mul(s, 2) << 24) | (s << 16) | (s << 8) | gf_mul(s, 3)
+        let r = inverse[i].to_u32()
+        let d = (gf_mul(r, 14) << 24) | (gf_mul(r, 9) << 16) | (gf_mul(r, 13) << 8) | gf_mul(r, 11)
+        for t in 0u64..4 {
+            let shift = (8 * t).to_u32()
+            encrypt[256 * t + i] = if t == 0 { e } else { (e >> shift) | (e << (32 - shift)) }
+            decrypt[256 * t + i] = if t == 0 { d } else { (d >> shift) | (d << (32 - shift)) }
+        }
+    }
+    AesTables { sbox, inverse, encrypt, decrypt }
+}
+
+/// An expanded key: `rounds` is 10, 12 or 14.
+pub struct AesKey {
+    words: Vec<u32>
+    rounds: u64
+}
+
+priv fn sub_word(t: AesTables, w: u32) -> u32 {
+    (t.sbox[(w >> 24).to_u64()].to_u32() << 24) | (t.sbox[((w >> 16) & 255).to_u64()].to_u32() << 16) | (t.sbox[((w >> 8) & 255).to_u64()].to_u32() << 8) | t.sbox[(w & 255).to_u64()].to_u32()
+}
+
+priv fn load_word(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+/// Expands a 16, 24 or 32 byte key for encryption.
+pub fn AesKey.encryption(t: AesTables, key: [u8]) -> AesKey {
+    let nk = key.len() / 4
+    let rounds = nk + 6
+    let words: Vec<u32> = Vec.with_capacity(4 * (rounds + 1))
+    for i in 0..nk {
+        words.push(load_word(key, 4 * i))
+    }
+    let rcon: u32 = 1
+    for i in nk..4 * (rounds + 1) {
+        let w = words[i - 1]
+        if i % nk == 0 {
+            w = sub_word(t, (w << 8) | (w >> 24)) ^ (rcon << 24)
+            rcon = xtime(rcon)
+        } else if nk > 6 && i % nk == 4 {
+            w = sub_word(t, w)
+        }
+        words.push(words[i - nk] ^ w)
+    }
+    AesKey { words, rounds }
+}
+
+/// The key schedule of the equivalent inverse cipher.
+pub fn AesKey.decryption(t: AesTables, key: [u8]) -> AesKey {
+    let enc = AesKey.encryption(t, key)
+    let words: Vec<u32> = Vec.with_capacity(enc.words.len())
+    for r in 0..enc.rounds + 1 {
+        for c in 0u64..4 {
+            let w = enc.words[4 * (enc.rounds - r) + c]
+            if r == 0 || r == enc.rounds {
+                words.push(w)
+            } else {
+                let x = sub_word(t, w)
+                words.push(t.decrypt[(x >> 24).to_u64()] ^ t.decrypt[256 + ((x >> 16) & 255).to_u64()] ^ t.decrypt[512 + ((x >> 8) & 255).to_u64()] ^ t.decrypt[768 + (x & 255).to_u64()])
+            }
+        }
+    }
+    AesKey { words, rounds: enc.rounds }
+}
+
+priv fn encrypt_block(t: AesTables, k: AesKey, input: [u8], at: u64, mut chain: [u32; 4]) {
+    let s0 = load_word(input, at) ^ chain[0] ^ k.words[0]
+    let s1 = load_word(input, at + 4) ^ chain[1] ^ k.words[1]
+    let s2 = load_word(input, at + 8) ^ chain[2] ^ k.words[2]
+    let s3 = load_word(input, at + 12) ^ chain[3] ^ k.words[3]
+    for r in 1..k.rounds {
+        let n0 = t.encrypt[(s0 >> 24).to_u64()] ^ t.encrypt[256 + ((s1 >> 16) & 255).to_u64()] ^ t.encrypt[512 + ((s2 >> 8) & 255).to_u64()] ^ t.encrypt[768 + (s3 & 255).to_u64()] ^ k.words[4 * r]
+        let n1 = t.encrypt[(s1 >> 24).to_u64()] ^ t.encrypt[256 + ((s2 >> 16) & 255).to_u64()] ^ t.encrypt[512 + ((s3 >> 8) & 255).to_u64()] ^ t.encrypt[768 + (s0 & 255).to_u64()] ^ k.words[4 * r + 1]
+        let n2 = t.encrypt[(s2 >> 24).to_u64()] ^ t.encrypt[256 + ((s3 >> 16) & 255).to_u64()] ^ t.encrypt[512 + ((s0 >> 8) & 255).to_u64()] ^ t.encrypt[768 + (s1 & 255).to_u64()] ^ k.words[4 * r + 2]
+        let n3 = t.encrypt[(s3 >> 24).to_u64()] ^ t.encrypt[256 + ((s0 >> 16) & 255).to_u64()] ^ t.encrypt[512 + ((s1 >> 8) & 255).to_u64()] ^ t.encrypt[768 + (s2 & 255).to_u64()] ^ k.words[4 * r + 3]
+        s0 = n0
+        s1 = n1
+        s2 = n2
+        s3 = n3
+    }
+    let last = 4 * k.rounds
+    chain[0] = sub_word(t, (s0 & 0xff000000) | (s1 & 0x00ff0000) | (s2 & 0x0000ff00) | (s3 & 0xff)) ^ k.words[last]
+    chain[1] = sub_word(t, (s1 & 0xff000000) | (s2 & 0x00ff0000) | (s3 & 0x0000ff00) | (s0 & 0xff)) ^ k.words[last + 1]
+    chain[2] = sub_word(t, (s2 & 0xff000000) | (s3 & 0x00ff0000) | (s0 & 0x0000ff00) | (s1 & 0xff)) ^ k.words[last + 2]
+    chain[3] = sub_word(t, (s3 & 0xff000000) | (s0 & 0x00ff0000) | (s1 & 0x0000ff00) | (s2 & 0xff)) ^ k.words[last + 3]
+}
+
+priv fn inverse_sub(t: AesTables, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (t.inverse[(a >> 24).to_u64()].to_u32() << 24) | (t.inverse[((b >> 16) & 255).to_u64()].to_u32() << 16) | (t.inverse[((c >> 8) & 255).to_u64()].to_u32() << 8) | t.inverse[(d & 255).to_u64()].to_u32()
+}
+
+priv fn push_word(mut out: Vec<u8>, w: u32) {
+    out.push((w >> 24).to_u8())
+    out.push(((w >> 16) & 255).to_u8())
+    out.push(((w >> 8) & 255).to_u8())
+    out.push((w & 255).to_u8())
+}
+
+priv fn decrypt_block(t: AesTables, k: AesKey, input: [u8], at: u64, chain: [u32; 4], mut out: Vec<u8>) {
+    let s0 = load_word(input, at) ^ k.words[0]
+    let s1 = load_word(input, at + 4) ^ k.words[1]
+    let s2 = load_word(input, at + 8) ^ k.words[2]
+    let s3 = load_word(input, at + 12) ^ k.words[3]
+    for r in 1..k.rounds {
+        let n0 = t.decrypt[(s0 >> 24).to_u64()] ^ t.decrypt[256 + ((s3 >> 16) & 255).to_u64()] ^ t.decrypt[512 + ((s2 >> 8) & 255).to_u64()] ^ t.decrypt[768 + (s1 & 255).to_u64()] ^ k.words[4 * r]
+        let n1 = t.decrypt[(s1 >> 24).to_u64()] ^ t.decrypt[256 + ((s0 >> 16) & 255).to_u64()] ^ t.decrypt[512 + ((s3 >> 8) & 255).to_u64()] ^ t.decrypt[768 + (s2 & 255).to_u64()] ^ k.words[4 * r + 1]
+        let n2 = t.decrypt[(s2 >> 24).to_u64()] ^ t.decrypt[256 + ((s1 >> 16) & 255).to_u64()] ^ t.decrypt[512 + ((s0 >> 8) & 255).to_u64()] ^ t.decrypt[768 + (s3 & 255).to_u64()] ^ k.words[4 * r + 2]
+        let n3 = t.decrypt[(s3 >> 24).to_u64()] ^ t.decrypt[256 + ((s2 >> 16) & 255).to_u64()] ^ t.decrypt[512 + ((s1 >> 8) & 255).to_u64()] ^ t.decrypt[768 + (s0 & 255).to_u64()] ^ k.words[4 * r + 3]
+        s0 = n0
+        s1 = n1
+        s2 = n2
+        s3 = n3
+    }
+    let last = 4 * k.rounds
+    push_word(mut out, inverse_sub(t, s0, s3, s2, s1) ^ k.words[last] ^ chain[0])
+    push_word(mut out, inverse_sub(t, s1, s0, s3, s2) ^ k.words[last + 1] ^ chain[1])
+    push_word(mut out, inverse_sub(t, s2, s1, s0, s3) ^ k.words[last + 2] ^ chain[2])
+    push_word(mut out, inverse_sub(t, s3, s2, s1, s0) ^ k.words[last + 3] ^ chain[3])
+}
+
+/// CBC encryption of whole blocks; a trailing partial block is ignored.
+pub fn aes_cbc_encrypt(t: AesTables, key: [u8], iv: [u8], input: [u8], mut out: Vec<u8>) {
+    let k = AesKey.encryption(t, key)
+    let chain: [u32; 4] = [load_word(iv, 0), load_word(iv, 4), load_word(iv, 8), load_word(iv, 12)]
+    loop (at: u64 = 0) {
+        if at + 16 > input.len() {
+            break
+        }
+        encrypt_block(t, k, input, at, mut chain)
+        for c in 0u64..4 {
+            push_word(mut out, chain[c])
+        }
+        continue(at + 16)
+    }
+}
+
+/// CBC decryption of whole blocks; a trailing partial block is ignored.
+pub fn aes_cbc_decrypt(t: AesTables, key: [u8], iv: [u8], input: [u8], mut out: Vec<u8>) {
+    let k = AesKey.decryption(t, key)
+    let chain: [u32; 4] = [load_word(iv, 0), load_word(iv, 4), load_word(iv, 8), load_word(iv, 12)]
+    loop (at: u64 = 0) {
+        if at + 16 > input.len() {
+            break
+        }
+        decrypt_block(t, k, input, at, chain, mut out)
+        chain = [load_word(input, at), load_word(input, at + 4), load_word(input, at + 8), load_word(input, at + 12)]
+        continue(at + 16)
+    }
+}
+
+/// A PDF AES string or stream: the first block is the IV, and the padding is removed when it is
+/// well formed.
+pub fn aes_pdf_decrypt(t: AesTables, key: [u8], data: [u8], mut out: Vec<u8>) {
+    if data.len() < 16 {
+        return
+    }
+    let start = out.len()
+    aes_cbc_decrypt(t, key, data[0..16], data[16..], mut out)
+    let n = out.len() - start
+    if n == 0 {
+        return
+    }
+    let pad = out[out.len() - 1].to_u64()
+    if pad >= 1 && pad <= 16 && pad <= n {
+        out.truncate(out.len() - pad)
+    }
+}

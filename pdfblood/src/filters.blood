@@ -1,0 +1,498 @@
+// Stream filters (ISO 32000 §7.4): Flate, LZW, ASCII85, ASCIIHex, RunLength and the predictors.
+// Image codecs are left encoded: nothing here needs image data.
+namespace pdfblood
+
+pub const MAX_STREAM: u64 = 67_108_864
+pub const MAX_FILTERS: u64 = 8
+
+/// What went wrong while decoding, as bits.
+pub const DECODE_DAMAGED: u32 = 1
+pub const DECODE_UNSUPPORTED: u32 = 2
+pub const DECODE_LIMIT: u32 = 4
+/// Not a fault: the data carried a checksum and it is right, so these are the bytes that were written.
+pub const DECODE_CHECKED: u32 = 8
+
+/// One step of a filter chain with its parameters.
+@derive(Copy)
+pub struct FilterStep {
+    filter: u8
+    predictor: i64
+    colors: i64
+    bits: i64
+    columns: i64
+    early_change: i64
+}
+
+pub const FILTER_FLATE: u8 = 1
+pub const FILTER_LZW: u8 = 2
+pub const FILTER_ASCII85: u8 = 3
+pub const FILTER_ASCIIHEX: u8 = 4
+pub const FILTER_RUNLENGTH: u8 = 5
+pub const FILTER_IMAGE: u8 = 6
+pub const FILTER_IDENTITY: u8 = 7
+pub const FILTER_UNKNOWN: u8 = 8
+
+pub fn filter_code(name: [u8]) -> u8 {
+    if same_bytes(name, "FlateDecode") || same_bytes(name, "Fl") {
+        FILTER_FLATE
+    } else if same_bytes(name, "LZWDecode") || same_bytes(name, "LZW") {
+        FILTER_LZW
+    } else if same_bytes(name, "ASCII85Decode") || same_bytes(name, "A85") {
+        FILTER_ASCII85
+    } else if same_bytes(name, "ASCIIHexDecode") || same_bytes(name, "AHx") {
+        FILTER_ASCIIHEX
+    } else if same_bytes(name, "RunLengthDecode") || same_bytes(name, "RL") {
+        FILTER_RUNLENGTH
+    } else if same_bytes(name, "DCTDecode") || same_bytes(name, "DCT") || same_bytes(name, "CCITTFaxDecode") || same_bytes(name, "CCF") || same_bytes(name, "JBIG2Decode") || same_bytes(name, "JPXDecode") {
+        FILTER_IMAGE
+    } else if same_bytes(name, "Crypt") {
+        FILTER_IDENTITY
+    } else {
+        FILTER_UNKNOWN
+    }
+}
+
+priv fn adler32(d: [u8]) -> u32 {
+    let a: u64 = 1
+    let b: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        // the sums stay well inside 64 bits over this many bytes
+        let end = if d.len() - at > 65536 { at + 65536 } else { d.len() }
+        for i in at..end {
+            a += d[i].to_u64()
+            b += a
+        }
+        a %= 65521
+        b %= 65521
+        at = end
+    }
+    ((b << 16) | a).to_u32()
+}
+
+/// Whether deflated data ends in an empty stored block, which a flush leaves on a byte boundary (RFC 1951 §3.2.4).
+priv fn ends_flushed(d: [u8]) -> bool {
+    let n = d.len()
+    n >= 6 && d[n - 4] == 0 && d[n - 3] == 0 && d[n - 2] == 255 && d[n - 1] == 255
+}
+
+/// Appends the zlib stream's data to `out`. A truncated stream gives what decompressed, a broken
+/// one nothing. A wrong Adler-32 keeps the data and says it is damaged: bytes changed on the way
+/// often still decompress, and the checksum is then the only sign.
+pub fn flate_decode(input: [u8], max_out: u64, mut out: Vec<u8>) -> u32 {
+    if input.len() < 2 {
+        return if input.len() == 0 { 0 } else { DECODE_DAMAGED }
+    }
+    let cmf = input[0].to_u32()
+    let flg = input[1].to_u32()
+    if cmf % 16 != 8 || cmf / 16 > 7 || (cmf * 256 + flg) % 31 != 0 || (flg / 32) % 2 != 0 {
+        return DECODE_DAMAGED
+    }
+    let guess = input.len() * 4
+    let options = std.compress.deflate.Options {
+        max_out,
+        max_blocks: 1_000_000_000,
+        size_hint: if guess > max_out { max_out } else { guess },
+    }
+    // the whole stream, checksum and all, is the usual case
+    let base = out.len()
+    let checked = try std.compress.deflate.inflate_zlib_prefix_into(input, options, mut out)
+    if checked is .Ok(prefix) {
+        match prefix {
+            .Complete { .. } => return DECODE_CHECKED
+            .PrefixReached { .. } => return DECODE_LIMIT
+            .NeedInput { .. } => {}
+        }
+    }
+    // something is wrong or missing: decode without the checksum to see what there is
+    out.truncate(base)
+    let status: u32 = 0
+    let outcome = try std.compress.deflate.inflate_prefix_into(input[2..], options, 32768, mut out)
+    match outcome {
+        .Ok(prefix) => match prefix {
+            // a checksum that is there and does not match; one that was left off passes
+            .Complete { consumed, .. } => if consumed + 6 <= input.len() {
+                // computed here: the library also refuses streams whose checksum is right
+                let at = consumed + 2
+                let said = (input[at].to_u32() << 24) | (input[at + 1].to_u32() << 16) | (input[at + 2].to_u32() << 8) | input[at + 3].to_u32()
+                if adler32(out.view_of()[base..out.len()]) != said {
+                    status = DECODE_DAMAGED
+                } else {
+                    status = DECODE_CHECKED
+                }
+            }
+            .PrefixReached { .. } => status = DECODE_LIMIT
+            // some programs write out all they have without closing the stream: it then ends in the mark of a flush
+            .NeedInput { .. } => if !ends_flushed(input) {
+                status = DECODE_DAMAGED
+            }
+        }
+        .Err(_) => status = DECODE_DAMAGED
+    }
+    status
+}
+
+priv fn lzw_decode(input: [u8], early: u64, max_out: u64, mut out: Vec<u8>) -> u32 {
+    // Table entries are (prefix entry, last byte, length); 0..255 are the bytes themselves.
+    let prefix: Vec<u32> = Vec.filled(4096, 0u32)
+    let last: Vec<u8> = Vec.filled(4096, 0u8)
+    let first: Vec<u8> = Vec.filled(4096, 0u8)
+    let length: Vec<u32> = Vec.filled(4096, 0u32)
+    for i in 0u64..256 {
+        last[i] = i.to_u8()
+        first[i] = i.to_u8()
+        length[i] = 1
+    }
+    let next: u64 = 258
+    let width: u64 = 9
+    let bits: u64 = 0
+    let count: u64 = 0
+    let previous: u64 = 4096
+    let at: u64 = 0
+    let start = out.len()
+    while true {
+        while count < width {
+            if at >= input.len() {
+                return 0
+            }
+            bits = ((bits << 8) | input[at].to_u64()) & 0xffffffff
+            count += 8
+            at += 1
+        }
+        let code = (bits >> (count - width)) & ((1 << width) - 1)
+        count -= width
+        if code == 256 {
+            next = 258
+            width = 9
+            previous = 4096
+            continue
+        }
+        if code == 257 {
+            return 0
+        }
+        if previous == 4096 {
+            if code >= 256 {
+                return DECODE_DAMAGED
+            }
+            out.push(code.to_u8())
+            previous = code
+            continue
+        }
+        if code > next || (code == next && next >= 4096) {
+            return DECODE_DAMAGED
+        }
+        if next < 4096 {
+            prefix[next] = previous.to_u32()
+            first[next] = first[previous]
+            last[next] = if code == next { first[previous] } else { first[code] }
+            length[next] = length[previous] + 1
+            next += 1
+        }
+        let n = length[code].to_u64()
+        if out.len() - start + n > max_out {
+            return DECODE_LIMIT
+        }
+        let base = out.len()
+        for _ in 0..n {
+            out.push(0)
+        }
+        let c = code
+        let k = n
+        while k > 0 {
+            k -= 1
+            out[base + k] = last[c]
+            c = prefix[c].to_u64()
+        }
+        previous = code
+        if next + early >= (1 << width) && width < 12 {
+            width += 1
+        }
+    }
+    0
+}
+
+priv fn ascii85_decode(input: [u8], max_out: u64, mut out: Vec<u8>) -> u32 {
+    let i: u64 = 0
+    while i < input.len() && is_space(input[i]) {
+        i += 1
+    }
+    if at(input, i) == '<' && at(input, i + 1) == '~' {
+        i += 2
+    }
+    let group: u64 = 0
+    let n: u64 = 0
+    // set by what is not a digit of the encoding: bytes that changed
+    let status: u32 = 0
+    let start = out.len()
+    while i < input.len() {
+        let c = input[i]
+        i += 1
+        if c == '~' {
+            break
+        }
+        if c == 'z' && n == 0 {
+            for _ in 0..4 {
+                out.push(0)
+            }
+        } else if c >= '!' && c <= 'u' {
+            group = group * 85 + (c - '!').to_u64()
+            n += 1
+            if n == 5 {
+                out.push(((group >> 24) & 255).to_u8())
+                out.push(((group >> 16) & 255).to_u8())
+                out.push(((group >> 8) & 255).to_u8())
+                out.push((group & 255).to_u8())
+                group = 0
+                n = 0
+            }
+        }
+        if (c < '!' || c > 'u') && c != 'z' && (c == 0 || !is_space(c)) {
+            status = DECODE_DAMAGED
+        }
+        if out.len() - start > max_out {
+            return DECODE_LIMIT
+        }
+    }
+    if n > 1 {
+        for _ in n..5 {
+            group = group * 85 + 84
+        }
+        for k in 0..n - 1 {
+            out.push(((group >> (24 - 8 * k)) & 255).to_u8())
+        }
+    }
+    status
+}
+
+/// The value of each byte as a hexadecimal digit; 255 for one that is none.
+const HEX_DIGITS: [u8; 256] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255, 255, 255, 255, 255, 255,
+    255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+priv fn asciihex_decode(input: [u8], mut out: Vec<u8>) -> u32 {
+    let status: u32 = 0
+    let high: u8 = 0
+    let have = false
+    out.reserve(input.len() / 2 + 1)
+    let i: u64 = 0
+    while i < input.len() {
+        // two digits side by side are nearly all there is
+        while !have && i + 1 < input.len() {
+            let a = HEX_DIGITS[input[i].to_u64()]
+            let b = HEX_DIGITS[input[i + 1].to_u64()]
+            if a > 15 || b > 15 {
+                break
+            }
+            out.push(a * 16 + b)
+            i += 2
+        }
+        if i >= input.len() {
+            break
+        }
+        let c = input[i]
+        i += 1
+        if c == '>' {
+            break
+        }
+        if hex_value(c) is .Some(v) {
+            if have {
+                out.push(high * 16 + v)
+                have = false
+            } else {
+                high = v
+                have = true
+            }
+        } else if c == 0 || !is_space(c) {
+            status = DECODE_DAMAGED
+        }
+    }
+    if have {
+        out.push(high * 16)
+    }
+    status
+}
+
+priv fn run_length_decode(input: [u8], max_out: u64, mut out: Vec<u8>) -> u32 {
+    let i: u64 = 0
+    let start = out.len()
+    while i < input.len() {
+        let n = input[i].to_u64()
+        i += 1
+        if n == 128 {
+            return 0
+        }
+        if n < 128 {
+            let end = if i + n + 1 > input.len() { input.len() } else { i + n + 1 }
+            for k in i..end {
+                out.push(input[k])
+            }
+            i = end
+        } else {
+            if i >= input.len() {
+                return DECODE_DAMAGED
+            }
+            for _ in 0..257 - n {
+                out.push(input[i])
+            }
+            i += 1
+        }
+        if out.len() - start > max_out {
+            return DECODE_LIMIT
+        }
+    }
+    0
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = if p > a.to_i32() { p - a.to_i32() } else { a.to_i32() - p }
+    let pb = if p > b.to_i32() { p - b.to_i32() } else { b.to_i32() - p }
+    let pc = if p > c.to_i32() { p - c.to_i32() } else { c.to_i32() - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Undoes the TIFF (2) or PNG (10..15) predictor.
+priv fn unpredict(data: [u8], step: FilterStep, mut out: Vec<u8>) -> u32 {
+    if step.colors < 1 || step.colors > 64 || step.columns < 1 || step.columns > 16_777_216 || step.bits < 1 || step.bits > 16 {
+        return DECODE_DAMAGED
+    }
+    let colors = step.colors.to_u64()
+    let bits = step.bits.to_u64()
+    let columns = step.columns.to_u64()
+    let row = (colors * bits * columns + 7) / 8
+    if row > MAX_STREAM {
+        return DECODE_DAMAGED
+    }
+    let pixel = (colors * bits + 7) / 8
+    if step.predictor == 2 {
+        let start = out.len()
+        out.append_copy(data.to_vec())
+        let rows = data.len() / row
+        for r in 0..rows {
+            let base = start + r * row
+            if bits == 8 {
+                for k in colors..row {
+                    out[base + k] = out[base + k].wrapping_add(out[base + k - colors])
+                }
+            } else {
+                let mask: u32 = (1 << bits.to_u32()) - 1
+                let samples = colors * columns
+                for k in colors..samples {
+                    let v = (sample(out.view_of(), base, k, bits) + sample(out.view_of(), base, k - colors, bits)) & mask
+                    set_sample(mut out, base, k, bits, v)
+                }
+            }
+        }
+        return 0
+    }
+    let previous: Vec<u8> = Vec.filled(row, 0u8)
+    let current: Vec<u8> = Vec.filled(row, 0u8)
+    let i: u64 = 0
+    let status: u32 = 0
+    while i < data.len() {
+        let kind = data[i]
+        i += 1
+        let n = if data.len() - i < row { data.len() - i } else { row }
+        for k in 0..n {
+            let x = data[i + k]
+            let left = if k >= pixel { current[k - pixel] } else { 0 }
+            let up = previous[k]
+            let up_left = if k >= pixel { previous[k - pixel] } else { 0 }
+            current[k] = if kind == 1 {
+                x.wrapping_add(left)
+            } else if kind == 2 {
+                x.wrapping_add(up)
+            } else if kind == 3 {
+                x.wrapping_add(((left.to_u32() + up.to_u32()) / 2).to_u8())
+            } else if kind == 4 {
+                x.wrapping_add(paeth(left, up, up_left))
+            } else {
+                x
+            }
+        }
+        if kind > 4 {
+            status = DECODE_DAMAGED
+        }
+        for k in 0..n {
+            out.push(current[k])
+            previous[k] = current[k]
+        }
+        i += n
+    }
+    status
+}
+
+priv fn sample(data: [u8], base: u64, index: u64, bits: u64) -> u32 {
+    let value: u32 = 0
+    let from = index * bits
+    for b in 0..bits {
+        let at = base + (from + b) / 8
+        let shift = 7 - (from + b) % 8
+        let byte = if at < data.len() { data[at] } else { 0 }
+        value = (value << 1) | ((byte >> shift.to_u8()) & 1).to_u32()
+    }
+    value
+}
+
+priv fn set_sample(mut data: Vec<u8>, base: u64, index: u64, bits: u64, value: u32) {
+    let from = index * bits
+    for b in 0..bits {
+        let at = base + (from + b) / 8
+        if at < data.len() {
+            let shift = (7 - (from + b) % 8).to_u8()
+            let bit = ((value >> (bits - 1 - b).to_u32()) & 1).to_u8()
+            data[at] = (data[at] & ~(1u8 << shift)) | (bit << shift)
+        }
+    }
+}
+
+/// Runs a filter chain over `input`. Returns the decoded bytes and the problem bits; `max_out`
+/// bounds every intermediate result.
+pub fn decode_chain(input: [u8], steps: [FilterStep], max_out: u64, mut status: u32) -> Vec<u8> {
+    let data: Vec<u8> = input.to_vec()
+    for step in steps {
+        if step.filter == FILTER_IDENTITY {
+            continue
+        }
+        if step.filter == FILTER_IMAGE {
+            break
+        }
+        let out: Vec<u8> = []
+        let bits: u32 = 0
+        if step.filter == FILTER_FLATE {
+            bits = flate_decode(data.view_of(), max_out, mut out)
+        } else if step.filter == FILTER_LZW {
+            bits = lzw_decode(data.view_of(), if step.early_change == 0 { 0 } else { 1 }, max_out, mut out)
+        } else if step.filter == FILTER_ASCII85 {
+            bits = ascii85_decode(data.view_of(), max_out, mut out)
+        } else if step.filter == FILTER_ASCIIHEX {
+            bits = asciihex_decode(data.view_of(), mut out)
+        } else if step.filter == FILTER_RUNLENGTH {
+            bits = run_length_decode(data.view_of(), max_out, mut out)
+        } else {
+            status |= DECODE_UNSUPPORTED
+            return []
+        }
+        status |= bits
+        if step.predictor > 1 && (step.filter == FILTER_FLATE || step.filter == FILTER_LZW) {
+            let plain: Vec<u8> = []
+            status |= unpredict(out.view_of(), step, mut plain)
+            out = plain
+        }
+        data = out
+    }
+    data
+}

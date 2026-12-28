@@ -1,0 +1,549 @@
+// JBIG2 pictures (ITU-T T.88) as grey: generic regions, and symbols and text coded arithmetically.
+// Huffman coding, refinement and halftones are read only with `full` (jbig2_full.blood), for writing the picture out:
+// for looking at a page a picture that uses them gives nothing.
+namespace pdfblood
+
+pub struct Bitmap {
+    width: u64
+    height: u64
+    /// One byte to a sample, 1 for black.
+    data: Vec<u8>
+}
+
+const BITMAP_ROOM: u64 = 64
+/// How much more a sample takes when the places it is told from are not the usual ones.
+const FREE_PLACES_WORK: u64 = 8
+const MAX_SYMBOLS: u64 = 200_000
+
+pub struct Jbig2 {
+    page: Bitmap
+    started: bool = false
+    /// Symbols by the number of the segment that defines them.
+    dictionaries: Vec<(u64, Vec<Bitmap>)> = []
+    /// Samples its bitmaps may still have, all together.
+    left: u64 = 0
+    /// Set when they would have more.
+    cramped: bool = false
+    /// Work that may still go into them.
+    work: u64 = 0
+    /// All of the standard is read.
+    full: bool = false
+    /// Contexts that dictionaries leave for later ones, regions that others refine, patterns and tables, by segment.
+    kept: Vec<(u64, Vec<u8>, Vec<u8>)> = []
+    regions: Vec<(u64, Bitmap)> = []
+    patterns: Vec<(u64, Vec<Bitmap>)> = []
+    tables: Vec<(u64, CodeTable)> = []
+}
+
+/// Where the four free samples of a template lie, as (across, up).
+pub struct Template {
+    number: u8
+    /// Offsets of the context's samples, lowest bit first.
+    dx: Vec<i64> = []
+    dy: Vec<i64> = []
+    /// The usual places, which can be read faster.
+    usual: bool = false
+}
+
+priv fn signed_byte(b: u8) -> i64 {
+    if b < 128 { b.to_i64() } else { b.to_i64() - 256 }
+}
+
+/// How many bytes the free samples of a template take.
+priv fn free_bytes(number: u8) -> u64 {
+    if number == 0 { 8 } else { 2 }
+}
+
+priv fn template_of(number: u8, free: [u8]) -> Template {
+    let t = Template { number }
+    let xs: Vec<i64> = if number == 0 {
+        [-1i64, -2, -3, -4, 99, 2, 1, 0, -1, -2, 99, 99, 1, 0, -1, 99]
+    } else if number == 1 {
+        [-1i64, -2, -3, 99, 2, 1, 0, -1, -2, 2, 1, 0, -1]
+    } else if number == 2 {
+        [-1i64, -2, 99, 1, 0, -1, -2, 1, 0, -1]
+    } else {
+        [-1i64, -2, -3, -4, 99, 1, 0, -1, -2, -3]
+    }
+    let ys: Vec<i64> = if number == 0 {
+        [0i64, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 2, 2, 2, 0]
+    } else if number == 1 {
+        [0i64, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2]
+    } else if number == 2 {
+        [0i64, 0, 0, 1, 1, 1, 1, 2, 2, 2]
+    } else {
+        [0i64, 0, 0, 0, 0, 1, 1, 1, 1, 1]
+    }
+    let next: u64 = 0
+    for i in 0..xs.len() {
+        if xs[i] == 99 {
+            xs[i] = signed_byte(free[next])
+            ys[i] = 0 - signed_byte(free[next + 1])
+            next += 2
+        }
+    }
+    t.usual = number == 0 && xs[4] == 3 && ys[4] == 1 && xs[10] == -3 && ys[10] == 1 && xs[11] == 2 && ys[11] == 2 && xs[15] == -2 && ys[15] == 2
+    // only samples already read can be looked at
+    for i in 0..xs.len() {
+        if ys[i] < 0 || (ys[i] == 0 && xs[i] >= 0) {
+            xs[i] = -100_000
+        }
+    }
+    t.dx = move xs
+    t.dy = move ys
+    t
+}
+
+/// Decodes a bitmap sample by sample (T.88 6.2). `typical` lets a line say that it repeats the last.
+priv fn generic_region(mut r: ArithmeticReader, d: [u8], mut contexts: Vec<u8>, t: Template, typical: bool, width: u64, height: u64) -> Bitmap {
+    let map = Bitmap { width, height, data: Vec.filled(width * height, 0u8) }
+    let same = false
+    let mark: u64 = if t.number == 0 { 0x9b25 } else if t.number == 1 { 0x0795 } else if t.number == 2 { 0x00e5 } else { 0x0195 }
+    for y in 0..height {
+        if typical {
+            let v = r.decode(d, contexts[mark])
+            contexts[mark] = v & 127
+            same = same != (v >> 7 != 0)
+            if same {
+                if y > 0 {
+                    for x in 0..width {
+                        map.data[y * width + x] = map.data[(y - 1) * width + x]
+                    }
+                }
+                continue
+            }
+        }
+        let row = y * width
+        if t.usual {
+            // windows on the two lines above and on this one slide along
+            let one: u64 = 0
+            let two: u64 = 0
+            let here: u64 = 0
+            for k in 0u64..3 {
+                one = (one << 1) | (if y >= 1 && k < width { map.data[row - width + k].to_u64() } else { 0 })
+            }
+            for k in 0u64..2 {
+                two = (two << 1) | (if y >= 2 && k < width { map.data[row - 2 * width + k].to_u64() } else { 0 })
+            }
+            for x in 0..width {
+                one = ((one << 1) & 127) | (if y >= 1 && x + 3 < width { map.data[row - width + x + 3].to_u64() } else { 0 })
+                two = ((two << 1) & 31) | (if y >= 2 && x + 2 < width { map.data[row - 2 * width + x + 2].to_u64() } else { 0 })
+                let context = (two << 11) | (one << 4) | here
+                let v = r.decode(d, contexts[context])
+                contexts[context] = v & 127
+                map.data[row + x] = v >> 7
+                here = ((here << 1) & 15) | (v >> 7).to_u64()
+            }
+            continue
+        }
+        for x in 0..width {
+            let context: u64 = 0
+            for i in 0..t.dx.len() {
+                let u = x.to_i64() + t.dx[i]
+                let w = y.to_i64() - t.dy[i]
+                if u >= 0 && u < width.to_i64() && w >= 0 && map.data[w.to_u64() * width + u.to_u64()] != 0 {
+                    context |= 1u64 << i
+                }
+            }
+            let v = r.decode(d, contexts[context])
+            contexts[context] = v & 127
+            map.data[row + x] = v >> 7
+        }
+    }
+    map
+}
+
+/// The contexts of one kind of number (T.88 annex A).
+priv fn number_contexts() -> Vec<u8> {
+    Vec.filled(512, 0u8)
+}
+
+/// A number, or nothing for "out of band".
+priv fn coded_number(mut r: ArithmeticReader, d: [u8], mut contexts: Vec<u8>) -> Option<i64> {
+    let previous: u64 = 1
+    let minus = number_bit(mut r, d, mut contexts, mut previous)
+    let bits: u64 = 32
+    let base: i64 = 4436
+    let widths: [u64; 5] = [2u64, 4, 6, 8, 12]
+    let bases: [i64; 5] = [0i64, 4, 20, 84, 340]
+    for k in 0u64..5 {
+        if number_bit(mut r, d, mut contexts, mut previous) == 0 {
+            bits = widths[k]
+            base = bases[k]
+            break
+        }
+    }
+    let v: i64 = 0
+    for _ in 0..bits {
+        v = v * 2 + number_bit(mut r, d, mut contexts, mut previous).to_i64()
+    }
+    v += base
+    if minus == 0 {
+        .Some(v)
+    } else if v == 0 {
+        .None
+    } else {
+        .Some(0 - v)
+    }
+}
+
+@inline
+priv fn number_bit(mut r: ArithmeticReader, d: [u8], mut contexts: Vec<u8>, mut previous: u64) -> u8 {
+    let v = r.decode(d, contexts[previous])
+    contexts[previous] = v & 127
+    previous = if previous < 256 { (previous << 1) | (v >> 7).to_u64() } else { ((((previous << 1) | (v >> 7).to_u64()) & 511) | 256) }
+    v >> 7
+}
+
+/// Joins a bitmap to another at a place, by T.88's operators: or, and, xor, equal, replace.
+pub fn Bitmap.join(mut page: Bitmap, b: Bitmap, x: i64, y: i64, how: u8) {
+    for v in 0..b.height {
+        let to_y = y + v.to_i64()
+        if to_y < 0 || to_y >= page.height.to_i64() {
+            continue
+        }
+        for u in 0..b.width {
+            let to_x = x + u.to_i64()
+            if to_x < 0 || to_x >= page.width.to_i64() {
+                continue
+            }
+            let at = to_y.to_u64() * page.width + to_x.to_u64()
+            let s = b.data[v * b.width + u]
+            let o = page.data[at]
+            page.data[at] = if how == 0 { o | s } else if how == 1 { o & s } else if how == 2 { o ^ s } else if how == 3 { 1 - (o ^ s) } else { s }
+        }
+    }
+}
+
+pub fn Jbig2.spend(mut j: Jbig2, width: u64, height: u64) -> bool {
+    // a bitmap without samples takes room and time too
+    if width > 100_000 || height > 100_000 {
+        return false
+    }
+    if width * height + BITMAP_ROOM > j.left {
+        j.cramped = true
+        return false
+    }
+    j.left -= width * height + BITMAP_ROOM
+    take_work(mut j.work, width * height + BITMAP_ROOM)
+}
+
+/// Decodes the segments of a stream into the page. False when something is not read here.
+priv fn Jbig2.segments(mut j: Jbig2, d: [u8], width: u64, height: u64) -> bool {
+    let at: u64 = 0
+    let count: u64 = 0
+    while at + 11 <= d.len() {
+        count += 1
+        if count > 100_000 {
+            return false
+        }
+        let number = be(d, at, 4)
+        let flags = d[at + 4]
+        at += 5
+        let refer = (d[at] >> 5).to_u64()
+        if refer == 7 {
+            refer = be(d, at, 4) & 0x1fff_ffff
+            at += 4 + (refer + 8) / 8
+        } else {
+            at += 1
+        }
+        let wide: u64 = if number <= 256 { 1 } else if number <= 65536 { 2 } else { 4 }
+        if refer * wide > d.len() {
+            return false
+        }
+        let refers: Vec<u64> = []
+        for k in 0..refer {
+            refers.push(be(d, at + k * wide, wide))
+        }
+        at += refer * wide + (if flags & 64 != 0 { 4 } else { 1 })
+        let length = be(d, at, 4)
+        at += 4
+        if at > d.len() {
+            return j.started
+        }
+        // a cut stream gives what is there; an open length is that of the last region
+        let end = if length > d.len() - at { d.len() } else { at + length }
+        if j.full && length == 0xffff_ffff && flags & 63 == 38 {
+            end = open_end(d, at)
+        }
+        let body: [u8] = d[at..end]
+        let kind = flags & 63
+        if kind == 48 {
+            if body.len() < 19 {
+                return false
+            }
+            let w = be(body, 0, 4)
+            let h = be(body, 4, 4)
+            if h == 0xffff_ffff {
+                h = height
+            }
+            if w == 0 || h == 0 || j.started || !j.spend(w, h) {
+                return false
+            }
+            j.page = Bitmap { width: w, height: h, data: Vec.filled(w * h, if body[16] & 4 != 0 { 1u8 } else { 0 }) }
+            j.started = true
+        } else if j.full && kind != 50 && kind != 49 && kind != 51 && kind != 52 && kind != 62 {
+            if !j.any_segment(kind, number, refers, body, length == 0xffff_ffff) {
+                return false
+            }
+        } else if kind == 0 {
+            if !j.symbols(number, refers, body) {
+                return false
+            }
+        } else if kind == 36 || kind == 38 || kind == 39 || kind == 4 || kind == 6 || kind == 7 {
+            if body.len() < 18 || !j.started {
+                return false
+            }
+            let w = be(body, 0, 4)
+            let h = be(body, 4, 4)
+            let x = be(body, 8, 4)
+            let y = be(body, 12, 4)
+            if !j.spend(w, h) {
+                return false
+            }
+            let made = if kind >= 36 { j.generic(body, w, h) } else { j.text(refers, body, w, h) }
+            let .Some(map) = made else { return false }
+            j.page.join(map, x.to_i64(), y.to_i64(), body[16] & 7)
+        } else if kind == 49 || kind == 50 || kind == 51 || kind == 52 || kind == 62 {
+            // ends of pages and stripes, profiles, comments
+        } else {
+            return false
+        }
+        at = end
+    }
+    j.started
+}
+
+priv fn Jbig2.generic(mut j: Jbig2, body: [u8], w: u64, h: u64) -> Option<Bitmap> {
+    let flags = body[17]
+    if flags & 1 != 0 {
+        // coded as fax Group 4
+        let s = Shrink.new(w, 1)
+        let _ = fax_rows(body[18..], FaxOptions { k: -1, columns: w, rows: h, black_is_one: true, byte_align: false, marked: false }, mut j.work, mut s)
+        let map = Bitmap { width: w, height: h, data: Vec.filled(w * h, 0u8) }
+        for i in 0..s.data.len() {
+            if s.data[i] != 0 && i < map.data.len() {
+                map.data[i] = 1
+            }
+        }
+        return .Some(map)
+    }
+    let number = (flags >> 1) & 3
+    let free = free_bytes(number)
+    if body.len() < 18 + free {
+        return .None
+    }
+    let t = template_of(number, body[18..18 + free])
+    if !t.usual && !take_work(mut j.work, FREE_PLACES_WORK * w * h) {
+        return .None
+    }
+    let r = ArithmeticReader.new()
+    r.start(body, 18 + free, body.len())
+    let contexts: Vec<u8> = Vec.filled(65536, 0u8)
+    .Some(generic_region(mut r, body, mut contexts, t, flags & 8 != 0, w, h))
+}
+
+/// Reads a symbol dictionary (T.88 6.5).
+priv fn Jbig2.symbols(mut j: Jbig2, number: u64, refers: Vec<u64>, body: [u8]) -> bool {
+    if body.len() < 12 {
+        return false
+    }
+    let flags = be(body, 0, 2)
+    // Huffman coding, refinement, contexts carried over from another dictionary
+    if flags & 0x0103 != 0 {
+        return false
+    }
+    let template = ((flags >> 10) & 3).to_u8()
+    let at = 2 + free_bytes(template)
+    if body.len() < at + 8 {
+        return false
+    }
+    let t = template_of(template, body[2..at])
+    let exported = be(body, at, 4)
+    let fresh = be(body, at + 4, 4)
+    let all: Vec<Bitmap> = j.known(refers)
+    let old = all.len()
+    if old + fresh > MAX_SYMBOLS || exported > old + fresh {
+        return false
+    }
+    let r = ArithmeticReader.new()
+    r.start(body, at + 8, body.len())
+    let contexts: Vec<u8> = Vec.filled(65536, 0u8)
+    let heights = number_contexts()
+    let widths = number_contexts()
+    let exports = number_contexts()
+    let height: i64 = 0
+    while all.len() < old + fresh {
+        let .Some(more) = coded_number(mut r, body, mut heights) else { return false }
+        height += more
+        let width: i64 = 0
+        loop {
+            let .Some(wider) = coded_number(mut r, body, mut widths) else { break }
+            width += wider
+            if width < 0 || height < 0 || all.len() >= old + fresh || !j.spend(width.to_u64() + 1, height.to_u64() + 1) {
+                return false
+            }
+            if !t.usual && !take_work(mut j.work, FREE_PLACES_WORK * width.to_u64() * height.to_u64()) {
+                return false
+            }
+            all.push(generic_region(mut r, body, mut contexts, t, false, width.to_u64(), height.to_u64()))
+        }
+        if height > 100_000 || height < 0 {
+            return false
+        }
+    }
+    let out: Vec<Bitmap> = []
+    let i: u64 = 0
+    let shown = false
+    let turns: u64 = 0
+    while i < all.len() {
+        let .Some(run) = coded_number(mut r, body, mut exports) else { return false }
+        turns += 1
+        if run < 0 || run.to_u64() > all.len() - i || turns > 2 * MAX_SYMBOLS {
+            return false
+        }
+        for k in i..i + run.to_u64() {
+            if shown {
+                out.push(Bitmap { width: all[k].width, height: all[k].height, data: all[k].data.clone() })
+            }
+        }
+        i += run.to_u64()
+        shown = !shown
+    }
+    j.dictionaries.push((number, move out))
+    true
+}
+
+/// The symbols of the dictionaries a segment refers to, in order, as far as the samples allow.
+pub fn Jbig2.known(mut j: Jbig2, refers: Vec<u64>) -> Vec<Bitmap> {
+    let out: Vec<Bitmap> = []
+    for n in refers {
+        for k in 0..j.dictionaries.len() {
+            if j.dictionaries[k].0 == n {
+                for i in 0..j.dictionaries[k].1.len() {
+                    let w = j.dictionaries[k].1[i].width
+                    let h = j.dictionaries[k].1[i].height
+                    if out.len() >= MAX_SYMBOLS || !j.spend(w, h) {
+                        return out
+                    }
+                    out.push(Bitmap { width: w, height: h, data: j.dictionaries[k].1[i].data.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads a text region (T.88 6.4): symbols placed along strips.
+priv fn Jbig2.text(mut j: Jbig2, refers: Vec<u64>, body: [u8], w: u64, h: u64) -> Option<Bitmap> {
+    if body.len() < 23 {
+        return .None
+    }
+    let flags = be(body, 17, 2)
+    // Huffman coding and refinement
+    if flags & 3 != 0 {
+        return .None
+    }
+    let strips = 1i64 << ((flags >> 2) & 3).to_i64()
+    let corner = (flags >> 4) & 3
+    let transposed = flags & 64 != 0
+    let how = ((flags >> 7) & 3).to_u8()
+    let ground: u8 = if flags & 512 != 0 { 1 } else { 0 }
+    let offset = ((flags >> 10) & 31).to_i64()
+    offset = if offset > 15 { offset - 32 } else { offset }
+    let instances = be(body, 19, 4)
+    let symbols = j.known(refers)
+    let map = Bitmap { width: w, height: h, data: Vec.filled(w * h, ground) }
+    let code_bits: u32 = 0
+    while (1u64 << code_bits) < symbols.len() {
+        code_bits += 1
+    }
+    let r = ArithmeticReader.new()
+    r.start(body, 23, body.len())
+    let steps = number_contexts()
+    let firsts = number_contexts()
+    let gaps = number_contexts()
+    let turns = number_contexts()
+    let names: Vec<u8> = Vec.filled(1u64 << (code_bits + 1), 0u8)
+    let .Some(start) = coded_number(mut r, body, mut steps) else { return .None }
+    let strip = 0 - start * strips
+    let first: i64 = 0
+    let done: u64 = 0
+    while done < instances {
+        let .Some(down) = coded_number(mut r, body, mut steps) else { return .None }
+        strip += down * strips
+        let .Some(begin) = coded_number(mut r, body, mut firsts) else { return .None }
+        first += begin
+        let along = first
+        let opening = true
+        loop {
+            if !opening {
+                let .Some(gap) = coded_number(mut r, body, mut gaps) else { break }
+                along += gap + offset
+            }
+            opening = false
+            let within: i64 = 0
+            if strips > 1 {
+                let .Some(t) = coded_number(mut r, body, mut turns) else { return .None }
+                within = t
+            }
+            let across = strip + within
+            let name: u64 = 1
+            for _ in 0..code_bits {
+                let v = r.decode(body, names[name])
+                names[name] = v & 127
+                name = (name << 1) | (v >> 7).to_u64()
+            }
+            name -= 1u64 << code_bits
+            if done >= instances || name >= symbols.len() || std.i64.abs(along) > 1_000_000 || std.i64.abs(across) > 1_000_000 {
+                return .None
+            }
+            let sw = symbols[name].width.to_i64()
+            let sh = symbols[name].height.to_i64()
+            if !j.spend(symbols[name].width, symbols[name].height) {
+                return .None
+            }
+            // corners: 0 bottom left, 1 top left, 2 bottom right, 3 top right
+            let right = corner >= 2
+            let bottom = corner % 2 == 0
+            let long = if transposed { sh - 1 } else { sw - 1 }
+            let far = if transposed { bottom } else { right }
+            if far {
+                along += long
+            }
+            let x = if transposed { across } else { along }
+            let y = if transposed { along } else { across }
+            map.join(symbols[name], if right { x - sw + 1 } else { x }, if bottom { y - sh + 1 } else { y }, how)
+            if !far {
+                along += long
+            }
+            done += 1
+        }
+    }
+    .Some(map)
+}
+
+/// Decodes a JBIG2 picture as PDF embeds it: `globals` holds segments shared between pictures.
+/// Rows go to `out`, black as 0. `most` bounds the samples of all its bitmaps (`cramped` says they have more), and
+/// `left` the work.
+pub fn jbig2_rows(d: [u8], globals: [u8], width: u64, height: u64, most: u64, mut cramped: bool, mut left: u64, mut out: Shrink) -> bool {
+    // whoever packs the rows writes the picture out
+    let j = Jbig2 { page: Bitmap { width: 0, height: 0, data: [] }, left: most, work: left, full: out.pack }
+    if globals.len() > 0 {
+        let _ = j.segments(globals, width, height)
+    }
+    let good = j.segments(d, width, height)
+    left = j.work
+    cramped = j.cramped
+    if !good || !take_work(mut left, width * height) {
+        return false
+    }
+    let row: Vec<u8> = Vec.filled(width, 255u8)
+    for y in 0..(if j.page.height < height { j.page.height } else { height }) {
+        for x in 0..width {
+            row[x] = if x < j.page.width && j.page.data[y * j.page.width + x] != 0 { 0 } else { 255 }
+        }
+        out.add_row(row.view_of())
+    }
+    true
+}

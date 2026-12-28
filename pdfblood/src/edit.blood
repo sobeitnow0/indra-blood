@@ -1,0 +1,317 @@
+// The commands that make new PDF files from others: merge, split, rotate and pages. What they need from the command line,
+// and how a run goes.
+//
+// The files that are read are never changed. The work is done by a second process, as when reading (keeper.blood): when it
+// dies of a fault or of too much memory, the first removes the unfinished file and says so.
+namespace pdfblood
+
+pub const EDIT_MERGE: u8 = 0
+pub const EDIT_SPLIT: u8 = 1
+pub const EDIT_ROTATE: u8 = 2
+pub const EDIT_PAGES: u8 = 3
+pub const EDIT_FORM: u8 = 4
+
+const EDIT_COMMANDS: [str; 5] = ["merge", "split", "rotate", "pages", "form"]
+const EDIT_FORMS: [str; 5] = [
+    "pdfblood merge A.pdf B.pdf --pages 1-3 -o out.pdf",
+    "pdfblood split FILE -o DIR",
+    "pdfblood rotate FILE --by 90 -o out.pdf",
+    "pdfblood pages FILE --keep 3,1-2 -o out.pdf",
+    "pdfblood form FILE --set 'NAME=VALUE' -o out.pdf",
+]
+
+/// The help of one command.
+pub fn edit_help(command: u8) -> str {
+    let about: [str; 5] = [
+        """
+        usage: pdfblood merge A.pdf [--pages SPEC] B.pdf [--pages SPEC]... -o OUT.pdf
+
+        Puts files one after another into a new one. A directory stands for the PDFs in it.
+
+          --pages SPEC           only these pages of the file before it, in this order: 1,3-5,8-
+        """,
+        """
+        usage: pdfblood split FILE -o DIR [--every N | --ranges SPEC | --bookmarks]
+
+        Writes a file for each page, or for each part, into a directory.
+
+          --every N              a file for every N pages
+          --ranges 1-3,4-        a file for each range
+          --bookmarks            a file for each bookmark at the top
+          --pages SPEC           splits only these pages
+        """,
+        """
+        usage: pdfblood rotate FILE --by 90|180|270 [--pages SPEC] -o OUT.pdf
+
+        Turns pages clockwise and keeps everything else.
+
+          --by DEGREES           90, 180 or 270, clockwise; -90 is 270
+          --pages SPEC           turns only these pages: 1,3-5,8-
+        """,
+        """
+        usage: pdfblood pages FILE --keep SPEC | --drop SPEC -o OUT.pdf
+
+        Makes a file of some pages of another.
+
+          --keep SPEC            these pages in the order given: 3,1-2 or z-1 (z is the last page)
+          --drop SPEC            all pages but these
+        """,
+        """
+        usage: pdfblood form FILE [--json]
+               pdfblood form FILE --set NAME=VALUE | --fill DATA.json [--flatten] [--font FILE.ttf] -o OUT.pdf
+
+        Lists the fields of a form, or fills them.
+
+          --set NAME=VALUE       fills one field; can be given again
+          --fill DATA.json       fills the fields named in a JSON file; - is standard input
+          --flatten              makes the fields part of the page
+          --font FILE.ttf        for characters that the fonts of the form lack
+        """,
+    ]
+    let output: str = if command == EDIT_SPLIT { "  -o, --output DIR       where the parts go\n" } else { "  -o, --output FILE      the new file; - is standard output\n" }
+    "${about[command.to_u64()].trim()}\n$output$EDIT_HELP"
+}
+
+const EDIT_HELP: str = """
+      --force                replace files that are there; a file that is read is never changed
+      --json                 tell what was written as JSON
+      --max-memory SIZE      the most memory to use, such as 512M or 4G; 0 for no limit
+
+    FILE can be - for standard input. A password is read from the environment variable PDFBLOOD_PASSWORD.
+
+    """
+
+/// Files that one split may write.
+const MOST_PARTS: u64 = 100_000
+
+pub struct EditOptions {
+    command: u8
+    files: Vec<std.path.OsPath> = []
+    /// For each file, the pages that were chosen for it; empty for all.
+    pages: Vec<Vec<PageItem>> = []
+    output: std.path.OsPath
+    replace: bool = false
+    /// `rotate`: degrees clockwise.
+    turn: i64 = 0
+    /// `pages`: the pages to leave out, instead of those to keep.
+    drops: bool = false
+    /// `split`: pages in each part, or a part for each range, or for each bookmark at the top.
+    every: u64 = 1
+    ranges: Vec<PageItem> = []
+    bookmarks: bool = false
+    json: bool = false
+    max_memory: Option<u64> = Option.None
+    form: FormOptions = FormOptions {}
+}
+
+/// The number of an editing command; none for any other word.
+pub fn edit_command(name: str) -> Option<u8> {
+    for i in 0u64..5 {
+        if EDIT_COMMANDS[i] == name {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn edit_error(message: str, command: u8) -> PdfError {
+    usage_hint(message, Step.Try { command: in_these_quotes(EDIT_FORMS[command.to_u64()]) })
+}
+
+/// Whether something that is no option looks like a choice of pages: `1-3,8-`.
+priv fn looks_like_pages(word: str) -> bool {
+    word.len() > 0 && is_digit(word.byte(0)) && (try parse_pages(word)) is .Ok(_)
+}
+
+/// Parses what follows an editing command.
+pub fn parse_edit(command: u8, args: Vec<std.bytes.Bytes>) -> EditOptions fails { PdfError } {
+    if command == EDIT_FORM {
+        return parse_form(args)?
+    }
+    let o = EditOptions { command, output: std.path.OsPath.new() }
+    let name = EDIT_COMMANDS[command.to_u64()].clone()
+    let has_output = false
+    let chosen = false
+    let turned = false
+    let ways: u64 = 0
+    let only_files = false
+    let i: u64 = 1
+    while i < args.len() {
+        let raw: [u8] = args[i].view_of()
+        i += 1
+        if only_files || raw.len() < 2 || raw[0] != '-' {
+            o.files.push(std.path.OsPath.from_bytes(raw))
+            o.pages.push([])
+            continue
+        }
+        let arg = std.text.from_utf8_lossy(raw)
+        if arg == "--" {
+            only_files = true
+            continue
+        }
+        if arg == "--force" {
+            o.replace = true
+            continue
+        }
+        if arg == "--json" {
+            o.json = true
+            continue
+        }
+        if arg == "--bookmarks" {
+            o.bookmarks = true
+            ways += 1
+            continue
+        }
+        let valued: [str; 9] = ["-o", "--output", "--pages", "--by", "--keep", "--drop", "--every", "--ranges", "--max-memory"]
+        let which: Option<u64> = .None
+        let value: Vec<u8> = []
+        for k in 0u64..9 {
+            if arg == valued[k] {
+                if i >= args.len() {
+                    fail edit_error("$arg needs a value", command)
+                }
+                value = args[i].view_of().to_vec()
+                i += 1
+                which = .Some(k)
+                break
+            }
+            if option_value(arg, valued[k]) is .Some(_) {
+                value = raw[valued[k].len() + 1..].to_vec()
+                which = .Some(k)
+                break
+            }
+        }
+        let .Some(k) = which else { fail edit_error("unknown option $arg", command) }
+        let text = std.text.from_utf8_lossy(value.view_of())
+        if k < 2 {
+            if has_output {
+                fail edit_error("-o is given twice", command)
+            }
+            has_output = true
+            o.output = std.path.OsPath.from_bytes(value.view_of())
+        } else if k == 2 {
+            if command == EDIT_PAGES {
+                fail edit_error("pages takes --keep or --drop", command)
+            }
+            if command == EDIT_MERGE {
+                let n = o.files.len()
+                if n == 0 {
+                    fail edit_error("--pages of merge follows the file it is for", command)
+                }
+                if o.pages[n - 1].len() > 0 {
+                    fail edit_error("--pages is given twice for one file; give one list, such as 1-3,8-", command)
+                }
+                o.pages[n - 1] = parse_pages(text)?
+            } else {
+                if chosen {
+                    fail edit_error("--pages is given twice; give one list, such as 1-3,8-", command)
+                }
+                chosen = true
+                o.ranges = parse_pages(text)?
+            }
+        } else if k == 3 && command == EDIT_ROTATE {
+            let by = text.trim()
+            o.turn = if by == "90" || by == "+90" || by == "-270" { 90 } else if by == "180" || by == "+180" || by == "-180" { 180 } else if by == "270" || by == "+270" || by == "-90" { 270 } else { 0 }
+            turned = true
+            if o.turn == 0 {
+                fail edit_error("--by takes 90, 180 or 270 degrees clockwise", command)
+            }
+        } else if (k == 4 || k == 5) && command == EDIT_PAGES {
+            if chosen {
+                fail edit_error("choose one of --keep and --drop, once", command)
+            }
+            chosen = true
+            o.drops = k == 5
+            o.ranges = parse_pages(text)?
+        } else if k == 6 && command == EDIT_SPLIT {
+            let n = parse_count(text) ?? 0
+            if n == 0 {
+                fail edit_error("--every takes a number of pages", command)
+            }
+            ways += 1
+            o.every = n
+        } else if k == 7 && command == EDIT_SPLIT {
+            if chosen {
+                fail edit_error("choose one of --pages and --ranges", command)
+            }
+            chosen = true
+            ways += 1
+            o.ranges = parse_pages(text)?
+            // one part for each
+            o.every = 0
+        } else if k == 8 {
+            let n = parse_size(text) ?? 1
+            if n != 0 && n < LEAST_CEILING {
+                fail edit_error("--max-memory takes a size from 64M, such as 512M or 4G, or 0 for no limit", command)
+            }
+            o.max_memory = .Some(n)
+        } else {
+            fail edit_error("$arg is not for $name", command)
+        }
+    }
+    if o.bookmarks && command != EDIT_SPLIT {
+        fail edit_error("--bookmarks is for split", command)
+    }
+    if ways > 1 || (o.bookmarks && chosen) {
+        fail edit_error("choose one of --every, --ranges and --bookmarks", command)
+    }
+    if o.files.len() == 0 {
+        fail edit_error("no file given", command)
+    }
+    if command != EDIT_MERGE && o.files.len() > 1 {
+        let extra = std.text.from_utf8_lossy(o.files[1].view_of())
+        if looks_like_pages(extra) {
+            let option: str = if command == EDIT_PAGES { "--keep" } else { "--pages" }
+            fail edit_error("pages are chosen with $option $extra", command)
+        }
+        fail edit_error("$name takes one file", command)
+    }
+    if !has_output {
+        fail edit_error(if command == EDIT_SPLIT { "-o DIR says where the parts go" } else { "-o FILE says where the output goes" }, command)
+    }
+    if command == EDIT_ROTATE && !turned {
+        fail edit_error("--by says how far to turn: 90, 180 or 270 degrees clockwise", command)
+    }
+    if command == EDIT_PAGES && !chosen {
+        fail edit_error("--keep or --drop says which pages", command)
+    }
+    if command == EDIT_SPLIT && std.path.OsPath.is_dash(o.output) {
+        fail edit_error("split writes files into a directory", command)
+    }
+    let dashes: u64 = 0
+    for f in o.files {
+        if f.is_dash() {
+            dashes += 1
+        }
+    }
+    if dashes > 1 {
+        fail edit_error("standard input (-) can be named only once", command)
+    }
+    o
+}
+
+/// The pages (from 0) that the items select, in the order they are given; `5-3` counts down.
+priv fn ordered_pages(items: Vec<PageItem>, count: u64) -> Vec<u64> fails { PdfError } {
+    let out: Vec<u64> = []
+    if items.len() == 0 {
+        for i in 0..count {
+            out.push(i)
+        }
+        return out
+    }
+    for item in items {
+        let first = if item.first == 0 { count } else { item.first }
+        let last = if item.last == 0 { count } else { item.last }
+        if first > count || last > count {
+            fail PdfError.new(.BadPageRange, "page range past the end: the document has $count ${if count == 1 { "page" } else { "pages" }}")
+        }
+        let n = if first > last { first - last } else { last - first }
+        if out.len() + n >= 1_000_000 {
+            fail PdfError.new(.BadPageRange, "the page range selects too many pages")
+        }
+        for k in 0..n + 1 {
+            out.push(if first > last { first - k - 1 } else { first + k - 1 })
+        }
+    }
+    out
+}

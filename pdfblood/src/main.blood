@@ -1,0 +1,178 @@
+namespace pdfblood
+
+pub const MAX_DEFAULT_JOBS: u64 = 8
+
+priv fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    let written = try std.sys.Stdio.write_out_no_sigpipe(out.view_of())
+    match written {
+        .Ok(_) => 0
+        .Err(e) => if e.kind is .BrokenPipe { 0 } else { 1 }
+    }
+}
+
+/// The exit status when the output could not all be written.
+priv fn ended(state: u8) -> Option<u8> needs { std.sys.Stdio } {
+    if state == WRITE_FAILED {
+        std.sys.Stdio.eprintln("pdfblood: error[io_error]: cannot write the output")
+        return .Some(1)
+    }
+    // a reader that closed the pipe has what it wanted
+    if state == WRITE_CLOSED {
+        return .Some(0)
+    }
+    .None
+}
+
+/// The password from the environment; set but empty is the same as not set.
+priv fn given_password() -> Option<Vec<u8>> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("PDFBLOOD_PASSWORD") is .Some(p) && p.view_of().len() > 0 {
+        return .Some(p.view_of().to_vec())
+    }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
+    let args = std.os.args_bytes()
+    let taken: Option<Taken> = provide { Processes } { take_over(args) }
+    if taken is .Some(t) {
+        args = t.words.clone()
+    }
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let first = std.text.from_utf8_lossy(args[0].view_of())
+    if first == "--help" || first == "-h" || first == "help" {
+        return print_line(USAGE)
+    }
+    if first == "--version" || first == "-V" {
+        return print_line("pdfblood ${VERSION}\n")
+    }
+    if first == "--licenses" {
+        return print_line(licence_text())
+    }
+    if args.len() > 1 && same_bytes(args[1].view_of(), "-h") && edit_command(first) is .Some(command) {
+        return print_line(edit_help(command))
+    }
+    for a in args {
+        let word: [u8] = a.view_of()
+        if same_bytes(word, "--") {
+            break
+        }
+        if same_bytes(word, "--help") {
+            return print_line(if edit_command(first) is .Some(command) { edit_help(command) } else { USAGE })
+        }
+    }
+    // a launcher says how it was started, so that the commands offered work as they are
+    let program: str = "pdfblood"
+    if std.sys.Env.var("PDFBLOOD_COMMAND") is .Some(name) && name.len() > 0 {
+        program = program_name(name)
+    }
+    if edit_command(first) is .Some(command) {
+        let machine = provide { Processes } { machine_memory() }
+        let status: u8 = 0
+        let planned = plan_edit(command, args, program, machine, taken, mut status)
+        let .Some(ready) = move planned else { return status }
+        let plan = ready
+        if taken is .None {
+            if (provide { Processes } { plan.hand_over(args) }) is .Some(over) {
+                return over
+            }
+        }
+        return provide { std.tasks.PoolTasks, Processes } {
+            plan.mask = take_mask()
+            plan.carry_out(given_password())
+        }
+    }
+    let o = Options { rules: Rules.better() }
+    let parsed = try parse_options(args)
+    match parsed {
+        .Ok(value) => o = value.clone()
+        .Err(e) => {
+            std.sys.Stdio.eprintln("pdfblood: error[${code_name(e.code)}]: ${note_text(e.message)}")
+            let step: Step = if e.step is .Some(s) { s.clone() } else if e.code == .BadPageRange { Step.Try { command: "pdfblood $first FILE --pages 1-3,8" } } else { Step.Next { args: "--help" } }
+            std.sys.Stdio.eprintln(step_line(step, program).trim())
+            return exit_status(e.code)
+        }
+    }
+    let password = given_password()
+    let inputs = if taken is .Some(t) { t.inputs.clone() } else { gather_inputs(o.files, o.recursive) }
+    for w in inputs.warnings {
+        std.sys.Stdio.eprintln("pdfblood: warning: ${note_text(w)}")
+    }
+    if o.command == COMMAND_READ && inputs.named {
+        let what: str = if is_pattern(std.path.OsPath.view_of(o.files[0])) { "and several have a name like this" } else { "not a directory" }
+        std.sys.Stdio.eprintln("pdfblood: error[usage]: read takes one file, $what")
+        std.sys.Stdio.eprintln(step_line(step_with("inspect", std.path.OsPath.view_of(o.files[0])), program).trim())
+        return 2
+    }
+    if o.command == COMMAND_IMAGES {
+        if inputs.named {
+            inputs.name_stems()
+        }
+        if taken is .None {
+            inputs.temporary = temporary_in(o.output)
+        }
+    }
+    let machine = provide { Processes } { machine_memory() }
+    let role: Role = Role.Keeper { status: 1 }
+    if taken is .Some(t) {
+        role = .Reader { place: t.place, first: .Some(t.first) }
+    } else {
+        provide { Processes } {
+            role = keep(args, inputs, o, machine)
+        }
+    }
+    match role {
+        .Keeper { status } => status
+        .Reader { place, first } => {
+            provide { std.tasks.PoolTasks, Processes } {
+                read_files(inputs, o, password, program, Keeper.new(o, machine, first, inputs.temporary), place)
+            }
+        }
+    }
+}
+
+/// Runs the command over the files from `place` on; the exit status.
+priv fn read_files(inputs: Inputs, o: Options, password: Option<Vec<u8>>, program: str, move keeper: Keeper, place: Place) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, Processes, std.tasks.Tasks } {
+    let summary = place.summary
+    let n = inputs.list.len()
+    let state: u8 = WRITE_OK
+    let status: u8 = 0
+    limit_addresses(ceiling(o.max_memory, keeper.machine, 0))
+    let jobs = o.jobs
+    if jobs == 0 {
+        let cpus = std.tasks.Tasks.width()
+        jobs = if cpus > MAX_DEFAULT_JOBS { MAX_DEFAULT_JOBS } else if cpus < 1 { 1 } else { cpus }
+    }
+    // what writes files does so one after another
+    if o.command == COMMAND_IMAGES {
+        jobs = 1
+    }
+    let requests = if keeper.clears_up() { heed_requests() } else { Option<std.sys.SignalWatcher>.None }
+    let done: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    scope {
+        let watch = fork { keeper.watch(done) }
+        if o.command == COMMAND_READ {
+            keeper.size.store(input_size(inputs.list[0]), .SeqCst)
+            status = run_read(inputs.list[0], o, password, program, mut state)
+        } else {
+            // the file that was being written when a process ended is tried by itself first
+            let from = std.num.min(place.file, n)
+            if place.again && from < n {
+                run_in_turn(inputs, from, from + 1, place.chunks, place.bytes, o, password, keeper, mut summary, mut state)
+                from += 1
+            }
+            run_all(inputs, from, o, password, jobs, keeper, mut summary, mut state)
+            status = summary.status()
+        }
+        done.close()
+        std.tasks.Task.join_ok(move watch)
+    }
+    done.close_drain { move _n => () }
+    heed_no_more(move requests)
+    end_in_order(if keeper.first is .Some(first) { .Some(first.0) } else { .None })
+    ended(state) ?? status
+}

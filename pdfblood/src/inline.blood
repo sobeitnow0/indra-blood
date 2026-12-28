@@ -1,0 +1,249 @@
+// Where an inline image ends (ISO 32000 §8.9.7). Its data stands in the content with nothing to say how long it is, and
+// may hold any bytes, `EI` too. The size of plain samples follows from the image's entries, and most filters mark
+// the end of their data; only where neither helps is `EI` looked for.
+namespace pdfblood
+
+/// What the entries of an inline image say about its data.
+@derive(Copy)
+pub struct InlineImage {
+    width: u64 = 0
+    height: u64 = 0
+    bits: u64 = 8
+    /// Samples of one pixel; 0 when not known.
+    parts: u64 = 0
+    mask: bool = false
+    /// `/L`, the length in bytes (PDF 2.0); 0 when not given.
+    length: u64 = 0
+    /// The filter that is decoded first; 0 for none, `FILTER_IMAGE` for a picture codec.
+    filter: u8 = 0
+    jpeg: bool = false
+}
+
+/// How far the end of an image is looked for, and how much it is unpacked to for that. Images written into the content
+/// are meant to be small (§8.9.7 speaks of 4 KB); the largest seen has 200 KB.
+const MAX_INLINE: u64 = 4_000_000
+/// What a Flate stream costs that turns out to be broken: how far it got is not known.
+const BROKEN_WORK: u64 = 1_000_000
+
+pub fn Interpreter.name_at(it: Interpreter, o: Operand) -> [u8] from { it } {
+    it.bytes.view_of()[o.at.to_u64()..o.at.to_u64() + o.len.to_u64()]
+}
+
+/// Reads the entries that lie on the stack from `from`.
+pub fn Interpreter.inline_entries(it: Interpreter, from: u64, mut doc: Document, resources: u32) -> InlineImage {
+    let image = InlineImage {}
+    loop (i: u64 = from) {
+        if i + 1 >= it.operands.len() {
+            break
+        }
+        let key = it.operands[i]
+        if key.kind != OPERAND_NAME {
+            continue(i + 1)
+        }
+        let value = it.operands[i + 1]
+        let number: u64 = if value.kind == OPERAND_NUMBER && value.value >= 0.0 && value.value < 1000000000.0 { value.value.to_u64() } else { 0 }
+        let one = if value.kind == OPERAND_ARRAY && value.len > 0 { it.items[value.at.to_u64()] } else { value }
+        let name = it.name_at(key)
+        if same_bytes(name, "W") || same_bytes(name, "Width") {
+            image.width = number
+        } else if same_bytes(name, "H") || same_bytes(name, "Height") {
+            image.height = number
+        } else if same_bytes(name, "BPC") || same_bytes(name, "BitsPerComponent") {
+            image.bits = number
+        } else if same_bytes(name, "IM") || same_bytes(name, "ImageMask") {
+            image.mask = number == 1
+        } else if same_bytes(name, "L") || same_bytes(name, "Length") {
+            image.length = number
+        } else if (same_bytes(name, "F") || same_bytes(name, "Filter")) && one.kind == OPERAND_NAME {
+            let filter = it.name_at(one)
+            image.filter = filter_code(filter)
+            image.jpeg = same_bytes(filter, "DCT") || same_bytes(filter, "DCTDecode")
+        } else if (same_bytes(name, "CS") || same_bytes(name, "ColorSpace")) && one.kind == OPERAND_NAME {
+            let space = it.name_at(one).to_vec()
+            image.parts = parts_of(mut doc, resources, space.view_of())
+        }
+        continue(i + 2)
+    }
+    image
+}
+
+/// How many samples a pixel has in a colour space given by name.
+priv fn parts_of(mut doc: Document, resources: u32, name: [u8]) -> u64 {
+    if same_bytes(name, "G") || same_bytes(name, "DeviceGray") || same_bytes(name, "CalGray") || same_bytes(name, "I") || same_bytes(name, "Indexed") {
+        return 1
+    }
+    if same_bytes(name, "RGB") || same_bytes(name, "DeviceRGB") || same_bytes(name, "CalRGB") {
+        return 3
+    }
+    if same_bytes(name, "CMYK") || same_bytes(name, "DeviceCMYK") {
+        return 4
+    }
+    // only the length hangs on it: nothing on the page is missing when it is not there
+    let broken = doc.broken_hits
+    let space = doc.resolve(resource(mut doc, resources, "ColorSpace", name))
+    let found = brightness_of(mut doc, space, 0)
+    doc.broken_hits = broken
+    if found is .Some(b) { b.parts } else { 0 }
+}
+
+/// The bytes of the samples as they are written without a filter.
+pub fn InlineImage.plain_length(image: InlineImage) -> Option<u64> {
+    let parts: u64 = if image.mask { 1 } else { image.parts }
+    let bits: u64 = if image.mask { 1 } else { image.bits }
+    if image.width == 0 || image.height == 0 || parts == 0 || bits == 0 || bits > 16 || image.width > 1_000_000 || image.height > 1_000_000 {
+        return .None
+    }
+    .Some((image.width * parts * bits + 7) / 8 * image.height)
+}
+
+/// Where a run-length stream ends: after its byte 128.
+priv fn run_length_end(d: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < d.len() {
+        let n = d[i].to_u64()
+        if n == 128 {
+            return .Some(i + 1)
+        }
+        i += if n < 128 { n + 2 } else { 2 }
+    }
+    .None
+}
+
+/// Where a JPEG file ends: after its end marker, stepping over the segments, which may hold anything.
+priv fn jpeg_end(d: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < d.len() {
+        if d[i] != 0xff {
+            i += 1
+            continue
+        }
+        let marker = d[i + 1]
+        if marker == 0xd9 {
+            return .Some(i + 2)
+        }
+        if marker == 0 || marker == 0xff || marker == 1 || (marker >= 0xd0 && marker <= 0xd8) {
+            i += if marker == 0xff { 1 } else { 2 }
+            continue
+        }
+        i += 2 + be(d, i + 2, 2)
+    }
+    .None
+}
+
+/// Where the data that starts at `from` ends by its own account.
+///
+/// Every image of a page may ask for a search to the end of the content, so what is searched is taken off the work the
+/// file may take.
+priv fn told_end(mut doc: Document, all: [u8], from: u64, image: InlineImage) -> Option<u64> {
+    if image.length > 0 {
+        return .Some(from + image.length)
+    }
+    if image.filter == 0 {
+        let .Some(n) = image.plain_length() else { return .None }
+        return .Some(from + n)
+    }
+    if doc.work_left == 0 {
+        return .None
+    }
+    let d: [u8] = if all.len() - from > MAX_INLINE { all[..from + MAX_INLINE] } else { all }
+    if image.filter == FILTER_FLATE {
+        let options = std.compress.deflate.Options { max_out: MAX_INLINE, max_blocks: 1_000_000, size_hint: 0 }
+        let out: Vec<u8> = []
+        let done = try std.compress.deflate.inflate_zlib_prefix_into(d[from..], options, mut out)
+        if done is .Ok(prefix) {
+            if prefix is .Complete { consumed, .. } {
+                return if doc.spend(consumed + out.len()) { .Some(from + consumed) } else { .None }
+            }
+        }
+        let _ = doc.spend(BROKEN_WORK)
+        return .None
+    }
+    if image.filter == FILTER_ASCIIHEX || image.filter == FILTER_ASCII85 {
+        let end = from
+        while end < d.len() && d[end] != '>' {
+            end += 1
+        }
+        return if doc.spend(end - from) && end < d.len() { .Some(end + 1) } else { .None }
+    }
+    if image.filter == FILTER_RUNLENGTH {
+        let end = run_length_end(d, from)
+        return if doc.spend((end ?? d.len()) - from) { end } else { .None }
+    }
+    if image.jpeg {
+        let end = jpeg_end(d, from)
+        return if doc.spend((end ?? d.len()) - from) { end } else { .None }
+    }
+    .None
+}
+
+/// The place after `EI` when only white space stands between it and `from`.
+priv fn closing_mark(d: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < d.len() && is_content_space(d[i]) {
+        i += 1
+    }
+    let after = i + 2
+    if i + 1 < d.len() && d[i] == 'E' && d[i + 1] == 'I' && (after >= d.len() || is_content_space(d[after]) || is_delimiter(d[after])) {
+        return .Some(after)
+    }
+    .None
+}
+
+/// Whether what starts at `from` reads like content: printable, and its first word an operator.
+priv fn reads_like_content(d: [u8], from: u64) -> bool {
+    let i = from
+    while i < d.len() && is_content_space(d[i]) {
+        i += 1
+    }
+    if i >= d.len() {
+        return true
+    }
+    let end = if i + 24 < d.len() { i + 24 } else { d.len() }
+    for k in i..end {
+        // strings may hold any byte
+        if d[k] == '(' || d[k] == '<' || d[k] == '%' {
+            break
+        }
+        if d[k] >= 127 || (d[k] < 32 && !is_content_space(d[k])) {
+            return false
+        }
+    }
+    let c = d[i]
+    if is_letter(c) {
+        return is_operator(d[i..keyword_end(d, i)])
+    }
+    is_digit(c) || c == '-' || c == '+' || c == '.' || c == '/' || c == '(' || c == '<' || c == '[' || c == '%' || c == '\'' || c == '"'
+}
+
+/// The place after the `EI` of an image whose `ID` ends at `after`, and whether its own entries led there.
+priv fn inline_end(mut doc: Document, d: [u8], after: u64, image: InlineImage) -> (u64, bool) {
+    // one white space byte ends `ID`; some writers put a whole line end
+    let starts: [u64; 2] = [after + 1, after + 2]
+    let from = if after + 1 < d.len() { after + 1 } else { d.len() }
+    for k in 0u64..(if after + 1 < d.len() && d[after] == 13 && d[after + 1] == 10 { 2 } else { 1 }) {
+        if starts[k] <= d.len() {
+            if told_end(mut doc, d, starts[k], image) is .Some(end) {
+                if end <= d.len() {
+                    if closing_mark(d, end) is .Some(place) {
+                        return (place, true)
+                    }
+                }
+            }
+        }
+    }
+    // the first `EI` after which the content goes on; failing that, the first at all
+    let first: Option<u64> = .None
+    let i = from
+    while i + 1 < d.len() {
+        if d[i] == 'E' && d[i + 1] == 'I' && (i + 2 >= d.len() || is_content_space(d[i + 2])) {
+            if reads_like_content(d, i + 2) {
+                return (i + 2, false)
+            }
+            if first is .None {
+                first = .Some(i + 2)
+            }
+        }
+        i += 1
+    }
+    (first ?? d.len(), false)
+}

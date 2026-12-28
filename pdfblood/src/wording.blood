@@ -1,0 +1,364 @@
+// Whether the text of a page reads like text: fonts whose codes cannot be told apart, and text
+// layers of scans that are mostly noise. No dictionary and no language is assumed.
+namespace pdfblood
+
+/// Characters of one font whose codes say nothing.
+priv struct FontCheck {
+    id: u32
+    letters: u64 = 0
+    unreadable: u64 = 0
+    /// The first few different ones.
+    kinds: Vec<u64> = []
+    words: u64 = 0
+    /// Words with a sign in their middle that no language writes there.
+    broken: u64 = 0
+    box: Option<Box4> = Option.None
+}
+
+@derive(Copy)
+pub struct Wording {
+    /// Characters that are not blank, by whether they say what they are.
+    readable: u64 = 0
+    unreadable: u64 = 0
+    /// Around the text that cannot be decoded, if there is enough of it to matter.
+    undecoded: Option<Box4> = Option.None
+    /// Characters in the text layer of a scan, and whether they read like text.
+    layer: u64 = 0
+    layer_poor: bool = false
+}
+
+/// Unreadable characters it takes to be more than bullets and arrows.
+const FEW_UNREADABLE: u64 = 20
+/// And how many different ones: a bullet font has two or three, a row of leaders one.
+const FEW_KINDS: u64 = 5
+const MAX_CHECKED_FONTS: u64 = 256
+/// Characters it takes to judge a layer.
+const FEW_SIGNS: u64 = 10
+
+const SIGN_LETTER: u8 = 0
+const SIGN_UPPER: u8 = 1
+const SIGN_DIGIT: u8 = 2
+/// ASCII punctuation, dashes and quotation marks.
+const SIGN_MARK: u8 = 3
+/// Signs that stand on their own: mathematics, currency, boxes, trade marks.
+const SIGN_SYMBOL: u8 = 4
+/// Scripts written without spaces between words.
+const SIGN_HAN: u8 = 5
+/// Marks that join parts of a word, an address or a file name.
+const SIGN_JOIN: u8 = 6
+/// A letter outside ASCII: its case is not looked up.
+const SIGN_OTHER: u8 = 7
+
+priv fn sign_class(t: [u8]) -> u8 {
+    let b = t[0]
+    if b < 0x80 {
+        return if b >= 'a' && b <= 'z' { SIGN_LETTER } else if b >= 'A' && b <= 'Z' { SIGN_UPPER } else if is_digit(b) { SIGN_DIGIT } else if b == '-' || b == 39 || b == '.' || b == '/' || b == '@' || b == '_' || b == ':' || b == '&' || b == '=' { SIGN_JOIN } else { SIGN_MARK }
+    }
+    let c = code_point(t)
+    if c < 0xc0 {
+        // the raised a, o and the micro sign are written in words
+        return if c == 0xaa || c == 0xba || c == 0xb5 { SIGN_OTHER } else if c == 0xab || c == 0xbb || c == 0xb7 || c == 0xb0 { SIGN_MARK } else { SIGN_SYMBOL }
+    }
+    if c == 0xd7 || c == 0xf7 {
+        return SIGN_SYMBOL
+    }
+    if c >= 0x2010 && c <= 0x2027 {
+        // hyphens, dashes and the apostrophe
+        return if c <= 0x2015 || c == 0x2019 { SIGN_JOIN } else { SIGN_MARK }
+    }
+    if c >= 0x2030 && c < 0x2c00 {
+        return SIGN_SYMBOL
+    }
+    if (c >= 0x3400 && c < 0xa000) || (c >= 0x3040 && c < 0x3100) || (c >= 0x20000 && c < 0x32000) {
+        return SIGN_HAN
+    }
+    if (c >= 0x3000 && c < 0x3040) || (c >= 0xff00 && c < 0xff66) {
+        return SIGN_MARK
+    }
+    SIGN_OTHER
+}
+
+priv fn letter_class(class: u8) -> bool {
+    class == SIGN_LETTER || class == SIGN_UPPER || class == SIGN_OTHER
+}
+
+priv fn code_point(t: [u8]) -> u32 {
+    let b = t[0].to_u32()
+    if b < 0x80 || t.len() < 2 {
+        return b
+    }
+    if b < 0xe0 || t.len() < 3 {
+        return ((b & 31) << 6) | (t[1].to_u32() & 63)
+    }
+    if b < 0xf0 || t.len() < 4 {
+        return ((b & 15) << 12) | ((t[1].to_u32() & 63) << 6) | (t[2].to_u32() & 63)
+    }
+    ((b & 7) << 18) | ((t[1].to_u32() & 63) << 12) | ((t[2].to_u32() & 63) << 6) | (t[3].to_u32() & 63)
+}
+
+/// Counts over the words of a text layer.
+@derive(Copy)
+priv struct LayerCount {
+    /// Characters outside numbers, and those in words that nobody writes.
+    signs: u64 = 0
+    odd: u64 = 0
+    /// Characters in words of one or two letters.
+    short: u64 = 0
+    han: u64 = 0
+    /// Runs of characters of scripts without spaces, and pieces in other scripts among them.
+    runs: u64 = 0
+    pieces: u64 = 0
+}
+
+/// A word in hand: the classes of its characters.
+priv struct WordInHand {
+    classes: Vec<u8> = []
+    font: u64 = 0
+    one_font: bool = true
+    layer: u64 = 0
+    /// Nothing but small letters after the first: most words, and nothing to look for in them.
+    plain: bool = true
+}
+
+priv fn WordInHand.close(mut w: WordInHand, mut fonts: Vec<FontCheck>, mut count: LayerCount) {
+    if w.classes.len() == 0 {
+        return
+    }
+    if w.plain && w.layer == 0 {
+        if w.classes.len() >= 2 && w.one_font && w.font < fonts.len() {
+            fonts[w.font].words += 1
+        }
+        w.classes.clear()
+        w.one_font = true
+        return
+    }
+    // marks around a word belong to the sentence
+    let from: u64 = 0
+    let to = w.classes.len()
+    while from < to && (w.classes[from] == SIGN_MARK || w.classes[from] == SIGN_JOIN) {
+        from += 1
+    }
+    while to > from && (w.classes[to - 1] == SIGN_MARK || w.classes[to - 1] == SIGN_JOIN) {
+        to -= 1
+    }
+    let letters: u64 = 0
+    let digits: u64 = 0
+    let han: u64 = 0
+    let symbols: u64 = 0
+    let marks: u64 = 0
+    let rises: u64 = 0
+    let inside = false
+    let pierced = false
+    for i in from..to {
+        let c = w.classes[i]
+        if letter_class(c) {
+            letters += 1
+            if c == SIGN_UPPER && i > from && w.classes[i - 1] == SIGN_LETTER {
+                rises += 1
+            }
+        } else if c == SIGN_DIGIT {
+            digits += 1
+        } else if c == SIGN_HAN {
+            han += 1
+        } else if c == SIGN_SYMBOL {
+            symbols += 1
+            if i > from && i + 1 < to && letter_class(w.classes[i - 1]) && letter_class(w.classes[i + 1]) {
+                inside = true
+            }
+        } else {
+            marks += 1
+            if c == SIGN_MARK && i > from && i + 1 < to && letter_class(w.classes[i - 1]) && letter_class(w.classes[i + 1]) {
+                pierced = true
+            }
+        }
+    }
+    let n = to - from
+    if letters >= 2 && w.one_font && w.font < fonts.len() {
+        let k = w.font
+        fonts[k].words += 1
+        if inside {
+            fonts[k].broken += 1
+        }
+    }
+    if w.layer * 2 > w.classes.len() {
+        if han > 0 {
+            count.runs += 1
+            count.han += han
+            count.pieces += if letters + symbols > 0 { 1 } else { 0 }
+        } else if letters > 0 || digits == 0 {
+            count.pieces += 1
+        }
+        let whole = if n > 0 { n } else { w.classes.len() }
+        // a number with its marks says nothing about the words
+        if han == 0 && !(digits > 0 && letters + symbols == 0) {
+            count.signs += whole
+            let odd = letters <= 1 || symbols * 4 > n || rises >= 1 || pierced || marks * 3 > n || (digits > 0 && letters > 0 && n <= 4)
+            count.odd += if odd { whole } else { 0 }
+            count.short += if letters <= 2 { whole } else { 0 }
+        }
+    }
+    w.classes.clear()
+    w.layer = 0
+    w.one_font = true
+    w.plain = true
+}
+
+/// Reads through the characters of a page in the order they were drawn. `centres` gets the middle of
+/// each readable one, on a page with pictures.
+pub fn check_wording(page: PageContent, mut centres: Vec<(f64, f64)>) -> Wording {
+    let result = Wording {}
+    let fonts: Vec<FontCheck> = []
+    let count = LayerCount {}
+    let current: u64 = 0
+    let font_here: u32 = 0
+    let letters_here: u64 = 0
+    let word = WordInHand {}
+    let text: [u8] = page.text.view_of()
+    // characters drawn after this many lie over every picture that could hide them
+    let covered: u64 = 0
+    let pictures = page.images.len() > 0
+    for picture in page.images {
+        if !picture.sheer && picture.after.to_u64() > covered {
+            covered = picture.after.to_u64()
+        }
+    }
+    for i in 0..page.chars.len() {
+        let c = page.chars[i]
+        let t: [u8] = text[c.at.to_u64()..c.at.to_u64() + c.len.to_u64()]
+        if t.len() == 0 || is_blank(t) {
+            word.close(mut fonts, mut count)
+            continue
+        }
+        // a font is judged on its own: one that fails can hide among sound ones
+        if c.font != font_here || fonts.len() == 0 {
+            if fonts.len() > 0 {
+                fonts[current].letters += letters_here
+            }
+            letters_here = 0
+            font_here = c.font
+            current = 0
+            while current < fonts.len() && fonts[current].id != c.font {
+                current += 1
+            }
+            if current == fonts.len() {
+                if current < MAX_CHECKED_FONTS {
+                    fonts.push(FontCheck { id: c.font })
+                } else {
+                    // the rest are judged together
+                    current -= 1
+                }
+            }
+        }
+        if word.classes.len() > 0 {
+            let p = page.chars[i - 1]
+            // how far it is from the one before, along the writing
+            let gap = if c.direction == 1 { p.top - c.bottom } else if c.direction == 2 { p.x0 - c.x1 } else if c.direction == 3 { c.top - p.bottom } else { c.x0 - p.x1 }
+            let straight = c.direction >= 4 || (std.f64.abs(c.base - p.base) <= 0.4 * c.size && gap <= 0.2 * c.size && gap >= -2.0 * c.size)
+            if !straight || p.direction != c.direction {
+                word.close(mut fonts, mut count)
+            }
+        }
+        let readable = readable_text(t)
+        let k = current
+        letters_here += 1
+        if !readable && c.shade & CHAR_UNSEEN == 0 {
+            fonts[k].unreadable += 1
+            let mark: u64 = 14695981039346656037
+            // characters without a code of their own still differ in width
+            mark = (mark ^ std.f64.clamp((c.x1 - c.x0) * 10.0, 0.0, 10000.0).to_u64()).wrapping_mul(1099511628211)
+            for b in t {
+                mark = (mark ^ b.to_u64()).wrapping_mul(1099511628211)
+            }
+            if fonts[k].kinds.len() < FEW_KINDS && !fonts[k].kinds.contains(mark) {
+                fonts[k].kinds.push(mark)
+            }
+            let here = Box4 { x0: c.x0, y0: c.top, x1: c.x1, y1: c.bottom }
+            fonts[k].box = .Some(if fonts[k].box is .Some(b) { union_of(b, here) } else { here })
+        }
+        if !readable {
+            result.unreadable += 1
+            word.close(mut fonts, mut count)
+            continue
+        }
+        result.readable += 1
+        if pictures {
+            centres.push(((c.x0 + c.x1) * 0.5, (c.top + c.bottom) * 0.5))
+        }
+        if word.classes.len() == 0 {
+            word.font = current
+        } else if word.font != current {
+            word.one_font = false
+        }
+        let class = sign_class(t)
+        if class != SIGN_LETTER && (class != SIGN_UPPER || word.classes.len() > 0) {
+            word.plain = false
+        }
+        word.classes.push(class)
+        if (i < covered || c.shade & CHAR_UNSEEN != 0) && in_layer(page, i) {
+            word.layer += 1
+            result.layer += 1
+        }
+        if word.classes.len() >= 200 {
+            word.close(mut fonts, mut count)
+        }
+    }
+    word.close(mut fonts, mut count)
+    if fonts.len() > 0 {
+        fonts[current].letters += letters_here
+    }
+    let whole = page.geometry.box
+    let letters: u64 = 0
+    let unreadable: u64 = 0
+    let kinds: u64 = 0
+    for f in fonts {
+        letters += f.letters
+        unreadable += f.unreadable
+        kinds += f.kinds.len()
+    }
+    // on a page with little text, most of it unreadable, a few characters are what there is
+    if unreadable * 2 > letters && unreadable >= FEW_SIGNS && kinds >= FEW_KINDS {
+        for f in fonts {
+            if f.box is .Some(b) {
+                result.undecoded = .Some(if result.undecoded is .Some(a) { union_of(a, b) } else { b })
+            }
+        }
+    }
+    for f in fonts {
+        // bullets and rules: few kinds. A font that lost its table: many
+        let lost = f.unreadable >= FEW_UNREADABLE && f.kinds.len() >= FEW_KINDS && f.unreadable * 10 >= f.letters
+        // a font with a private order of letters shows as words with signs in them
+        let scrambled = f.broken >= 10 && f.broken * 5 >= f.words
+        if lost || scrambled {
+            let box = if f.box is .Some(b) { if scrambled { whole } else { b } } else { whole }
+            result.undecoded = .Some(if result.undecoded is .Some(a) { union_of(a, box) } else { box })
+        }
+    }
+    // Sound layers have up to 17 in 100 of their characters in words that nobody writes, bad ones 30
+    // and more. Words of one or two letters hold about an eighth of a text, and of handwriting taken
+    // for print a third.
+    let scraps = count.signs >= FEW_SIGNS && count.signs > count.han && (count.odd * 10 >= count.signs * 3 || count.short * 3 >= count.signs)
+    // scripts without spaces: every character on its own, with bits of other scripts strewn in
+    let strewn = count.han >= FEW_SIGNS && count.han < count.runs * 2 && count.pieces * 20 >= count.runs
+    result.layer_poor = result.layer >= FEW_SIGNS && (scraps || strewn)
+    result
+}
+
+/// Whether a character belongs to the text layer of a picture: not seen itself, or painted over.
+priv fn in_layer(page: PageContent, i: u64) -> bool {
+    let c = page.chars[i]
+    let unseen = c.shade & CHAR_UNSEEN != 0
+    let x = (c.x0 + c.x1) * 0.5
+    let y = (c.top + c.bottom) * 0.5
+    let looked: u64 = 0
+    for picture in page.images {
+        looked += 1
+        if looked > 64 {
+            break
+        }
+        let b = picture.seen
+        if x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 && (unseen || (picture.after.to_u64() > i && !picture.sheer)) {
+            return true
+        }
+    }
+    false
+}

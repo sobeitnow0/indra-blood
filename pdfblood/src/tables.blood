@@ -1,0 +1,1139 @@
+// Table finding: edges from drawn paths or aligned words, snapped and joined; their intersections;
+// the cells between them; and the text of each cell.
+namespace pdfblood
+
+pub const MAX_EDGES: u64 = 400_000
+pub const MAX_INTERSECTIONS: u64 = 400_000
+pub const MAX_STRATEGY_WORDS: u64 = 100_000
+pub const MAX_TABLE_WORK: u64 = 400_000_000
+pub const MAX_CELLS: u64 = 2_000_000
+
+/// Lines whose slope is below this are still horizontal (or vertical): about two degrees.
+const STRAIGHT: f64 = 0.035
+/// A filled rectangle no thicker than this is one rule.
+const THIN: f64 = 4.0
+
+/// A cell of the grid: absent where no cell starts.
+@derive(Copy)
+pub struct CellText {
+    present: bool
+    at: u64
+    len: u64
+}
+
+pub struct Table {
+    rows: u64
+    cols: u64
+    /// `rows * cols` cells, row by row.
+    cells: Vec<CellText>
+    box: Box4
+    /// The left edge of each column and the top of each row.
+    lefts: Vec<f64>
+    tops: Vec<f64>
+}
+
+pub struct Tables {
+    tables: Vec<Table> = []
+    text: Vec<u8> = []
+}
+
+/// A vertical edge at `pos` from `start` (top) to `end`, or a horizontal one from left to right.
+@derive(Copy)
+pub struct Edge {
+    pos: f64
+    start: f64
+    end: f64
+}
+
+pub struct Edges {
+    vertical: Vec<Edge> = []
+    horizontal: Vec<Edge> = []
+}
+
+pub fn too_large() -> PdfError {
+    PdfError.new(.LimitExceeded, "the table search would exceed a limit; no table is returned for this page")
+}
+
+pub fn order_of(a: f64, b: f64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+// ---- Edges from paths ----
+
+/// Which painted shapes can be seen: a white or clear one only over something that is not.
+priv fn visible_shapes(shapes: [Shape]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(shapes.len())
+    let dark: Vec<Box4> = []
+    for s in shapes {
+        let filled = s.paint & PAINT_FILL != 0 && s.paint & PAINT_FILL_CLEAR == 0
+        let stroked = s.paint & PAINT_STROKE != 0 && s.paint & (PAINT_STROKE_CLEAR | PAINT_STROKE_WHITE) == 0
+        let coloured = filled && s.paint & PAINT_FILL_WHITE == 0
+        let seen = stroked || coloured
+        if !seen {
+            // white paint shows on a darker area
+            let white_fill = filled
+            let white_stroke = s.paint & PAINT_STROKE != 0 && s.paint & PAINT_STROKE_CLEAR == 0
+            if white_fill || white_stroke {
+                for d in dark {
+                    let w = std.f64.min(s.x1, d.x1) - std.f64.max(s.x0, d.x0)
+                    let h = std.f64.min(s.bottom, d.y1) - std.f64.max(s.top, d.y0)
+                    if w >= 0.0 && h >= 0.0 && w + h > 0.0 {
+                        seen = true
+                        break
+                    }
+                }
+            }
+        }
+        if coloured && s.x1 - s.x0 > THIN && s.bottom - s.top > THIN && dark.len() < 2000 {
+            dark.push(Box4 { x0: s.x0, y0: s.top, x1: s.x1, y1: s.bottom })
+        }
+        out.push(seen)
+    }
+    out
+}
+
+pub const EDGES_ALL: u8 = 0
+/// Lines only, as the `lines_strict` strategy wants.
+pub const EDGES_LINES: u8 = 1
+/// What is drawn as a rule or a frame, without the sides of shaded areas.
+pub const EDGES_RULES: u8 = 2
+
+/// The edges of the drawn shapes, lines first, then rectangle sides, then curve pieces.
+pub fn drawn_edges(page: PageContent, rules: Rules, which: u8, mut out: Edges) {
+    let invisible = rules.has(RULE_INVISIBLE)
+    let slanted = rules.has(RULE_SLANTED)
+    let thin = rules.has(RULE_THIN_RECTS)
+    let seen: Vec<bool> = if invisible { visible_shapes(page.shapes.view_of()) } else { [] }
+    for i in 0..page.shapes.len() {
+        let s = page.shapes[i]
+        if s.kind != SHAPE_LINE || s.paint & PAINT_NOTE != 0 || (invisible && !seen[i]) {
+            continue
+        }
+        if slanted {
+            let dx = s.x1 - s.x0
+            let dy = s.bottom - s.top
+            if dy <= STRAIGHT * dx {
+                let y = if dy == 0.0 { s.top } else { (s.top + s.bottom) * 0.5 }
+                out.horizontal.push(Edge { pos: y, start: s.x0, end: s.x1 })
+            } else if dx <= STRAIGHT * dy {
+                let x = if dx == 0.0 { s.x0 } else { (s.x0 + s.x1) * 0.5 }
+                out.vertical.push(Edge { pos: x, start: s.top, end: s.bottom })
+            }
+        } else if s.top == s.bottom {
+            out.horizontal.push(Edge { pos: s.top, start: s.x0, end: s.x1 })
+        } else {
+            out.vertical.push(Edge { pos: s.x0, start: s.top, end: s.bottom })
+        }
+    }
+    if which == EDGES_LINES {
+        return
+    }
+    for i in 0..page.shapes.len() {
+        let s = page.shapes[i]
+        if s.kind != SHAPE_RECT || s.paint & PAINT_NOTE != 0 || (invisible && !seen[i]) {
+            continue
+        }
+        let w = s.x1 - s.x0
+        let h = s.bottom - s.top
+        if thin && s.paint & PAINT_FILL != 0 && (w <= THIN || h <= THIN) {
+            if h <= w {
+                out.horizontal.push(Edge { pos: (s.top + s.bottom) * 0.5, start: s.x0, end: s.x1 })
+            } else {
+                out.vertical.push(Edge { pos: (s.x0 + s.x1) * 0.5, start: s.top, end: s.bottom })
+            }
+            continue
+        }
+        if which == EDGES_RULES && (s.paint & PAINT_STROKE == 0 || s.paint & PAINT_STROKE_CLEAR != 0) {
+            continue
+        }
+        out.horizontal.push(Edge { pos: s.top, start: s.x0, end: s.x1 })
+        out.horizontal.push(Edge { pos: s.top + s.height, start: s.x0, end: s.x1 })
+        out.vertical.push(Edge { pos: s.x0, start: s.top, end: s.bottom })
+        out.vertical.push(Edge { pos: s.x1, start: s.top, end: s.bottom })
+    }
+    for i in 0..page.shapes.len() {
+        let s = page.shapes[i]
+        if s.kind != SHAPE_CURVE || s.paint & PAINT_NOTE != 0 || (invisible && !seen[i]) || s.count < 2 {
+            continue
+        }
+        let first = s.first.to_u64()
+        for k in first + 1..first + s.count.to_u64() {
+            let a = page.points[k - 1]
+            let b = page.points[k]
+            if a.x == b.x {
+                out.vertical.push(Edge { pos: a.x, start: std.f64.min(a.y, b.y), end: std.f64.max(a.y, b.y) })
+            } else if a.y == b.y {
+                out.horizontal.push(Edge { pos: a.y, start: std.f64.min(a.x, b.x), end: std.f64.max(a.x, b.x) })
+            }
+        }
+    }
+}
+
+// ---- Edges from words ----
+
+@derive(Copy)
+priv struct Cluster {
+    kind: u8
+    from: u64
+    count: u64
+    position: f64
+}
+
+/// Groups values that lie within 1 pt of the one before, appending each group to `clusters`.
+priv fn cluster_values(values: [f64], kind: u8, mut members: Vec<u32>, mut clusters: Vec<Cluster>) {
+    let order: Vec<(f64, u32)> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        order.push((values[i], i.to_u32()))
+    }
+    order.sort_by { a, b => if a.0 != b.0 { order_of(a.0, b.0) } else { a.1.cmp(b.1) } }
+    let from = members.len()
+    for i in 0..order.len() {
+        if i > 0 && order[i].0 > order[i - 1].0 + 1.0 {
+            clusters.push(Cluster { kind, from, count: members.len() - from, position: order[i - 1].0 })
+            from = members.len()
+        }
+        members.push(order[i].1)
+    }
+    if members.len() > from {
+        clusters.push(Cluster { kind, from, count: members.len() - from, position: order[order.len() - 1].0 })
+    }
+}
+
+priv fn cluster_box(words: WordList, members: [u32]) -> Box4 {
+    let first = words.words[members[0].to_u64()]
+    let box = Box4 { x0: first.x0, y0: first.top, x1: first.x1, y1: first.bottom }
+    for m in members {
+        let w = words.words[m.to_u64()]
+        box.x0 = std.f64.min(box.x0, w.x0)
+        box.y0 = std.f64.min(box.y0, w.top)
+        box.x1 = std.f64.max(box.x1, w.x1)
+        box.y1 = std.f64.max(box.y1, w.bottom)
+    }
+    box
+}
+
+priv fn boxes_overlap(a: Box4, b: Box4) -> bool {
+    let w = std.f64.min(a.x1, b.x1) - std.f64.max(a.x0, b.x0)
+    let h = std.f64.min(a.y1, b.y1) - std.f64.max(a.y0, b.y0)
+    w >= 0.0 && h >= 0.0 && w + h > 0.0
+}
+
+priv fn word_vertical_edges(words: WordList, least: u64, mut out: Vec<Edge>) fails { PdfError } {
+    let n = words.words.len()
+    let values: Vec<f64> = Vec.with_capacity(n)
+    let members: Vec<u32> = []
+    let clusters: Vec<Cluster> = []
+    for kind in 0u8..3 {
+        values.clear()
+        for w in words.words {
+            values.push(if kind == 0 { w.x0 } else if kind == 1 { w.x1 } else { (w.x0 + w.x1) * 0.5 })
+        }
+        cluster_values(values.view_of(), kind, mut members, mut clusters)
+    }
+    clusters.sort_by { a, b =>
+        if a.count != b.count {
+            b.count.cmp(a.count)
+        } else if a.kind != b.kind {
+            a.kind.cmp(b.kind)
+        } else {
+            order_of(a.position, b.position)
+        }
+    }
+    let kept: Vec<Box4> = []
+    let work: u64 = 0
+    for c in clusters {
+        if c.count < least {
+            break
+        }
+        let box = cluster_box(words, members.view_of()[c.from..c.from + c.count])
+        let free = true
+        work += kept.len()
+        if work > MAX_TABLE_WORK {
+            fail too_large()
+        }
+        for other in kept {
+            if boxes_overlap(box, other) {
+                free = false
+                break
+            }
+        }
+        if free {
+            kept.push(box)
+        }
+    }
+    if kept.len() == 0 {
+        return
+    }
+    let top = kept[0].y0
+    let bottom = kept[0].y1
+    let right = kept[0].x1
+    for b in kept {
+        top = std.f64.min(top, b.y0)
+        bottom = std.f64.max(bottom, b.y1)
+        right = std.f64.max(right, b.x1)
+    }
+    for b in kept {
+        out.push(Edge { pos: b.x0, start: top, end: bottom })
+    }
+    out.push(Edge { pos: right, start: top, end: bottom })
+}
+
+priv fn word_horizontal_edges(words: WordList, least: u64, mut out: Vec<Edge>) {
+    let values: Vec<f64> = []
+    for w in words.words {
+        values.push(w.top)
+    }
+    let members: Vec<u32> = []
+    let clusters: Vec<Cluster> = []
+    cluster_values(values.view_of(), 0, mut members, mut clusters)
+    let boxes: Vec<Box4> = []
+    for c in clusters {
+        if c.count >= least {
+            boxes.push(cluster_box(words, members.view_of()[c.from..c.from + c.count]))
+        }
+    }
+    if boxes.len() == 0 {
+        return
+    }
+    let left = boxes[0].x0
+    let right = boxes[0].x1
+    for b in boxes {
+        left = std.f64.min(left, b.x0)
+        right = std.f64.max(right, b.x1)
+    }
+    for b in boxes {
+        out.push(Edge { pos: b.y0, start: left, end: right })
+        out.push(Edge { pos: b.y1, start: left, end: right })
+    }
+}
+
+/// Drops the column boundaries that would cut through a word.
+priv fn keep_clear_boundaries(words: WordList, mut edges: Vec<Edge>) fails { PdfError } {
+    if words.words.len() * edges.len() > MAX_TABLE_WORK {
+        fail too_large()
+    }
+    let kept: u64 = 0
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let clear = for w in words.words {
+            if w.x0 < e.pos - 0.5 && w.x1 > e.pos + 0.5 && w.top < e.end && w.bottom > e.start {
+                break false
+            }
+        } else {
+            true
+        }
+        if clear {
+            edges[kept] = e
+            kept += 1
+        }
+    }
+    edges.truncate(kept)
+}
+
+// ---- Snap, join, filter ----
+
+/// Moves every edge of a group of near positions to the group's mean.
+pub fn snap(mut edges: Vec<Edge>, tolerance: f64) {
+    edges.sort_by { a, b => order_of(a.pos, b.pos) }
+    let n = edges.len()
+    let from: u64 = 0
+    while from < n {
+        let to = from + 1
+        while to < n && edges[to].pos <= edges[to - 1].pos + tolerance {
+            to += 1
+        }
+        // compensated (Neumaier) summation
+        let sum: f64 = 0.0
+        let carry: f64 = 0.0
+        for i in from..to {
+            let v = edges[i].pos
+            let t = sum + v
+            if std.f64.abs(sum) >= std.f64.abs(v) {
+                carry += (sum - t) + v
+            } else {
+                carry += (v - t) + sum
+            }
+            sum = t
+        }
+        let mean = (sum + carry) / (to - from).to_f64()
+        // moved by the difference, as pdfplumber moves its objects: the last bit may stay apart
+        for i in from..to {
+            edges[i].pos = edges[i].pos + (mean - edges[i].pos)
+        }
+        from = to
+    }
+}
+
+/// Merges collinear pieces no more than `tolerance` apart and drops what stays short.
+pub fn join(mut edges: Vec<Edge>, tolerance: f64, min_length: f64) {
+    edges.sort_by { a, b => if a.pos != b.pos { order_of(a.pos, b.pos) } else if a.start != b.start { order_of(a.start, b.start) } else { order_of(a.end, b.end) } }
+    let kept: u64 = 0
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if kept > 0 && edges[kept - 1].pos == e.pos && e.start <= edges[kept - 1].end + tolerance {
+            if e.end > edges[kept - 1].end {
+                edges[kept - 1].end = e.end
+            }
+        } else {
+            edges[kept] = e
+            kept += 1
+        }
+    }
+    edges.truncate(kept)
+    let long: u64 = 0
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.end - e.start >= min_length {
+            edges[long] = e
+            long += 1
+        }
+    }
+    edges.truncate(long)
+}
+
+/// Rules that run past the outermost vertical lines, all alike, with a line inside: close the table
+/// at their ends.
+priv fn close_open_borders(mut vertical: Vec<Edge>, horizontal: Vec<Edge>, tolerance: f64) {
+    if horizontal.len() < 3 || horizontal.len() > 4000 || vertical.len() == 0 || vertical.len() > 4000 {
+        return
+    }
+    let order: Vec<Edge> = []
+    for h in horizontal {
+        order.push(h)
+    }
+    order.sort_by { a, b => if a.start != b.start { order_of(a.start, b.start) } else if a.end != b.end { order_of(a.end, b.end) } else { order_of(a.pos, b.pos) } }
+    let added: Vec<Edge> = []
+    let from: u64 = 0
+    while from < order.len() {
+        let to = from + 1
+        while to < order.len() && std.f64.abs(order[to].start - order[from].start) <= tolerance && std.f64.abs(order[to].end - order[from].end) <= tolerance {
+            to += 1
+        }
+        if to - from >= 3 {
+            let left = order[from].start
+            let right = order[from].end
+            let top = order[from].pos
+            let bottom = order[from].pos
+            for i in from..to {
+                top = std.f64.min(top, order[i].pos)
+                bottom = std.f64.max(bottom, order[i].pos)
+            }
+            let inside = false
+            let bordered = false
+            for v in vertical {
+                let crossed: u64 = 0
+                for i in from..to {
+                    if v.start <= order[i].pos + tolerance && v.end >= order[i].pos - tolerance {
+                        crossed += 1
+                    }
+                }
+                if crossed < 2 {
+                    continue
+                }
+                if v.pos > left + tolerance && v.pos < right - tolerance {
+                    if crossed == to - from {
+                        inside = true
+                    }
+                } else if std.f64.abs(v.pos - left) <= tolerance || std.f64.abs(v.pos - right) <= tolerance {
+                    bordered = true
+                }
+            }
+            if inside && !bordered {
+                added.push(Edge { pos: left, start: top, end: bottom })
+                added.push(Edge { pos: right, start: top, end: bottom })
+            }
+        }
+        from = to
+    }
+    for e in added {
+        vertical.push(e)
+    }
+}
+
+// ---- Intersections and cells ----
+
+/// An intersection, and the chains of edges through it.
+@derive(Copy)
+pub struct Meet {
+    x: f64
+    y: f64
+    vertical: u32
+    horizontal: u32
+}
+
+pub struct Grid {
+    points: Vec<Meet> = []
+    /// Linked lists of edge numbers: (edge, next); 0 ends.
+    chain: Vec<(u32, u32)> = []
+}
+
+@derive(Copy)
+priv struct Crossing {
+    x: f64
+    y: f64
+    vertical: u32
+    horizontal: u32
+}
+
+/// Every place where a vertical and a horizontal edge cross, sorted by x then y.
+pub fn intersections(vertical: Vec<Edge>, horizontal: Vec<Edge>, ix: f64, iy: f64, mut grid: Grid) fails { PdfError } {
+    let found: Vec<Crossing> = []
+    let work: u64 = 0
+    let n = horizontal.len()
+    for v in 0..vertical.len() {
+        let e = vertical[v]
+        // `horizontal` is sorted by position
+        let low: u64 = 0
+        let high = n
+        while low < high {
+            let mid = (low + high) / 2
+            if horizontal[mid].pos + iy < e.start {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let h = low
+        while h < n {
+            let other = horizontal[h]
+            if !(e.start <= other.pos + iy) {
+                h += 1
+                continue
+            }
+            if !(e.end >= other.pos - iy) {
+                break
+            }
+            work += 1
+            if work > MAX_TABLE_WORK {
+                fail too_large()
+            }
+            if e.pos >= other.start - ix && e.pos <= other.end + ix {
+                if found.len() >= MAX_INTERSECTIONS {
+                    fail too_large()
+                }
+                found.push(Crossing { x: e.pos, y: other.pos, vertical: v.to_u32(), horizontal: h.to_u32() })
+            }
+            h += 1
+        }
+    }
+    found.sort_by { a, b => if a.x != b.x { order_of(a.x, b.x) } else if a.y != b.y { order_of(a.y, b.y) } else if a.vertical != b.vertical { a.vertical.cmp(b.vertical) } else { a.horizontal.cmp(b.horizontal) } }
+    grid.chain.push((0u32, 0u32))
+    for c in found {
+        let n = grid.points.len()
+        if n == 0 || grid.points[n - 1].x != c.x || grid.points[n - 1].y != c.y {
+            grid.points.push(Meet { x: c.x, y: c.y, vertical: 0, horizontal: 0 })
+        }
+        let at = grid.points.len() - 1
+        let head = grid.points[at].vertical
+        if head == 0 || grid.chain[head.to_u64()].0 != c.vertical {
+            grid.points[at].vertical = grid.chain.len().to_u32()
+            grid.chain.push((c.vertical, head))
+        }
+        let head = grid.points[at].horizontal
+        if head == 0 || grid.chain[head.to_u64()].0 != c.horizontal {
+            grid.points[at].horizontal = grid.chain.len().to_u32()
+            grid.chain.push((c.horizontal, head))
+        }
+    }
+}
+
+/// Whether two chains name a common edge.
+priv fn connected(grid: Grid, a: u32, b: u32, mut work: u64) -> bool {
+    let i = a
+    while i != 0 {
+        let edge = grid.chain[i.to_u64()]
+        let j = b
+        while j != 0 {
+            let other = grid.chain[j.to_u64()]
+            work += 1
+            if other.0 == edge.0 {
+                return true
+            }
+            j = other.1
+        }
+        i = edge.1
+    }
+    false
+}
+
+/// A cell, by its corner points: top-left, top-right, bottom-left, bottom-right.
+@derive(Copy)
+pub struct Cell {
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+}
+
+priv fn point_at(grid: Grid, x: f64, y: f64) -> Option<u64> {
+    let low: u64 = 0
+    let high = grid.points.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let p = grid.points[mid]
+        if p.x < x || (p.x == x && p.y < y) {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < grid.points.len() && grid.points[low].x == x && grid.points[low].y == y {
+        .Some(low)
+    } else {
+        .None
+    }
+}
+
+pub fn find_cells(grid: Grid) -> Vec<Cell> fails { PdfError } {
+    let n = grid.points.len()
+    // the points of each row, in order of x
+    let rows: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        rows.push(i.to_u32())
+    }
+    rows.sort_by { a, b =>
+        let p = grid.points[a.to_u64()]
+        let q = grid.points[b.to_u64()]
+        if p.y != q.y { order_of(p.y, q.y) } else { order_of(p.x, q.x) }
+    }
+    let place: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        place[rows[i].to_u64()] = i.to_u32()
+    }
+    let cells: Vec<Cell> = []
+    let work: u64 = 0
+    for p in 0..n {
+        let corner = grid.points[p]
+        let b = p + 1
+        let found = false
+        while !found && b < n && grid.points[b].x == corner.x {
+            let below = grid.points[b]
+            work += 1
+            if connected(grid, corner.vertical, below.vertical, mut work) {
+                let r = place[p].to_u64() + 1
+                while r < n {
+                    let right = grid.points[rows[r].to_u64()]
+                    if right.y != corner.y {
+                        break
+                    }
+                    work += 1
+                    if work > MAX_TABLE_WORK {
+                        fail too_large()
+                    }
+                    if connected(grid, corner.horizontal, right.horizontal, mut work) {
+                        if point_at(grid, right.x, below.y) is .Some(q) {
+                            let far = grid.points[q]
+                            if connected(grid, far.vertical, right.vertical, mut work) && connected(grid, far.horizontal, below.horizontal, mut work) {
+                                cells.push(Cell { a: p.to_u32(), b: rows[r], c: b.to_u32(), d: q.to_u32() })
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    r += 1
+                }
+            }
+            if work > MAX_TABLE_WORK {
+                fail too_large()
+            }
+            b += 1
+        }
+    }
+    cells
+}
+
+priv fn root_of(mut parent: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while parent[at.to_u64()] != at {
+        let up = parent[parent[at.to_u64()].to_u64()]
+        parent[at.to_u64()] = up
+        at = up
+    }
+    at
+}
+
+@derive(Copy)
+pub struct Member {
+    group: u32
+    x0: f64
+    top: f64
+    x1: f64
+    bottom: f64
+}
+
+@derive(Copy)
+pub struct Span {
+    from: u64
+    to: u64
+    top: f64
+    left: f64
+}
+
+/// Cells that share a corner, transitively, form a table if they are `least` or more; tables are
+/// ordered by their first corner.
+pub fn group_cells(grid: Grid, cells: Vec<Cell>, least: u64) -> (Vec<Member>, Vec<Span>) {
+    let n = grid.points.len()
+    let parent: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        parent.push(i.to_u32())
+    }
+    for cell in cells {
+        let a = root_of(mut parent, cell.a)
+        for other in [cell.b, cell.c, cell.d] {
+            let o = root_of(mut parent, other)
+            if o != a {
+                parent[o.to_u64()] = a
+            }
+        }
+    }
+    let members: Vec<Member> = Vec.with_capacity(cells.len())
+    for cell in cells {
+        let group = root_of(mut parent, cell.a)
+        let p = grid.points[cell.a.to_u64()]
+        let q = grid.points[cell.d.to_u64()]
+        members.push(Member { group, x0: p.x, top: p.y, x1: q.x, bottom: q.y })
+    }
+    members.sort_by { a, b => if a.group != b.group { a.group.cmp(b.group) } else if a.top != b.top { order_of(a.top, b.top) } else { order_of(a.x0, b.x0) } }
+    let spans: Vec<Span> = []
+    let from: u64 = 0
+    for i in 0..members.len() {
+        if i + 1 == members.len() || members[i + 1].group != members[i].group {
+            if i + 1 - from >= least {
+                spans.push(Span { from, to: i + 1, top: members[from].top, left: members[from].x0 })
+            }
+            from = i + 1
+        }
+    }
+    spans.sort_by { a, b => if a.top != b.top { order_of(a.top, b.top) } else { order_of(a.left, b.left) } }
+    (members, spans)
+}
+
+// ---- Text of the cells ----
+
+@derive(Copy)
+pub struct Centre {
+    x: f64
+    y: f64
+    index: u32
+}
+
+/// The words of a cell joined by spaces, one line per group of tops.
+pub fn cell_text(chars: [Char], pool: [u8], settings: WordSettings, rules: Rules, box: Box4, mut out: Vec<u8>) fails { PdfError } {
+    let words = extract_words(chars, pool, settings, rules)
+    if settings.layout {
+        layout_text(words, settings, box, rules, mut out)?
+        return
+    }
+    // groups from the top, the words of a group in their own order
+    let group = word_groups(words, settings.y_tolerance, rules)
+    let count = words.words.len()
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        order.push((group[i].to_u64() << 32) | i)
+    }
+    order.sort()
+    let start = out.len()
+    for i in 0..count {
+        let index = order[i] & 0xffffffff
+        if i > 0 && group[index] != group[order[i - 1] & 0xffffffff] {
+            out.push('\n')
+            start = out.len()
+        } else if out.len() > start {
+            out.push(' ')
+        }
+        let w = words.words[index]
+        for j in w.at..w.at + w.len {
+            out.push(words.text[j])
+        }
+    }
+}
+
+pub fn index_of(values: [f64], v: f64) -> u64 {
+    let low: u64 = 0
+    let high = values.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if values[mid] < v {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+pub fn extract_table(page: PageContent, centres: Vec<Centre>, members: [Member], settings: TableSettings, rules: Rules, mut found: Tables, mut work: u64) fails { PdfError } {
+    let xs: Vec<f64> = []
+    for m in members {
+        xs.push(m.x0)
+    }
+    xs.sort_by { a, b => order_of(a, b) }
+    let cols: u64 = 0
+    for i in 0..xs.len() {
+        if i == 0 || xs[i] != xs[cols - 1] {
+            xs[cols] = xs[i]
+            cols += 1
+        }
+    }
+    xs.truncate(cols)
+    let rows: u64 = 0
+    for i in 0..members.len() {
+        if i == 0 || members[i].top != members[i - 1].top {
+            rows += 1
+        }
+    }
+    if rows * cols > MAX_CELLS {
+        fail too_large()
+    }
+    let cells: Vec<CellText> = Vec.filled(rows * cols, CellText { present: false, at: 0, len: 0 })
+    let box = Box4 { x0: members[0].x0, y0: members[0].top, x1: members[0].x1, y1: members[0].bottom }
+    let row: u64 = 0
+    let from: u64 = 0
+    let chars: Vec<Char> = []
+    let inside: Vec<u32> = []
+    let tops: Vec<f64> = []
+    while from < members.len() {
+        let top = members[from].top
+        let to = from
+        let bottom = members[from].bottom
+        let left = members[from].x0
+        let right = members[from].x1
+        while to < members.len() && members[to].top == top {
+            bottom = std.f64.max(bottom, members[to].bottom)
+            left = std.f64.min(left, members[to].x0)
+            right = std.f64.max(right, members[to].x1)
+            to += 1
+        }
+        box.x0 = std.f64.min(box.x0, left)
+        box.x1 = std.f64.max(box.x1, right)
+        box.y1 = std.f64.max(box.y1, bottom)
+        // the characters whose centre lies in the row, in content order
+        inside.clear()
+        let low: u64 = 0
+        let high = centres.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if centres[mid].y < top {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let k = low
+        while k < centres.len() && centres[k].y < bottom {
+            if centres[k].x >= left && centres[k].x < right {
+                inside.push(centres[k].index)
+            }
+            k += 1
+        }
+        inside.sort()
+        work += (k - low) + inside.len() * (to - from)
+        if work > MAX_TABLE_WORK {
+            fail too_large()
+        }
+        for m in from..to {
+            let cell = members[m]
+            chars.clear()
+            for i in inside {
+                let c = page.chars[i.to_u64()]
+                let cx = (c.x0 + c.x1) * 0.5
+                let cy = (c.top + c.bottom) * 0.5
+                if cx >= cell.x0 && cx < cell.x1 && cy >= cell.top && cy < cell.bottom {
+                    chars.push(c)
+                }
+            }
+            let at = found.text.len()
+            if chars.len() > 0 {
+                let cell_box = Box4 { x0: cell.x0, y0: cell.top, x1: cell.x1, y1: cell.bottom }
+                cell_text(chars.view_of(), page.text.view_of(), settings.text, rules, cell_box, mut found.text)?
+            }
+            if found.text.len() > 200_000_000 {
+                fail too_large()
+            }
+            cells[row * cols + index_of(xs.view_of(), cell.x0)] = CellText { present: true, at, len: found.text.len() - at }
+        }
+        tops.push(top)
+        row += 1
+        from = to
+    }
+    found.tables.push(Table { rows, cols, cells, box, lefts: xs, tops })
+}
+
+/// Whether a table inferred from words has at least two rows and two columns with text.
+priv fn has_content(t: Table) -> bool {
+    let columns: u64 = 0
+    for c in 0..t.cols {
+        for r in 0..t.rows {
+            let cell = t.cells[r * t.cols + c]
+            if cell.present && cell.len > 0 {
+                columns += 1
+                break
+            }
+        }
+        if columns >= 2 {
+            break
+        }
+    }
+    let rows: u64 = 0
+    for r in 0..t.rows {
+        for c in 0..t.cols {
+            let cell = t.cells[r * t.cols + c]
+            if cell.present && cell.len > 0 {
+                rows += 1
+                break
+            }
+        }
+        if rows >= 2 {
+            break
+        }
+    }
+    columns >= 2 && rows >= 2
+}
+
+/// The cells of a ruled table, by row and then from the left.
+pub struct RuledCells {
+    box: Box4
+    cells: Vec<Box4> = []
+}
+
+/// Where the ruled tables of a page have their cells, without their text: what is needed to read the
+/// page in order. None when the drawing is too large to search.
+pub fn ruled_cells(page: PageContent, rules: Rules) -> Vec<RuledCells> {
+    let edges = Edges {}
+    drawn_edges(page, rules, EDGES_ALL, mut edges)
+    if edges.vertical.len() < 2 || edges.horizontal.len() < 2 || edges.vertical.len() + edges.horizontal.len() > MAX_EDGES {
+        return []
+    }
+    let near = TableSettings {}
+    snap(mut edges.vertical, near.snap_x_tolerance)
+    snap(mut edges.horizontal, near.snap_y_tolerance)
+    join(mut edges.vertical, near.join_y_tolerance, near.edge_min_length)
+    join(mut edges.horizontal, near.join_x_tolerance, near.edge_min_length)
+    if rules.has(RULE_OPEN_BORDER) {
+        close_open_borders(mut edges.vertical, edges.horizontal, near.intersection_x_tolerance)
+        edges.vertical.sort_by { a, b => if a.pos != b.pos { order_of(a.pos, b.pos) } else { order_of(a.start, b.start) } }
+    }
+    let grid = Grid {}
+    let crossed = try intersections(edges.vertical, edges.horizontal, near.intersection_x_tolerance, near.intersection_y_tolerance, mut grid)
+    if crossed is .Err(_) || grid.points.len() < 4 {
+        return []
+    }
+    let .Ok(cells) = try find_cells(grid) else { return [] }
+    let grouped = group_cells(grid, cells, 2)
+    let out: Vec<RuledCells> = []
+    for span in grouped.1 {
+        let first = grouped.0[span.from]
+        let table = RuledCells { box: Box4 { x0: first.x0, y0: first.top, x1: first.x1, y1: first.bottom } }
+        for i in span.from..span.to {
+            let m = grouped.0[i]
+            table.box = Box4 { x0: std.f64.min(table.box.x0, m.x0), y0: std.f64.min(table.box.y0, m.top), x1: std.f64.max(table.box.x1, m.x1), y1: std.f64.max(table.box.y1, m.bottom) }
+            table.cells.push(Box4 { x0: m.x0, y0: m.top, x1: m.x1, y1: m.bottom })
+        }
+        out.push(move table)
+    }
+    out
+}
+
+/// The tables of a page or of its crop `box`. `words` are the page's, made with the settings for tables, where they
+/// are known.
+pub fn find_tables(page: PageContent, words: Option<WordList>, settings: TableSettings, box: Box4, rules: Rules) -> Tables fails { PdfError } {
+    // given lines are for the strategies that say how to use them
+    let explicit = settings.explicit_vertical_lines.len() + settings.explicit_horizontal_lines.len() > 0
+    let auto = settings.vertical_strategy == STRATEGY_AUTO && settings.horizontal_strategy == STRATEGY_AUTO && rules.has(RULE_AUTO) && !explicit && !page.unordered
+    let vs = if settings.vertical_strategy == STRATEGY_AUTO { STRATEGY_LINES } else { settings.vertical_strategy }
+    let hs = if settings.horizontal_strategy == STRATEGY_AUTO { STRATEGY_LINES } else { settings.horizontal_strategy }
+    if auto {
+        // a page too large for the search by text is searched by its rules, as `lines` does
+        let outcome = try auto_tables(page, words, settings, rules)
+        match outcome {
+            .Ok(found) => return found.clone()
+            .Err(_) => {}
+        }
+    }
+    let edges = Edges {}
+    let drawn = Edges {}
+    let strict = Edges {}
+    if vs == STRATEGY_LINES || hs == STRATEGY_LINES {
+        drawn_edges(page, rules, EDGES_ALL, mut drawn)
+    }
+    if vs == STRATEGY_LINES_STRICT || hs == STRATEGY_LINES_STRICT {
+        drawn_edges(page, rules, EDGES_LINES, mut strict)
+    }
+    let by_words = vs == STRATEGY_TEXT || hs == STRATEGY_TEXT
+    let listed = WordList {}
+    if by_words {
+        listed = extract_words(page.chars.view_of(), page.text.view_of(), settings.text, rules)
+        if listed.words.len() > MAX_STRATEGY_WORDS {
+            fail too_large()
+        }
+    }
+    let prefilter = settings.edge_min_length_prefilter
+    if vs == STRATEGY_LINES || vs == STRATEGY_LINES_STRICT {
+        let source: [Edge] = if vs == STRATEGY_LINES { drawn.vertical.view_of() } else { strict.vertical.view_of() }
+        for e in source {
+            if e.end - e.start >= prefilter {
+                edges.vertical.push(e)
+            }
+        }
+    } else if vs == STRATEGY_TEXT {
+        word_vertical_edges(listed, settings.min_words_vertical, mut edges.vertical)?
+        if rules.has(RULE_PROSE) {
+            keep_clear_boundaries(listed, mut edges.vertical)?
+        }
+    }
+    if hs == STRATEGY_LINES || hs == STRATEGY_LINES_STRICT {
+        let source: [Edge] = if hs == STRATEGY_LINES { drawn.horizontal.view_of() } else { strict.horizontal.view_of() }
+        for e in source {
+            if e.end - e.start >= prefilter {
+                edges.horizontal.push(e)
+            }
+        }
+    } else if hs == STRATEGY_TEXT {
+        word_horizontal_edges(listed, settings.min_words_horizontal, mut edges.horizontal)
+    }
+    for x in settings.explicit_vertical_lines {
+        edges.vertical.push(Edge { pos: x, start: box.y0, end: box.y1 })
+    }
+    for y in settings.explicit_horizontal_lines {
+        edges.horizontal.push(Edge { pos: y, start: box.x0, end: box.x1 })
+    }
+    if edges.vertical.len() + edges.horizontal.len() > MAX_EDGES {
+        fail too_large()
+    }
+    if settings.snap_x_tolerance > 0.0 || settings.snap_y_tolerance > 0.0 {
+        snap(mut edges.vertical, settings.snap_x_tolerance)
+        snap(mut edges.horizontal, settings.snap_y_tolerance)
+    }
+    join(mut edges.vertical, settings.join_y_tolerance, settings.edge_min_length)
+    join(mut edges.horizontal, settings.join_x_tolerance, settings.edge_min_length)
+    if rules.has(RULE_OPEN_BORDER) && vs == STRATEGY_LINES && hs == STRATEGY_LINES {
+        close_open_borders(mut edges.vertical, edges.horizontal, std.f64.max(settings.intersection_x_tolerance, 1.0))
+        edges.vertical.sort_by { a, b => if a.pos != b.pos { order_of(a.pos, b.pos) } else { order_of(a.start, b.start) } }
+    }
+    let grid = Grid {}
+    intersections(edges.vertical, edges.horizontal, settings.intersection_x_tolerance, settings.intersection_y_tolerance, mut grid)?
+    let found = Tables {}
+    if grid.points.len() < 4 {
+        return found
+    }
+    let cells = find_cells(grid)?
+    let grouped = group_cells(grid, cells, 2)
+    let members: [Member] = grouped.0.view_of()
+    if grouped.1.len() == 0 {
+        return found
+    }
+    let centres: Vec<Centre> = Vec.with_capacity(page.chars.len())
+    for i in 0..page.chars.len() {
+        let c = page.chars[i]
+        centres.push(Centre { x: (c.x0 + c.x1) * 0.5, y: (c.top + c.bottom) * 0.5, index: i.to_u32() })
+    }
+    centres.sort_by { a, b => if a.y != b.y { order_of(a.y, b.y) } else { a.index.cmp(b.index) } }
+    let work: u64 = 0
+    for span in grouped.1 {
+        extract_table(page, centres, members[span.from..span.to], settings, rules, mut found, mut work)?
+    }
+    if by_words && rules.has(RULE_PROSE) {
+        let kept: Vec<Table> = []
+        for i in 0..found.tables.len() {
+            if has_content(found.tables[i]) {
+                kept.push(found.tables[i].clone())
+            }
+        }
+        found.tables = kept
+    }
+    found
+}
+
+// ---- Tables over several pages ----
+
+/// The last table of a page, when nothing but a footer follows it: where its columns are.
+pub struct TailTable {
+    page: u64
+    number: u64
+    lefts: Vec<f64>
+    right: f64
+    /// The first lines of the page, by their letters.
+    header: Vec<Vec<u8>>
+}
+
+/// The letters of each line between two heights of a page, top to bottom, up to `most` lines.
+/// Figures and signs are left out, so that a page number does not make two headers differ.
+priv fn letters_between(page: PageContent, y0: f64, y1: f64, most: u64) -> Vec<Vec<u8>> {
+    let order: Vec<(f64, f64, u32)> = []
+    for i in 0..page.chars.len() {
+        let c = page.chars[i]
+        let y = (c.top + c.bottom) * 0.5
+        if c.direction == 0 && y >= y0 && y < y1 {
+            order.push((y, c.x0, i.to_u32()))
+        }
+    }
+    order.sort_by { a, b => if a.0 != b.0 { order_of(a.0, b.0) } else { order_of(a.1, b.1) } }
+    let out: Vec<Vec<u8>> = []
+    let last: f64 = 0.0
+    for o in order {
+        let c = page.chars[o.2.to_u64()]
+        // a letter higher than the page starts a line too, when it is the first
+        if out.len() == 0 || o.0 - last > 0.4 * (c.bottom - c.top) {
+            if out.len() >= most {
+                return out
+            }
+            out.push([])
+            last = o.0
+        }
+        for i in c.at.to_u64()..c.at.to_u64() + c.len.to_u64() {
+            let b = page.text[i]
+            if is_letter(b) || b >= 0x80 {
+                out[out.len() - 1].push(b | 0x20)
+            }
+        }
+    }
+    out
+}
+
+/// The table that may go on over the page: the last one, with at most two lines (a footer) below.
+pub fn tail_table(page: PageContent, found: Tables, number: u64) -> Option<TailTable> {
+    let n = found.tables.len()
+    if n == 0 || letters_between(page, found.tables[n - 1].box.y1, page.geometry.box.y1, 3).len() > 2 {
+        return .None
+    }
+    .Some(TailTable { page: number, number: n, lefts: found.tables[n - 1].lefts.clone(), right: found.tables[n - 1].box.x1, header: letters_between(page, page.geometry.box.y0, page.geometry.box.y1, 12) })
+}
+
+/// Whether the first table of a page goes on from the table that ended the page before: its columns
+/// lie in the same places, and what stands above it stood at the top of that page too or says
+/// `continued`. A title of its own makes it another table.
+pub fn continues_table(page: PageContent, found: Tables, tail: TailTable, number: u64) -> bool {
+    if found.tables.len() == 0 || number != tail.page + 1 {
+        return false
+    }
+    let first = found.tables[0].box
+    let lefts: [f64] = found.tables[0].lefts.view_of()
+    if lefts.len() < 2 || lefts.len() != tail.lefts.len() {
+        return false
+    }
+    let above = letters_between(page, page.geometry.box.y0, first.y0, 12)
+    let said = false
+    for l in above {
+        let t: str = try { std.text.from_utf8_slice(l.view_of())? } catch { std.Malformed { .. } => "" }
+        said = said || t.contains("contin") || t.ends_with("cont") || t.ends_with("contd")
+    }
+    for l in above {
+        if !said && l.len() > 0 && !tail.header.contains(l) {
+            return false
+        }
+    }
+    // columns found from the text shift with it: a tenth of the width is the same place
+    let slack = 0.1 * (tail.right - tail.lefts[0])
+    for i in 0..lefts.len() {
+        if std.f64.abs(lefts[i] - tail.lefts[i]) > slack {
+            return false
+        }
+    }
+    true
+}

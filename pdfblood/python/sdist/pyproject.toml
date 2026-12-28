@@ -1,0 +1,11 @@
+[build-system]
+requires = []
+build-backend = "no_build"
+backend-path = ["."]
+
+[project]
+name = "pdfblood"
+version = "@VERSION@"
+description = "Read PDFs: text, words, tables, Markdown, and what needs OCR"
+requires-python = ">=3.9"
+license = "MIT"

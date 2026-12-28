@@ -1,0 +1,313 @@
+// The numbers of JBIG2 (ITU-T T.88): coded arithmetically (annex A) or with Huffman tables (annex B).
+namespace pdfblood
+
+/// One line of a table: a code for a range of numbers.
+@derive(Copy)
+priv struct CodeLine {
+    low: i64
+    /// Bits of the code, 0 for a line that is not used, and of the number that follows it.
+    length: u32
+    extra: u32
+    kind: u8
+    code: u64 = 0
+}
+
+const LINE_UP: u8 = 0
+/// The number is taken from `low` downwards.
+const LINE_DOWN: u8 = 1
+/// It stands for "out of band".
+const LINE_NONE: u8 = 2
+
+pub struct CodeTable {
+    lines: Vec<CodeLine> = []
+}
+
+/// Tables B.1 to B.15. A line is `low:length,extra`; `<` stands before one that goes down, `-` alone is "out of band".
+const STANDARD_TABLES: [str; 15] = [
+    "0:1,4 16:2,8 272:3,16 65808:3,32",
+    "0:1,0 1:2,0 2:3,0 3:4,3 11:5,6 75:6,32 -:6,0",
+    "-256:8,8 0:1,0 1:2,0 2:3,0 3:4,3 11:5,6 <-257:8,32 75:7,32 -:6,0",
+    "1:1,0 2:2,0 3:3,0 4:4,3 12:5,6 76:5,32",
+    "-255:7,8 1:1,0 2:2,0 3:3,0 4:4,3 12:5,6 <-256:7,32 76:6,32",
+    "-2048:5,10 -1024:4,9 -512:4,8 -256:4,7 -128:5,6 -64:5,5 -32:4,5 0:2,7 128:3,7 256:3,8 512:4,9 1024:4,10 <-2049:6,32 2048:6,32",
+    "-1024:4,9 -512:3,8 -256:4,7 -128:5,6 -64:5,5 -32:4,5 0:4,5 32:5,5 64:5,6 128:4,7 256:3,8 512:3,9 1024:3,10 <-1025:5,32 2048:5,32",
+    "-15:8,3 -7:9,1 -5:8,1 -3:9,0 -2:7,0 -1:4,0 0:2,1 2:5,0 3:6,0 4:3,4 20:6,1 22:4,4 38:4,5 70:5,6 134:5,7 262:6,7 390:7,8 646:6,10 <-16:9,32 1670:9,32 -:2,0",
+    "-31:8,4 -15:9,2 -11:8,2 -7:9,1 -5:7,1 -3:4,1 -1:3,1 1:3,1 3:5,1 5:6,1 7:3,5 39:6,2 43:4,5 75:4,6 139:5,7 267:5,8 523:6,8 779:7,9 1291:6,11 <-32:9,32 3339:9,32 -:2,0",
+    "-21:7,4 -5:8,0 -4:7,0 -3:5,0 -2:2,2 2:5,0 3:6,0 4:7,0 5:8,0 6:2,6 70:5,5 102:6,5 134:6,6 198:6,7 326:6,8 582:6,9 1094:6,10 2118:7,11 <-22:8,32 4166:8,32 -:2,0",
+    "1:1,0 2:2,1 4:4,0 5:4,1 7:5,1 9:5,2 13:6,2 17:7,2 21:7,3 29:7,4 45:7,5 77:7,6 141:7,32",
+    "1:1,0 2:2,0 3:3,1 5:5,0 6:5,1 8:6,1 10:7,0 11:7,1 13:7,2 17:7,3 25:7,4 41:8,5 73:8,32",
+    "1:1,0 2:3,0 3:4,0 4:5,0 5:4,1 7:3,3 15:6,1 17:6,2 21:6,3 29:6,4 45:6,5 77:7,6 141:7,32",
+    "-2:3,0 -1:3,0 0:1,0 1:3,0 2:3,0",
+    "-24:7,4 -8:6,2 -4:5,1 -2:4,0 -1:3,0 0:1,0 1:3,0 2:4,0 3:5,1 5:6,2 9:7,4 <-25:7,32 25:7,32",
+]
+
+/// Table B.`number`.
+pub fn standard_table(number: u64) -> CodeTable {
+    let t = CodeTable {}
+    for item in STANDARD_TABLES[number - 1].split(" ") {
+        let d = std.bytes.of_str(item)
+        let line = CodeLine { low: 0, length: 0, extra: 0, kind: LINE_UP }
+        let i: u64 = 0
+        if d[0] == '<' {
+            line.kind = LINE_DOWN
+            i = 1
+        }
+        if d[i] == '-' && d[i + 1] == ':' {
+            line.kind = LINE_NONE
+            i += 1
+        } else {
+            let n = read_number(d.view_of(), i)
+            line.low = n.int
+            i = n.end
+        }
+        let length = read_number(d.view_of(), i + 1)
+        line.length = length.int.to_u32()
+        line.extra = read_number(d.view_of(), length.end + 1).int.to_u32()
+        t.lines.push(line)
+    }
+    t.settle()
+    t
+}
+
+/// Gives the lines their codes: those of one length follow one another in the order of the lines (B.3).
+pub fn CodeTable.settle(mut t: CodeTable) {
+    let code: u64 = 0
+    for length in 1u32..65 {
+        code = (code << 1) & 0x7fff_ffff_ffff_ffff
+        for i in 0..t.lines.len() {
+            if t.lines[i].length == length {
+                t.lines[i].code = code
+                code += 1
+            }
+        }
+    }
+}
+
+/// Where a segment coded with Huffman tables is read.
+@derive(Copy)
+pub struct Bits {
+    at: u64
+}
+
+@inline
+pub fn Bits.next(mut b: Bits, d: [u8]) -> u64 {
+    let i = b.at / 8
+    let bit = if i < d.len() { (d[i] >> (7 - b.at % 8).to_u8() & 1).to_u64() } else { 0 }
+    b.at += 1
+    bit
+}
+
+pub fn Bits.take(mut b: Bits, d: [u8], n: u32) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        v = v << 1 | b.next(d)
+    }
+    v
+}
+
+pub fn Bits.align(mut b: Bits) {
+    b.at = (b.at + 7) / 8 * 8
+}
+
+/// What reading a number gives.
+pub enum Coded {
+    Number(i64),
+    /// "Out of band": the end of a row.
+    End,
+    /// No such code, or the data is over.
+    Broken,
+}
+
+pub fn CodeTable.read(t: CodeTable, mut b: Bits, d: [u8]) -> Coded {
+    let code: u64 = 0
+    for length in 1u32..65 {
+        if b.at >= d.len() * 8 {
+            return .Broken
+        }
+        code = (code << 1 | b.next(d)) & 0x7fff_ffff_ffff_ffff
+        for l in t.lines {
+            if l.length == length && l.code == code {
+                if l.kind == LINE_NONE {
+                    return .End
+                }
+                let more = b.take(d, l.extra).to_i64()
+                return .Number(if l.kind == LINE_DOWN { l.low - more } else { l.low + more })
+            }
+        }
+    }
+    .Broken
+}
+
+/// A table that the file brings (B.2).
+pub fn read_table_segment(d: [u8]) -> Option<CodeTable> {
+    if d.len() < 9 {
+        return .None
+    }
+    let flags = d[0].to_u32()
+    let for_length = (flags >> 1 & 7) + 1
+    let for_extra = (flags >> 4 & 7) + 1
+    let low = be(d, 1, 4).to_u32().to_i32().to_i64()
+    let high = be(d, 5, 4).to_u32().to_i32().to_i64()
+    let t = CodeTable {}
+    let b = Bits { at: 72 }
+    let at = low
+    while at < high {
+        if t.lines.len() > 100_000 || b.at > d.len() * 8 {
+            return .None
+        }
+        let length = b.take(d, for_length).to_u32()
+        let extra = b.take(d, for_extra).to_u32()
+        if extra > 32 {
+            return .None
+        }
+        t.lines.push(CodeLine { low: at, length, extra, kind: LINE_UP })
+        at += 1i64 << extra.to_i64()
+    }
+    t.lines.push(CodeLine { low: low - 1, length: b.take(d, for_length).to_u32(), extra: 32, kind: LINE_DOWN })
+    t.lines.push(CodeLine { low: at, length: b.take(d, for_length).to_u32(), extra: 32, kind: LINE_UP })
+    if flags & 1 != 0 {
+        t.lines.push(CodeLine { low: 0, length: b.take(d, for_length).to_u32(), extra: 0, kind: LINE_NONE })
+    }
+    t.settle()
+    .Some(t)
+}
+
+/// The codes of the symbols of a text region (7.4.3.1.7): their lengths are coded themselves.
+pub fn read_symbol_codes(mut b: Bits, d: [u8], count: u64) -> Option<CodeTable> {
+    let runs = CodeTable {}
+    for i in 0i64..35 {
+        runs.lines.push(CodeLine { low: i, length: b.take(d, 4).to_u32(), extra: 0, kind: LINE_UP })
+    }
+    runs.settle()
+    let t = CodeTable {}
+    while t.lines.len() < count {
+        let .Number(run) = runs.read(mut b, d) else { return .None }
+        let length: u32 = 0
+        let times: u64 = 1
+        if run < 32 {
+            length = run.to_u32()
+        } else if run == 32 {
+            if t.lines.len() == 0 {
+                return .None
+            }
+            length = t.lines[t.lines.len() - 1].length
+            times = 3 + b.take(d, 2)
+        } else if run == 33 {
+            times = 3 + b.take(d, 3)
+        } else {
+            times = 11 + b.take(d, 7)
+        }
+        for _ in 0..std.num.min(times, count - t.lines.len()) {
+            t.lines.push(CodeLine { low: t.lines.len().to_i64(), length, extra: 0, kind: LINE_UP })
+        }
+    }
+    b.align()
+    t.settle()
+    .Some(t)
+}
+
+// The numbers that dictionaries and text regions are made of; each kind has its own contexts or table.
+pub const OF_STRIP: u64 = 0
+pub const OF_FIRST: u64 = 1
+pub const OF_GAP: u64 = 2
+pub const OF_TURN: u64 = 3
+pub const OF_REFINED: u64 = 4
+pub const OF_WIDER: u64 = 5
+pub const OF_HIGHER: u64 = 6
+pub const OF_RIGHT: u64 = 7
+pub const OF_DOWN: u64 = 8
+pub const OF_HEIGHT: u64 = 9
+pub const OF_WIDTH: u64 = 10
+pub const OF_PARTS: u64 = 11
+pub const OF_SHOWN: u64 = 12
+pub const OF_BYTES: u64 = 13
+const NUMBER_KINDS: u64 = 14
+
+/// Reads numbers in either way.
+pub struct NumberCoder {
+    huffman: bool
+    r: ArithmeticReader
+    bits: Bits
+    contexts: Vec<Vec<u8>> = []
+    tables: Vec<CodeTable> = []
+    /// Contexts of the symbols' numbers, or their codes.
+    names: Vec<u8> = []
+    name_codes: CodeTable = CodeTable {}
+    name_bits: u32 = 0
+}
+
+pub fn NumberCoder.new(huffman: bool, d: [u8], from: u64) -> NumberCoder {
+    let c = NumberCoder { huffman, r: ArithmeticReader.new(), bits: Bits { at: 8 * from } }
+    if huffman {
+        for _ in 0..NUMBER_KINDS {
+            c.tables.push(CodeTable {})
+        }
+    } else {
+        c.r.start(d, from, d.len())
+        for _ in 0..NUMBER_KINDS {
+            c.contexts.push(number_contexts())
+        }
+    }
+    c
+}
+
+pub fn NumberCoder.number(mut c: NumberCoder, d: [u8], kind: u64) -> Coded {
+    if c.huffman {
+        return c.tables[kind].read(mut c.bits, d)
+    }
+    match coded_number(mut c.r, d, mut c.contexts[kind]) {
+        .Some(v) => .Number(v)
+        .None => .End
+    }
+}
+
+/// How many bits tell `count` symbols apart.
+pub fn bits_for(count: u64) -> u32 {
+    let n: u32 = 0
+    while (1u64 << n) < count {
+        n += 1
+    }
+    n
+}
+
+/// Gets ready for the numbers of `count` symbols.
+pub fn NumberCoder.name_symbols(mut c: NumberCoder, count: u64) {
+    c.name_bits = bits_for(count)
+    if c.huffman {
+        c.name_bits = std.num.max(c.name_bits, 1)
+    } else {
+        c.names = Vec.filled(1u64 << (c.name_bits + 1), 0u8)
+    }
+}
+
+/// The number of a symbol; one that does not exist for damaged data.
+pub fn NumberCoder.symbol(mut c: NumberCoder, d: [u8]) -> u64 {
+    if c.huffman {
+        if c.name_codes.lines.len() == 0 {
+            return c.bits.take(d, c.name_bits)
+        }
+        return if c.name_codes.read(mut c.bits, d) is .Number(v) { v.to_u64() } else { std.u64.MAX }
+    }
+    let name: u64 = 1
+    for _ in 0..c.name_bits {
+        let v = c.r.decode(d, c.names[name])
+        c.names[name] = v & 127
+        name = name << 1 | (v >> 7).to_u64()
+    }
+    name - (1u64 << c.name_bits)
+}
+
+test "the standard tables are complete: every row of bits is a code" {
+    for n in 1u64..16 {
+        let t = standard_table(n)
+        let sum: u64 = 0
+        for l in t.lines {
+            sum += 1u64 << (32 - l.length)
+        }
+        assert sum == 1u64 << 32
+    }
+    // table B.1: 10 and eight bits
+    let b = Bits { at: 0 }
+    assert standard_table(1).read(mut b, [0x80u8, 0x40]) is .Number(17)
+    assert b.at == 10
+}

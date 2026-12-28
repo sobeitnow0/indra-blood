@@ -1,0 +1,119 @@
+// Error codes, their names on the command line, and exit statuses.
+namespace pdfblood
+
+@derive(Copy, Eq)
+pub enum ErrorCode {
+    Usage,
+    BadPageRange,
+    IoError,
+    InvalidPdf,
+    LimitExceeded,
+    UnsupportedFeature,
+    Encrypted,
+    DamagedStream,
+    BadCrop,
+    /// The output cannot be written.
+    CannotWrite,
+    /// There is a file where the output goes.
+    OutputExists,
+    /// A fault of pdfblood itself.
+    Internal,
+}
+
+pub struct PdfError {
+    code: ErrorCode
+    message: str
+    /// What to do next, for errors of the command line; none for the general help.
+    step: Option<Step> = Option.None
+}
+
+pub fn PdfError.new(code: ErrorCode, message: str) -> PdfError {
+    PdfError { code, message: message.clone() }
+}
+
+/// The length of the well-formed UTF-8 sequence starting at `i`, or 0 when there is none.
+priv fn utf8_length(b: [u8], i: u64) -> u64 {
+    let a = b[i]
+    if a < 0x80 {
+        return 1
+    }
+    let n: u64 = if a >= 0xc2 && a <= 0xdf { 2 } else if a >= 0xe0 && a <= 0xef { 3 } else if a >= 0xf0 && a <= 0xf4 { 4 } else { return 0 }
+    if i + n > b.len() {
+        return 0
+    }
+    let low: u8 = if a == 0xe0 { 0xa0 } else if a == 0xf0 { 0x90 } else { 0x80 }
+    let high: u8 = if a == 0xed { 0x9f } else if a == 0xf4 { 0x8f } else { 0xbf }
+    if b[i + 1] < low || b[i + 1] > high {
+        return 0
+    }
+    for k in 2..n {
+        if b[i + k] < 0x80 || b[i + k] > 0xbf {
+            return 0
+        }
+    }
+    n
+}
+
+priv fn push_escaped(mut out: Vec<u8>, byte: u8) {
+    let digits = "0123456789abcdef"
+    out.push('\\')
+    out.push('x')
+    out.push(digits.byte((byte >> 4).to_u64()))
+    out.push(digits.byte((byte & 15).to_u64()))
+}
+
+/// `b` as text that is safe on a terminal: control characters and bytes that are not UTF-8 are
+/// written `\xHH`. With `names`, a backslash is doubled, so two different names never look alike; on Windows no name has one.
+pub fn printable(b: [u8], names: bool) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let n = utf8_length(b, i)
+        if n == 0 || (n == 1 && (b[i] < 0x20 || b[i] == 0x7f)) {
+            push_escaped(mut out, b[i])
+            i += 1
+        } else if n == 2 && b[i] == 0xc2 && b[i + 1] < 0xa0 {
+            // the second set of control characters
+            push_escaped(mut out, b[i + 1])
+            i += 2
+        } else {
+            if names && b[i] == '\\' && !(std.os.target() is .Windows) {
+                out.push('\\')
+            }
+            for k in 0..n {
+                out.push(b[i + k])
+            }
+            i += n
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn code_name(code: ErrorCode) -> str {
+    match code {
+        .Usage => "usage"
+        .BadPageRange => "bad_page_range"
+        .IoError => "io_error"
+        .InvalidPdf => "invalid_pdf"
+        .LimitExceeded => "limit_exceeded"
+        .UnsupportedFeature => "unsupported_feature"
+        .Encrypted => "encrypted"
+        .DamagedStream => "damaged_stream"
+        .BadCrop => "bad_crop"
+        .CannotWrite => "io_error"
+        .OutputExists => "output_exists"
+        .Internal => "internal_error"
+    }
+}
+
+pub fn exit_status(code: ErrorCode) -> u8 {
+    match code {
+        .CannotWrite | .OutputExists => 1
+        .Usage | .BadPageRange => 2
+        .IoError => 3
+        .InvalidPdf | .LimitExceeded | .UnsupportedFeature => 4
+        .Encrypted => 5
+        .DamagedStream | .BadCrop => 6
+        .Internal => 7
+    }
+}

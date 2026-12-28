@@ -1,0 +1,611 @@
+// The pictures of a page as grey samples, and the page as they paint it, for looking at only.
+namespace pdfblood
+
+/// The work of looking at one file, counted in samples decoded, painted and looked at (some codecs take more for a
+/// sample), so that a small file cannot ask for hours of it: this much, and more for each of its bytes. Scans at 600
+/// dots an inch have about 1000 samples to a byte. Pictures beyond it are judged without looking.
+pub const LOOKED_SAMPLES: u64 = 1_000_000_000
+pub const LOOKED_SAMPLES_PER_BYTE: u64 = 2000
+/// Work of a sample of the canvas: it is searched for writing twice, level and turned.
+const CANVAS_WORK: u64 = 4
+/// Samples painted on one page: forty times over a large one.
+const MAX_PAINTED: u64 = 60_000_000
+
+/// Averages rows of grey samples down by a whole number, or packs those of two kinds into bits.
+pub struct Shrink {
+    width: u64
+    factor: u64
+    out_width: u64
+    rows: u64
+    sums: Vec<u32>
+    data: Vec<u8>
+    /// Rows of bits, the first in the highest place, 1 for a sample that is not 0; each row has whole bytes.
+    pack: bool = false
+}
+
+pub fn Shrink.new(width: u64, factor: u64) -> Shrink {
+    let out_width = (width + factor - 1) / factor
+    Shrink { width, factor, out_width, rows: 0, sums: Vec.filled(out_width, 0u32), data: [] }
+}
+
+/// For rows of bits.
+pub fn Shrink.packing(width: u64) -> Shrink {
+    Shrink { width, factor: 1, out_width: (width + 7) / 8, rows: 0, sums: [], data: [], pack: true }
+}
+
+/// Adds a row of bits that are `ground` but for the runs of the opposite between places 0 and 1, 2 and 3 and so on.
+pub fn Shrink.add_runs(mut s: Shrink, changes: Vec<u32>, ground: bool) {
+    let base = s.data.len()
+    let fill: u8 = if ground { 255 } else { 0 }
+    s.data.resize_u8(base + s.out_width, fill)
+    let i: u64 = 0
+    while i < changes.len() {
+        let from = std.num.min(changes[i].to_u64(), s.width)
+        let to = if i + 1 < changes.len() { std.num.min(changes[i + 1].to_u64(), s.width) } else { s.width }
+        i += 2
+        if from >= to {
+            continue
+        }
+        let first = from / 8
+        let last = (to - 1) / 8
+        let head: u8 = 0xffu8 >> (from % 8).to_u8()
+        let tail: u8 = 0xffu8 << (7 - (to - 1) % 8).to_u8()
+        if first == last {
+            s.data[base + first] ^= head & tail
+            continue
+        }
+        s.data[base + first] ^= head
+        for k in first + 1..last {
+            s.data[base + k] = ~fill
+        }
+        s.data[base + last] ^= tail
+    }
+    s.rows += 1
+}
+
+pub fn Shrink.add_row(mut s: Shrink, row: [u8]) {
+    if s.pack {
+        for k in 0..s.out_width {
+            let bits: u8 = 0
+            for i in 8 * k..std.num.min(8 * k + 8, s.width) {
+                bits |= if row[i] != 0 { 0x80u8 >> (i % 8).to_u8() } else { 0 }
+            }
+            s.data.push(bits)
+        }
+        s.rows += 1
+        return
+    }
+    if s.factor == 1 {
+        s.data.append_copy(row[0..s.width].to_vec())
+        s.rows += 1
+        return
+    }
+    for i in 0..s.out_width {
+        let from = i * s.factor
+        let to = if from + s.factor < s.width { from + s.factor } else { s.width }
+        let sum: u32 = 0
+        for v in row[from..to] {
+            sum += v.to_u32()
+        }
+        s.sums[i] += sum / (to - from).to_u32()
+    }
+    s.rows += 1
+    if s.rows % s.factor == 0 {
+        s.flush(s.factor)
+    }
+}
+
+priv fn Shrink.flush(mut s: Shrink, n: u64) {
+    for i in 0..s.out_width {
+        s.data.push((s.sums[i] / n.to_u32()).to_u8())
+        s.sums[i] = 0
+    }
+}
+
+pub fn Shrink.finish(move s: Shrink) -> Option<Grey> {
+    if s.factor > 1 && s.rows % s.factor > 0 {
+        let left = s.rows % s.factor
+        s.flush(left)
+    }
+    let height = s.data.len() / s.out_width
+    if height == 0 {
+        return .None
+    }
+    .Some(Grey { width: s.out_width, height, data: std.mem.replace(mut s.data, []) })
+}
+
+/// How the numbers of a raw picture say how bright a sample is.
+priv struct Brightness {
+    kind: u8
+    parts: u64
+    /// For `BRIGHT_TABLE`, by sample.
+    table: Vec<u8> = []
+}
+
+const BRIGHT_GREY: u8 = 0
+const BRIGHT_RGB: u8 = 1
+const BRIGHT_CMYK: u8 = 2
+/// Amounts of one or more inks.
+const BRIGHT_INK: u8 = 3
+const BRIGHT_TABLE: u8 = 4
+/// The first of three parts is the brightness.
+const BRIGHT_FIRST: u8 = 5
+
+priv fn brightness_of(mut doc: Document, space: u32, depth: u64) -> Option<Brightness> {
+    let family = if doc.objs.kind(space) == .Array { doc.item(space, 0) } else { space }
+    let name = doc.objs.bytes(family).to_vec()
+    let n: [u8] = name.view_of()
+    if same_bytes(n, "DeviceGray") || same_bytes(n, "CalGray") || same_bytes(n, "G") {
+        return .Some(Brightness { kind: BRIGHT_GREY, parts: 1 })
+    }
+    if same_bytes(n, "DeviceRGB") || same_bytes(n, "CalRGB") || same_bytes(n, "RGB") {
+        return .Some(Brightness { kind: BRIGHT_RGB, parts: 3 })
+    }
+    if same_bytes(n, "DeviceCMYK") || same_bytes(n, "CMYK") {
+        return .Some(Brightness { kind: BRIGHT_CMYK, parts: 4 })
+    }
+    if same_bytes(n, "Lab") {
+        return .Some(Brightness { kind: BRIGHT_FIRST, parts: 3 })
+    }
+    if same_bytes(n, "ICCBased") {
+        let profile = doc.item(space, 1)
+        let parts = doc.get_int(profile, "N") ?? 3
+        return if parts == 1 {
+            .Some(Brightness { kind: BRIGHT_GREY, parts: 1 })
+        } else if parts == 4 {
+            .Some(Brightness { kind: BRIGHT_CMYK, parts: 4 })
+        } else {
+            .Some(Brightness { kind: BRIGHT_RGB, parts: 3 })
+        }
+    }
+    if same_bytes(n, "Separation") {
+        return .Some(Brightness { kind: BRIGHT_INK, parts: 1 })
+    }
+    if same_bytes(n, "DeviceN") {
+        let parts = doc.objs.array_len(doc.item(space, 1))
+        return if parts >= 1 && parts <= 32 { .Some(Brightness { kind: BRIGHT_INK, parts }) } else { .None }
+    }
+    if (same_bytes(n, "Indexed") || same_bytes(n, "I")) && depth == 0 {
+        let .Some(base) = brightness_of(mut doc, doc.item(space, 1), 1) else { return .None }
+        let colours = doc.item(space, 3)
+        let bytes = if doc.objs.kind(colours) == .Stream { doc.look_stream(colours, 65536).data } else { doc.objs.bytes(colours).to_vec() }
+        let b = Brightness { kind: BRIGHT_TABLE, parts: 1 }
+        for i in 0u64..256 {
+            let at = i * base.parts
+            b.table.push(if at + base.parts <= bytes.len() { base.of(bytes.view_of()[at..at + base.parts]) } else { 0 })
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+@inline
+priv fn light_of(r: u8, g: u8, b: u8) -> u32 {
+    (r.to_u32() * 77 + g.to_u32() * 150 + b.to_u32() * 29) / 256
+}
+
+/// The brightness of one sample, given its parts as bytes.
+@inline
+priv fn Brightness.of(b: Brightness, v: [u8]) -> u8 {
+    if b.kind == BRIGHT_RGB {
+        return light_of(v[0], v[1], v[2]).to_u8()
+    }
+    if b.kind == BRIGHT_CMYK {
+        return (light_of(255 - v[0], 255 - v[1], 255 - v[2]) * (255 - v[3]).to_u32() / 255).to_u8()
+    }
+    if b.kind == BRIGHT_INK {
+        let most: u8 = 0
+        for k in 0..b.parts {
+            most = if v[k] > most { v[k] } else { most }
+        }
+        return 255 - most
+    }
+    v[0]
+}
+
+/// The samples of an uncompressed picture.
+priv fn raw_grey(data: [u8], width: u64, height: u64, bits: u64, b: Brightness, inverted: bool, factor: u64) -> Option<Grey> {
+    let stride = (width * b.parts * bits + 7) / 8
+    let s = Shrink.new(width, factor)
+    let row: Vec<u8> = Vec.filled(width, 0u8)
+    let table = b.kind == BRIGHT_TABLE
+    // of a palette the numbers are turned round, not the colours
+    let turned = if inverted && table { (1u64 << bits) - 1 } else { 0 }
+    let flip = inverted && !table
+    // a sample of fewer than 8 bits, spread over 0 to 255
+    let full = if table || bits >= 8 { 1u64 } else { 255 / ((1u64 << bits) - 1) }
+    let parts: [u8; 32] = [0u8; 32]
+    for y in 0..height {
+        if (y + 1) * stride > data.len() {
+            break
+        }
+        let line: [u8] = data[y * stride..(y + 1) * stride]
+        if bits == 8 && b.parts == 1 && !flip {
+            for x in 0..width {
+                row[x] = if table { b.table[line[x].to_u64() ^ turned] } else if b.kind == BRIGHT_INK { 255 - line[x] } else { line[x] }
+            }
+        } else if bits == 8 && b.kind == BRIGHT_RGB && !flip {
+            for x in 0..width {
+                row[x] = light_of(line[x * 3], line[x * 3 + 1], line[x * 3 + 2]).to_u8()
+            }
+        } else {
+            for x in 0..width {
+                for k in 0..b.parts {
+                    let at = (x * b.parts + k) * bits
+                    let v = if bits >= 8 { line[at / 8] } else { (((line[at / 8].to_u64() >> (8 - bits - at % 8)) & ((1u64 << bits) - 1)) * full).to_u8() }
+                    parts[k] = if flip { 255 - v } else { v }
+                }
+                row[x] = if table { b.table[(parts[0].to_u64() ^ turned) & 255] } else { b.of(parts[0..b.parts]) }
+            }
+        }
+        s.add_row(row.view_of())
+    }
+    Shrink.finish(move s)
+}
+
+/// Gives a picture of two kinds of samples the brightness of its two colours: a palette or an ink may make 0 the light one.
+priv fn Document.tone(mut doc: Document, mut grey: Grey, object: u32, stencil: bool, inverted: bool) {
+    let zero: u8 = 0
+    let one: u8 = 255
+    if !stencil {
+        let space = doc.get(object, "ColorSpace")
+        if brightness_of(mut doc, space, 0) is .Some(b) {
+            if b.kind == BRIGHT_TABLE {
+                zero = b.table[0]
+                one = b.table[1]
+            } else if b.kind == BRIGHT_INK {
+                std.mem.swap(mut zero, mut one)
+            }
+        }
+    }
+    if inverted {
+        std.mem.swap(mut zero, mut one)
+    }
+    if zero == 0 && one == 255 {
+        return
+    }
+    for i in 0..grey.data.len() {
+        // averages of the two lie between their colours
+        let share = grey.data[i].to_u32()
+        grey.data[i] = ((one.to_u32() * share + zero.to_u32() * (255 - share) + 127) / 255).to_u8()
+    }
+}
+
+/// The brightness of a picture object, at least `least` samples wide when it has them. Nothing when
+/// its codec is not read here (some kinds of JPEG 2000 and JBIG2) or its data is unusable.
+priv fn picture_grey(mut doc: Document, object: u32, least: u64) -> Option<Grey> {
+    let cramped = false
+    let grey = grey_of(mut doc, object, least, mut cramped)
+    if cramped {
+        doc.needs_room()
+    }
+    grey
+}
+
+/// The same; `cramped` is set when it takes more room than `Limits.picture`.
+priv fn grey_of(mut doc: Document, object: u32, least: u64, mut cramped: bool) -> Option<Grey> {
+    let width = (doc.get_int(object, "Width") ?? doc.get_int(object, "W") ?? 0)
+    let height = (doc.get_int(object, "Height") ?? doc.get_int(object, "H") ?? 0)
+    if width < 1 || height < 1 || width > 65535 || height > 65535 {
+        return .None
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let most = doc.limits.picture
+    if w * h > most {
+        cramped = true
+        return .None
+    }
+    let filter = doc.get(object, "Filter")
+    let last = filter
+    let parameters = doc.get(object, "DecodeParms")
+    if doc.objs.kind(filter) == .Array {
+        let n = doc.objs.array_len(filter)
+        last = if n > 0 { doc.item(filter, n - 1) } else { 0 }
+        if doc.objs.kind(parameters) == .Array {
+            parameters = if n > 0 { doc.item(parameters, n - 1) } else { 0 }
+        }
+    }
+    let codec = doc.objs.bytes(last).to_vec()
+    let c: [u8] = codec.view_of()
+    let decode = doc.get(object, "Decode")
+    let inverted = doc.objs.array_len(decode) >= 2 && (doc.objs.number(doc.item(decode, 0)) ?? 0.0) > (doc.objs.number(doc.item(decode, 1)) ?? 1.0)
+    let factor = if w / least > 1 { w / least } else { 1 }
+    while (w / factor) * (h / factor) > MAX_GREY_SAMPLES {
+        factor += 1
+    }
+    let stream = doc.look_stream(object, most)
+    cramped = stream.status & DECODE_LIMIT != 0
+    if stream.data.len() == 0 || stream.status & (DECODE_UNSUPPORTED | DECODE_LIMIT) != 0 {
+        return .None
+    }
+    if same_bytes(c, "JPXDecode") {
+        let space = doc.get(object, "ColorSpace")
+        // samples that are places in a table
+        if doc.objs.kind(space) == .Array && doc.objs.is_name(doc.item(space, 0), "Indexed") {
+            return .None
+        }
+        return jpeg2000_grey(stream.data.view_of(), least, most, mut cramped, mut doc.looks_left)
+    }
+    let mask = doc.get(object, "ImageMask")
+    let stencil = doc.objs.boolean(mask) ?? false
+    if same_bytes(c, "DCTDecode") || same_bytes(c, "DCT") {
+        let space = doc.get(object, "ColorSpace")
+        let colours = brightness_of(mut doc, space, 0)
+        if colours is .Some(b) {
+            if b.kind == BRIGHT_TABLE {
+                // numbers of colours cannot be averaged: the picture is taken in full
+                let .Some(grey) = jpeg_grey(stream.data.view_of(), w, !inverted, most, mut cramped, mut doc.looks_left) else { return .None }
+                for i in 0..grey.data.len() {
+                    grey.data[i] = b.table[(if inverted { 255 - grey.data[i] } else { grey.data[i] }).to_u64()]
+                }
+                return .Some(grey)
+            }
+        }
+        let grey = jpeg_grey(stream.data.view_of(), least, !inverted, most, mut cramped, mut doc.looks_left)
+        // a single part can still be an amount of ink
+        let ink = doc.objs.kind(space) == .Array && doc.objs.is_name(doc.item(space, 0), "Separation")
+        let four = false
+        if colours is .Some(b) {
+            four = b.parts == 4
+        }
+        if grey is .Some(g) && !four && ink != inverted {
+            let data: Vec<u8> = Vec.with_capacity(g.data.len())
+            for v in g.data {
+                data.push(255 - v)
+            }
+            return .Some(Grey { width: g.width, height: g.height, data })
+        }
+        return grey
+    }
+    if same_bytes(c, "JBIG2Decode") {
+        let shared = doc.get(parameters, "JBIG2Globals")
+        let globals: Vec<u8> = if doc.objs.kind(shared) == .Stream { doc.look_stream(shared, most).data } else { [] }
+        let s = Shrink.new(w, factor)
+        if !jbig2_rows(stream.data.view_of(), globals.view_of(), w, h, most, mut cramped, mut doc.looks_left, mut s) {
+            return .None
+        }
+        let .Some(grey) = Shrink.finish(move s) else { return .None }
+        doc.tone(mut grey, object, stencil, inverted)
+        return .Some(grey)
+    }
+    if same_bytes(c, "CCITTFaxDecode") || same_bytes(c, "CCF") {
+        let columns = doc.get_int(parameters, "Columns") ?? 1728
+        if columns < 1 || columns > 65535 {
+            return .None
+        }
+        let across = columns.to_u64()
+        // the line's length is said apart from the picture's
+        if across * h > most {
+            cramped = true
+            return .None
+        }
+        let s = Shrink.new(across, if across / least > factor { across / least } else { factor })
+        let options = FaxOptions {
+            k: doc.get_int(parameters, "K") ?? 0,
+            columns: across,
+            rows: h,
+            black_is_one: doc.objs.boolean(doc.get(parameters, "BlackIs1")) ?? false,
+            byte_align: doc.objs.boolean(doc.get(parameters, "EncodedByteAlign")) ?? false,
+            marked: doc.objs.boolean(doc.get(parameters, "EndOfLine")) ?? false,
+        }
+        let _ = fax_rows(stream.data.view_of(), options, mut doc.looks_left, mut s)
+        let .Some(grey) = Shrink.finish(move s) else { return .None }
+        doc.tone(mut grey, object, stencil, inverted)
+        return .Some(grey)
+    }
+    let bits: i64 = if stencil { 1 } else { doc.get_int(object, "BitsPerComponent") ?? 8 }
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
+        return .None
+    }
+    let b = Brightness { kind: BRIGHT_GREY, parts: 1 }
+    if !stencil {
+        let space = doc.get(object, "ColorSpace")
+        let .Some(found) = brightness_of(mut doc, space, 0) else { return .None }
+        b = move found
+    }
+    if !take_work(mut doc.looks_left, w * h * b.parts) {
+        return .None
+    }
+    raw_grey(stream.data.view_of(), w, h, bits.to_u64(), b, inverted, factor)
+}
+
+/// The page as its pictures paint it, in grey, `scale` samples to a point.
+pub struct Canvas {
+    width: u64
+    height: u64
+    scale: f64
+    data: Vec<u8>
+    /// Where a picture has painted.
+    touched: Vec<bool>
+    /// Which of the page's pictures could not be decoded.
+    unread: Vec<u64> = []
+    painted: u64 = 0
+}
+
+/// Letters of 6 points are 9 samples high at this scale, enough to tell them from specks.
+const SAMPLES_PER_POINT: f64 = 1.5
+
+/// Paints the page's pictures, in order, on white. With `closer`, for a page that has nothing else, a
+/// small picture is looked at from half as far: it can be a whole page made small.
+pub fn paint_pictures(mut doc: Document, page: PageContent, closer: bool) -> Option<Canvas> {
+    let box = page.geometry.box
+    let across = box.x1 - box.x0
+    let down = box.y1 - box.y0
+    if across <= 0.0 || down <= 0.0 || page.images.len() == 0 {
+        return .None
+    }
+    // a poster is looked at from further away, a stamp from nearer
+    let longest = std.f64.max(across, down)
+    let scale = std.f64.max(std.f64.min(SAMPLES_PER_POINT, 1700.0 / longest), 900.0 / longest)
+    if closer {
+        let area = 0.0
+        for picture in page.images {
+            area += std.f64.max(0.0, picture.seen.x1 - picture.seen.x0) * std.f64.max(0.0, picture.seen.y1 - picture.seen.y0)
+        }
+        if area < 0.35 * across * down {
+            scale = scale * 2.0
+        }
+    }
+    let width = std.f64.ceil(across * scale).to_u64()
+    let height = std.f64.ceil(down * scale).to_u64()
+    if width < 8 || height < 8 {
+        return .None
+    }
+    let room = width * height * 8 <= doc.limits.picture
+    if !room {
+        doc.needs_room()
+    }
+    if !room || !take_work(mut doc.looks_left, width * height * CANVAS_WORK) {
+        let all: Vec<u64> = []
+        for i in 0..page.images.len() {
+            all.push(i)
+        }
+        return .Some(Canvas { width, height, scale, data: [], touched: [], unread: move all })
+    }
+    let paint_left = MAX_PAINTED
+    let canvas = Canvas { width, height, scale, data: Vec.filled(width * height, 255u8), touched: Vec.filled(width * height, false) }
+    let shapes_done: u64 = 0
+    let ground_left: u64 = 50_000_000
+    // one picture used again and again, as tiles or bullets are, is decoded once
+    let kept: Vec<(u32, u64, Option<Grey>)> = []
+    let kept_samples: u64 = 0
+    for i in 0..page.images.len() {
+        let picture = page.images[i]
+        let x0 = std.f64.clamp((picture.seen.x0 - box.x0) * scale, 0.0, width.to_f64())
+        let x1 = std.f64.clamp((picture.seen.x1 - box.x0) * scale, 0.0, width.to_f64())
+        let y0 = std.f64.clamp((picture.seen.y0 - box.y0) * scale, 0.0, height.to_f64())
+        let y1 = std.f64.clamp((picture.seen.y1 - box.y0) * scale, 0.0, height.to_f64())
+        if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+            continue
+        }
+        let wanted = ((x1 - x0 + 2.0) * (y1 - y0 + 2.0)).to_u64()
+        if picture.object != 0 && (wanted > paint_left || wanted > doc.looks_left) {
+            canvas.unread.push(i)
+            continue
+        }
+        if picture.object != 0 {
+            paint_left -= wanted
+            doc.looks_left -= wanted
+        }
+        if picture.object == 0 {
+            canvas.unread.push(i)
+            continue
+        }
+        // the samples needed: as many as the whole picture would take on the canvas
+        let m = picture.matrix
+        let side = std.f64.sqrt(m.a * m.a + m.b * m.b) * scale
+        let least = std.f64.clamp(std.f64.ceil(side), 8.0, 20000.0).to_u64()
+        let slot: u64 = std.u64.MAX
+        for k in 0..kept.len() {
+            if kept[k].0 == picture.object && kept[k].1 >= least {
+                slot = k
+            }
+        }
+        if slot == std.u64.MAX {
+            let broken = doc.broken_hits
+            let grey = picture_grey(mut doc, picture.object, least)
+            // what the picture is made of was only looked at: the page's text does not miss it
+            doc.broken_hits = broken
+            let size = if grey is .Some(g) { g.data.len() } else { 0 }
+            if kept.len() >= 16 || kept_samples + size > doc.limits.picture / 8 {
+                kept.clear()
+                kept_samples = 0
+            }
+            kept_samples += size
+            slot = kept.len()
+            kept.push((picture.object, least, move grey))
+        }
+        let .Some(grey) = kept[slot].2 else {
+            canvas.unread.push(i)
+            continue
+        }
+        let soft = doc.get(picture.object, "SMask")
+        if doc.objs.kind(soft) != .Stream {
+            soft = doc.get(picture.object, "Mask")
+        }
+        let cover: Option<Grey> = .None
+        let stencil_cover = false
+        if doc.objs.kind(soft) == .Stream {
+            stencil_cover = doc.objs.boolean(doc.get(soft, "ImageMask")) ?? false
+            cover = picture_grey(mut doc, soft, least)
+            if cover is .None {
+                // without its mask it is not known what shows
+                canvas.unread.push(i)
+                continue
+            }
+        }
+        let stencil = doc.objs.boolean(doc.get(picture.object, "ImageMask")) ?? false
+        // what lies under a stencil or a masked picture shows: white letters come on a dark box
+        if picture.sheer {
+            while shapes_done < picture.over.to_u64() && shapes_done < page.shapes.len() {
+                canvas.ground(page.shapes[shapes_done], box, mut ground_left)
+                shapes_done += 1
+            }
+        }
+        canvas.paint(grey, cover, stencil_cover, stencil, picture, page.geometry, x0.to_u64(), y0.to_u64(), std.f64.ceil(x1).to_u64(), std.f64.ceil(y1).to_u64())
+        canvas.painted += 1
+    }
+    .Some(canvas)
+}
+
+/// Fills a box painted before the pictures over it: white, or a middle grey that stands for any colour.
+priv fn Canvas.ground(mut canvas: Canvas, s: Shape, box: Box4, mut left: u64) {
+    if s.kind != SHAPE_RECT || s.paint & PAINT_FILL == 0 || s.paint & PAINT_FILL_CLEAR != 0 {
+        return
+    }
+    let x0 = std.f64.clamp((s.x0 - box.x0) * canvas.scale, 0.0, canvas.width.to_f64()).to_u64()
+    let x1 = std.f64.clamp((s.x1 - box.x0) * canvas.scale, 0.0, canvas.width.to_f64()).to_u64()
+    let y0 = std.f64.clamp((s.top - box.y0) * canvas.scale, 0.0, canvas.height.to_f64()).to_u64()
+    let y1 = std.f64.clamp((s.bottom - box.y0) * canvas.scale, 0.0, canvas.height.to_f64()).to_u64()
+    if x1 <= x0 || y1 <= y0 || (x1 - x0) * (y1 - y0) > left {
+        return
+    }
+    left -= (x1 - x0) * (y1 - y0)
+    let shade: u8 = if s.paint & PAINT_FILL_WHITE != 0 { 255 } else { 128 }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if !canvas.touched[y * canvas.width + x] {
+                canvas.data[y * canvas.width + x] = shade
+            }
+        }
+    }
+}
+
+priv fn Canvas.paint(mut canvas: Canvas, grey: Grey, cover: Option<Grey>, stencil_cover: bool, stencil: bool, picture: Picture, g: PageGeometry, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let m = picture.matrix
+    let det = m.a * m.d - m.b * m.c
+    if std.f64.abs(det) < 0.000001 {
+        return
+    }
+    let step = 1.0 / canvas.scale
+    let gw = grey.width.to_f64()
+    let gh = grey.height.to_f64()
+    for y in y0..(if y1 < canvas.height { y1 } else { canvas.height }) {
+        // output coordinates go down the page, device coordinates up
+        let Y = g.height + g.y_shift - (g.box.y0 + (y.to_f64() + 0.5) * step) - m.f
+        for x in x0..(if x1 < canvas.width { x1 } else { canvas.width }) {
+            let X = g.box.x0 + (x.to_f64() + 0.5) * step - g.x_shift - m.e
+            let u = (X * m.d - Y * m.c) / det
+            let v = 1.0 - (Y * m.a - X * m.b) / det
+            if !(u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0) {
+                continue
+            }
+            let sample = grey.data[(v * gh).to_u64() * grey.width + (u * gw).to_u64()].to_u32()
+            let at = y * canvas.width + x
+            canvas.touched[at] = true
+            let alpha: u32 = 255
+            if stencil {
+                alpha = 255 - sample
+                sample = if picture.white { 255 } else { 0 }
+            } else if cover is .Some(c) {
+                let s = c.data[(v * c.height.to_f64()).to_u64() * c.width + (u * c.width.to_f64()).to_u64()].to_u32()
+                alpha = if stencil_cover { 255 - s } else { s }
+            }
+            if picture.darken && sample > canvas.data[at].to_u32() {
+                sample = canvas.data[at].to_u32()
+            }
+            canvas.data[at] = if alpha == 255 { sample.to_u8() } else { ((sample * alpha + canvas.data[at].to_u32() * (255 - alpha)) / 255).to_u8() }
+        }
+    }
+}

@@ -1,0 +1,94 @@
+// The behaviours that are deliberately better than pdfplumber's. Each has a name; `--compat
+// pdfplumber` restores all of them, `--compat NAME[,NAME]` some.
+namespace pdfblood
+
+pub const RULE_SCAN_TRAILER: u64 = 1
+pub const RULE_OFFSET_RECOVERY: u64 = 2
+pub const RULE_STREAM_LENGTH: u64 = 4
+pub const RULE_UNTYPED_PAGE: u64 = 8
+pub const RULE_STRING_ESCAPES: u64 = 16
+pub const RULE_ODD_HEX: u64 = 32
+pub const RULE_FORM_STATE: u64 = 64
+pub const RULE_PAGE_ORIGIN: u64 = 128
+pub const RULE_BOX_ORDER: u64 = 256
+pub const RULE_CROP_BOX: u64 = 512
+pub const RULE_BASE14_WIDTHS: u64 = 1024
+pub const RULE_MISSING_WIDTHS: u64 = 2048
+pub const RULE_MISSING_FONT: u64 = 4096
+pub const RULE_EMBEDDED_CMAP: u64 = 8192
+pub const RULE_CHAR_SPACING: u64 = 16384
+pub const RULE_VERTICAL_METRICS: u64 = 32768
+pub const RULE_SYMBOL_ENCODING: u64 = 65536
+pub const RULE_EMPTY_GLYPH: u64 = 131072
+pub const RULE_FAKE_BOLD: u64 = 262144
+pub const RULE_DIRECTION: u64 = 524288
+pub const RULE_GAP: u64 = 1048576
+pub const RULE_BASELINE: u64 = 2097152
+pub const RULE_COLUMNS: u64 = 4194304
+pub const RULE_EXACT_GAP: u64 = 8388608
+pub const RULE_LAYOUT_ROWS: u64 = 16777216
+pub const RULE_FILL_F: u64 = 33554432
+pub const RULE_SLANTED: u64 = 67108864
+pub const RULE_THIN_RECTS: u64 = 134217728
+pub const RULE_INVISIBLE: u64 = 268435456
+pub const RULE_PROSE: u64 = 536870912
+pub const RULE_OPEN_BORDER: u64 = 1073741824
+pub const RULE_CMAP4: u64 = 2147483648
+
+pub const RULE_QUOTE_LINE: u64 = 4294967296
+
+pub const RULE_CID_FALLBACK: u64 = 8589934592
+pub const RULE_WIN_BULLET: u64 = 17179869184
+pub const RULE_CMAP_RESYNC: u64 = 34359738368
+
+/// Text shown by annotations and form fields is read.
+pub const RULE_ANNOTATIONS: u64 = 68719476736
+
+/// Text of right to left scripts is read in its own direction.
+pub const RULE_RIGHT_TO_LEFT: u64 = 137438953472
+
+/// Tables are found without rules too.
+pub const RULE_AUTO: u64 = 274877906944
+
+/// Inline images end where their entries and their data say.
+pub const RULE_INLINE_IMAGES: u64 = 549755813888
+/// A character map may give a character in one byte.
+pub const RULE_ONE_BYTE_MAPS: u64 = 1099511627776
+/// Layers that are switched off are not read.
+pub const RULE_LAYERS: u64 = 2199023255552
+/// A graphics state can choose the font.
+pub const RULE_STATE_FONT: u64 = 4398046511104
+
+/// Of a page's content whose compressed data breaks off, what comes before the break is read.
+pub const RULE_BROKEN_FLATE: u64 = 8796093022208
+/// In CSV a line break inside a cell is written as a space, so that each row is one line.
+pub const RULE_CSV_LINES: u64 = 17592186044416
+pub const ALL_RULES: u64 = 35184372088831
+
+/// The names, in bit order.
+pub const RULE_NAMES: str = "scan-trailer offset-recovery stream-length untyped-page string-escapes odd-hex form-state page-origin box-order crop-box base14-widths missing-widths missing-font embedded-cmap char-spacing vertical-metrics symbol-encoding empty-glyph fake-bold direction gap baseline columns exact-gap layout-rows fill-F slanted-lines thin-rects invisible-shapes prose-tables open-border cmap4 quote-line cid-fallback winansi-bullet cmap-resync annotations right-to-left auto-tables inline-images one-byte-maps layers state-font broken-flate csv-lines"
+
+pub fn rule_bit(name: str) -> Option<u64> {
+    let i: u64 = 0
+    for known in RULE_NAMES.split(" ") {
+        if known == name {
+            return .Some(1 << i)
+        }
+        i += 1
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct Rules {
+    bits: u64
+}
+
+pub fn Rules.better() -> Rules {
+    Rules { bits: ALL_RULES }
+}
+
+@inline
+pub fn Rules.has(r: Rules, rule: u64) -> bool {
+    r.bits & rule != 0
+}

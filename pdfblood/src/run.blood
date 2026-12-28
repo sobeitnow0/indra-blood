@@ -1,0 +1,748 @@
+// Running one command over one file, page by page.
+namespace pdfblood
+
+/// Output for standard output and standard error, in the order to write it.
+pub struct Chunk {
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    /// The bytes of a file that needs more than its share of memory: whoever writes has to run it.
+    file: Option<Vec<u8>> = Option.None
+    /// It opens the list of the file's pages; it is the last of the file.
+    head: bool = false
+    last: bool = false
+}
+
+pub fn Chunk.new() -> Chunk {
+    Chunk { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+}
+
+@derive(Copy)
+pub struct FileResult {
+    status: u8
+    /// Whether any page was written.
+    produced: bool
+    /// It needs more memory than its share: what was written stands, and the rest needs the full limits.
+    again: bool = false
+}
+
+/// What a run of one file needs to know besides the options.
+pub struct Job {
+    /// The name of a file that is being written, until it is complete; for commands that write several.
+    temporary: std.path.OsPath = std.path.OsPath.new()
+    name: str
+    /// The file is one of several, so output and messages name it.
+    named: bool
+    /// It is the first of the run.
+    first: bool
+    /// How many files are read at the same time, each with its share of the memory; 0 when this one may have it all.
+    sharing: u64 = 0
+    /// What the names of the files made of it begin with.
+    stem: str = ""
+}
+
+pub fn message_line(mut err: std.bytes.Bytes, job: Job, kind: str, code: str, message: str) {
+    err.push_str("pdfblood: ")
+    err.push_str(kind)
+    if code.len() > 0 {
+        err.push_str("[")
+        err.push_str(code)
+        err.push_str("]")
+    }
+    err.push_str(": ")
+    if job.named {
+        err.push_str(note_text(job.name))
+        err.push_str(": ")
+    }
+    // a message may quote names from inside the file
+    err.push_str(note_text(message))
+    err.push_byte('\n')
+}
+
+priv fn warn(mut err: std.bytes.Bytes, job: Job, message: str) {
+    message_line(mut err, job, "warning", "", message)
+}
+
+priv fn error_line(mut err: std.bytes.Bytes, job: Job, e: PdfError) {
+    message_line(mut err, job, "error", code_name(e.code), e.message)
+}
+
+priv fn json_error(mut out: std.bytes.Bytes, e: PdfError) {
+    out.push_str("{\"code\":\"")
+    out.push_str(code_name(e.code))
+    out.push_str("\",\"message\":")
+    json_text(mut out, e.message)
+    out.push_str("}")
+}
+
+/// The one error to report for a page, in the order of importance.
+priv fn page_problem(page: PageContent, crop_error: Option<PdfError>) -> Option<PdfError> {
+    if page.failed is .Some(e) {
+        return .Some(PdfError.new(e.code, e.message))
+    }
+    if crop_error is .Some(e) {
+        return .Some(PdfError.new(e.code, e.message))
+    }
+    if page.damaged {
+        return .Some(PdfError.new(.DamagedStream, "part of the page could not be read (damaged stream or object)"))
+    }
+    if page.limit {
+        return .Some(PdfError.new(.LimitExceeded, "a limit was reached; some content was left out"))
+    }
+    if page.unknown_cmap {
+        return .Some(PdfError.new(.UnsupportedFeature, "text set in a font with an unknown CMap was not extracted"))
+    }
+    if page.missing_font.len() > 0 {
+        return .Some(PdfError.new(.InvalidPdf, "font ${quoted(page.missing_font)} is not in the page resources; a substitute was used"))
+    }
+    .None
+}
+
+priv fn number_field(mut out: std.bytes.Bytes, name: str, v: f64) {
+    out.push_str(name)
+    json_number(mut out, v)
+}
+
+priv fn words_value(page: PageContent, o: Options, format: u8, mut out: std.bytes.Bytes, job: Job, number: u64) {
+    let list = extract_words(page.chars.view_of(), page.text.view_of(), o.words, o.rules)
+    let json = format == FORMAT_JSON || format == FORMAT_JSONL
+    if json {
+        out.push_str("[")
+    }
+    let first = true
+    for w in list.words {
+        let text: [u8] = list.text.view_of()[w.at..w.at + w.len]
+        if json {
+            if !first {
+                out.push_str(",")
+            }
+            out.push_str("{\"text\":")
+            json_string(mut out, text)
+            number_field(mut out, ",\"x0\":", w.x0)
+            number_field(mut out, ",\"x1\":", w.x1)
+            number_field(mut out, ",\"top\":", w.top)
+            number_field(mut out, ",\"bottom\":", w.bottom)
+            out.push_str("}")
+        } else {
+            if job.named {
+                out.push_str(job.name)
+                out.push_byte('\t')
+            }
+            out.push_u64(number)
+            out.push_byte('\t')
+            json_number(mut out, w.x0)
+            out.push_byte('\t')
+            json_number(mut out, w.top)
+            out.push_byte('\t')
+            json_number(mut out, w.x1)
+            out.push_byte('\t')
+            json_number(mut out, w.bottom)
+            out.push_byte('\t')
+            push_field(mut out, text)
+            out.push_byte('\n')
+        }
+        first = false
+    }
+    if json {
+        out.push_str("]")
+    }
+}
+
+priv fn chars_value(page: PageContent, format: u8, mut out: std.bytes.Bytes, job: Job, number: u64) {
+    let json = format == FORMAT_JSON || format == FORMAT_JSONL
+    if json {
+        out.push_str("[")
+    }
+    let first = true
+    for c in page.chars {
+        let text: [u8] = page.text.view_of()[c.at.to_u64()..c.at.to_u64() + c.len.to_u64()]
+        if json {
+            if !first {
+                out.push_str(",")
+            }
+            out.push_str("{\"text\":")
+            json_string(mut out, text)
+            number_field(mut out, ",\"x0\":", c.x0)
+            number_field(mut out, ",\"x1\":", c.x1)
+            number_field(mut out, ",\"top\":", c.top)
+            number_field(mut out, ",\"bottom\":", c.bottom)
+            number_field(mut out, ",\"size\":", c.size)
+            out.push_str(if c.upright { ",\"upright\":true}" } else { ",\"upright\":false}" })
+        } else {
+            if job.named {
+                out.push_str(job.name)
+                out.push_byte('\t')
+            }
+            out.push_u64(number)
+            out.push_byte('\t')
+            json_number(mut out, c.x0)
+            out.push_byte('\t')
+            json_number(mut out, c.top)
+            out.push_byte('\t')
+            json_number(mut out, c.x1)
+            out.push_byte('\t')
+            json_number(mut out, c.bottom)
+            out.push_byte('\t')
+            push_field(mut out, text)
+            out.push_byte('\n')
+        }
+        first = false
+    }
+    if json {
+        out.push_str("]")
+    }
+}
+
+priv fn text_value(page: PageContent, o: Options, format: u8, box: Box4, named: bool, mut out: std.bytes.Bytes) fails { PdfError } {
+    let text: Vec<u8> = []
+    if o.words.layout {
+        let words = extract_words(page.chars.view_of(), page.text.view_of(), o.words, o.rules)
+        layout_text(words, o.words, box, o.rules, mut text)?
+    } else {
+        plain_text(page, o.words, o.rules, mut text)
+    }
+    if format == FORMAT_JSON || format == FORMAT_JSONL {
+        json_string(mut out, text.view_of())
+    } else {
+        push_plain(mut out, text.view_of(), named, o.rules.bits == 0)
+        out.push_byte('\n')
+    }
+}
+
+priv fn cell_bytes(t: Tables, cell: CellText) -> [u8] from { t } {
+    let all: [u8] = t.text.view_of()
+    all[cell.at..cell.at + cell.len]
+}
+
+priv fn tables_value(found: Tables, format: u8, one_line: bool, mut out: std.bytes.Bytes, job: Job, number: u64, from: Option<TailTable>, mut tables_written: u64) {
+    if format == FORMAT_JSON || format == FORMAT_JSONL {
+        out.push_str("[")
+        let first_table = true
+        for table in found.tables {
+            if !first_table {
+                out.push_str(",")
+            }
+            first_table = false
+            out.push_str("[")
+            for r in 0..table.rows {
+                if r > 0 {
+                    out.push_str(",")
+                }
+                out.push_str("[")
+                for c in 0..table.cols {
+                    if c > 0 {
+                        out.push_str(",")
+                    }
+                    let cell = table.cells[r * table.cols + c]
+                    if cell.present {
+                        json_string(mut out, cell_bytes(found, cell))
+                    } else {
+                        out.push_str("null")
+                    }
+                }
+                out.push_str("]")
+            }
+            out.push_str("]")
+        }
+        out.push_str("]")
+        return
+    }
+    let n: u64 = 0
+    for table in found.tables {
+        n += 1
+        if format == FORMAT_CSV {
+            if tables_written > 0 {
+                out.push_byte('\n')
+            }
+            tables_written += 1
+            for r in 0..table.rows {
+                let cell = table.cells[r * table.cols]
+                if table.cols == 1 && (!cell.present || cell.len == 0) {
+                    out.push_str("\"\"")
+                } else {
+                    for c in 0..table.cols {
+                        if c > 0 {
+                            out.push_byte(',')
+                        }
+                        let each = table.cells[r * table.cols + c]
+                        if each.present {
+                            if one_line {
+                                csv_field(mut out, on_one_line(cell_bytes(found, each)).view_of())
+                            } else {
+                                csv_field(mut out, cell_bytes(found, each))
+                            }
+                        }
+                    }
+                }
+                out.push_byte('\n')
+            }
+        } else {
+            out.push_str("# ")
+            if job.named {
+                out.push_str("file ")
+                out.push_str(job.name)
+                out.push_str(" ")
+            }
+            out.push_str("page ")
+            out.push_u64(number)
+            out.push_str(" table ")
+            out.push_u64(n)
+            if n == 1 && from is .Some(t) {
+                out.push_str(" (continues page ")
+                out.push_u64(t.page)
+                out.push_str(" table ")
+                out.push_u64(t.number)
+                out.push_str(")")
+            }
+            out.push_byte('\n')
+            for r in 0..table.rows {
+                for c in 0..table.cols {
+                    if c > 0 {
+                        out.push_str(" | ")
+                    }
+                    let each = table.cells[r * table.cols + c]
+                    if each.present {
+                        let text = cell_bytes(found, each)
+                        // a row that looks like the header of a table
+                        if c == 0 && needs_guard(text, "#") {
+                            out.push_byte('\\')
+                        }
+                        let from: u64 = 0
+                        while from <= text.len() {
+                            let end = std.bytes.find_byte(text, from, text.len(), '\n')
+                            push_field(mut out, text[from..end])
+                            if end < text.len() {
+                                out.push_str("\\n")
+                            }
+                            from = end + 1
+                        }
+                    }
+                }
+                out.push_byte('\n')
+            }
+        }
+    }
+}
+
+priv fn has_text(page: PageContent) -> bool {
+    for c in page.chars {
+        let t: [u8] = page.text.view_of()[c.at.to_u64()..c.at.to_u64() + c.len.to_u64()]
+        if t.len() > 0 && !is_blank(t) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn info_value(page: PageContent, info: PageRef, mut out: std.bytes.Bytes) {
+    number_field(mut out, "\"width\":", page.geometry.width)
+    number_field(mut out, ",\"height\":", page.geometry.height)
+    out.push_str(",\"rotation\":")
+    out.push_i64(info.rotate)
+    out.push_str(if has_text(page) { ",\"has_text\":true" } else { ",\"has_text\":false" })
+}
+
+priv fn field_name(command: u8) -> str {
+    let names: [str; 7] = ["text", "words", "tables", "chars", "info", "inspect", "markdown"]
+    names[command.to_u64()].clone()
+}
+
+/// What to know about a page that lost nothing: said on standard error by every command.
+pub fn page_notes(page: PageContent) -> Vec<PageNote> {
+    let out: Vec<PageNote> = []
+    if page.estimated_font.len() > 0 {
+        out.push(PageNote.plain("font ${quoted(page.estimated_font)} has no widths; they were estimated"))
+    }
+    if page.unordered {
+        out.push(PageNote.plain("the file has more words than are arranged; columns and tables may be given line by line"))
+    }
+    if page.unshown_values > 0 {
+        let text: str = "# form values or notes without text in their appearance were laid out by pdfblood"
+        out.push(PageNote.new(page.unshown_values, "1 form value or note without text in its appearance was laid out by pdfblood", text))
+    }
+    if page.drawn_anew > 0 {
+        let text: str = "# form values were laid out anew by pdfblood, as the file asks: their appearance shows something else"
+        out.push(PageNote.new(page.drawn_anew, "1 form value was laid out anew by pdfblood, as the file asks: its appearance shows something else", text))
+    }
+    if page.stale_values > 0 {
+        out.push(PageNote.new(page.stale_values, "1 form field shows something else than the value stored for it", "# form fields show something else than the value stored for them"))
+    }
+    if page.on_off_layers > 0 {
+        out.push(PageNote.new(page.on_off_layers, "1 character is on a layer that is switched off and was left out", "# characters are on layers that are switched off and were left out"))
+    }
+    if page.outside_box > 0 {
+        let text: str = "# characters of form fields or notes lie outside their box and were left out"
+        out.push(PageNote.new(page.outside_box, "1 character of a form field or note lies outside its box and was left out", text))
+    }
+    if page.outside_crop > 0 {
+        out.push(PageNote.new(page.outside_crop, "1 character lies outside the crop box; text and words leave it out", "# characters lie outside the crop box; text and words leave them out"))
+    }
+    for note in change_notes(page.changes) {
+        out.push(note.clone())
+    }
+    out
+}
+
+/// What one page gives: its content in the chosen format and its error.
+priv struct PageOutput {
+    content: std.bytes.Bytes
+    has_content: bool
+    error: Option<PdfError>
+    /// The page before, when the first table goes on from its last one.
+    continues: Option<u64>
+}
+
+priv fn page_output(mut doc: Document, mut store: FontStore, info: PageRef, number: u64, o: Options, job: Job, mut profile: Profile, mut said: Said, mut tables_written: u64, mut tail: Option<TailTable>) -> PageOutput {
+    doc.looking = o.look
+    let content = std.bytes.Bytes.new()
+    if o.command == COMMAND_MARKDOWN {
+        if write_sampled(mut profile, number - 1, o.format, mut content) is .Some(changes) {
+            for note in change_notes(changes) {
+                said.add(number, note)
+            }
+            return PageOutput { content, has_content: true, error: .None, continues: .None }
+        }
+    }
+    let page = read_page(mut doc, mut store, info)
+    if (o.command == COMMAND_TEXT || o.command == COMMAND_TABLES || o.command == COMMAND_MARKDOWN) && (o.rules.has(RULE_COLUMNS) || o.rules.has(RULE_AUTO)) {
+        weigh_page(mut doc, mut page)
+    }
+    if o.command == COMMAND_MARKDOWN {
+        take_unseen(mut page)
+    }
+    let crop_error: Option<PdfError> = .None
+    let box = page.geometry.box
+    if o.crop is .Some(crop) {
+        let checked = try check_crop(crop, box)
+        match checked {
+            .Ok(_) => {
+                crop_page(mut page, crop)
+                box = crop
+            }
+            .Err(e) => crop_error = .Some(PdfError.new(e.code, e.message))
+        }
+    }
+    let produce = page.failed is .None && crop_error is .None
+    let failure: Option<PdfError> = .None
+    let continues: Option<u64> = .None
+    if produce {
+        if o.command == COMMAND_TEXT {
+            let outcome = try text_value(page, o, o.format, box, job.named, mut content)
+            if outcome is .Err(e) {
+                failure = .Some(PdfError.new(e.code, e.message))
+            }
+        } else if o.command == COMMAND_WORDS {
+            words_value(page, o, o.format, mut content, job, number)
+        } else if o.command == COMMAND_CHARS {
+            chars_value(page, o.format, mut content, job, number)
+        } else if o.command == COMMAND_TABLES {
+            let outcome = try find_tables(page, .None, o.tables, box, o.rules)
+            match outcome {
+                .Ok(found) => {
+                    let from: Option<TailTable> = .None
+                    if o.rules.has(RULE_AUTO) && o.tables.vertical_strategy == STRATEGY_AUTO {
+                        if tail is .Some(t) {
+                            if continues_table(page, found, t, number) {
+                                from = .Some(TailTable { page: t.page, number: t.number, lefts: [], right: t.right, header: [] })
+                                continues = .Some(t.page)
+                                if o.format == FORMAT_CSV {
+                                    let text: str = "the first table continues table ${t.number} of page ${t.page}"
+                                    said.add(number, PageNote { kind: "note", one: text, many: "the first table continues the last one of the page before" })
+                                }
+                            }
+                        }
+                        tail = tail_table(page, found, number)
+                    }
+                    tables_value(found, o.format, o.rules.has(RULE_CSV_LINES), mut content, job, number, from, mut tables_written)
+                }
+                .Err(e) => failure = .Some(PdfError.new(e.code, e.message))
+            }
+        } else if o.command == COMMAND_INFO {
+            info_value(page, info, mut content)
+        } else if o.command == COMMAND_INSPECT {
+            inspect_value(mut doc, page, info.dict, o.look, o.format, mut content, job, number)
+        } else {
+            let outcome = try markdown_value(mut page, store, o, box, profile, number - 1, o.format, mut content)
+            if outcome is .Err(e) {
+                failure = .Some(PdfError.new(e.code, e.message))
+            }
+        }
+    }
+    for note in page_notes(page) {
+        said.add(number, note)
+    }
+    let error: Option<PdfError> = .None
+    if failure is .Some(e) {
+        produce = false
+        content.clear()
+        error = .Some(PdfError.new(e.code, e.message))
+    } else {
+        error = page_problem(page, crop_error)
+    }
+    PageOutput { content, has_content: produce, error, continues }
+}
+
+priv fn doc_warnings(mut doc: Document, job: Job, mut err: std.bytes.Bytes) {
+    for w in doc.warnings {
+        warn(mut err, job, w)
+    }
+    doc.warnings.clear()
+}
+
+/// What is wrong with a file as a whole, known once its pages have been read. Every command that reads a file says all
+/// of it and ends with status 6: no page would.
+pub fn file_problems(doc: Document, tree: PageTree) -> Vec<PdfError> {
+    let out: Vec<PdfError> = []
+    if doc.too_many_objects {
+        out.push(PdfError.new(.LimitExceeded, "objects numbered beyond 2,000,000 were ignored"))
+    }
+    if doc.headless {
+        out.push(PdfError.new(.InvalidPdf, "an object of the file has lost its beginning or its end; an older one may stand in for it"))
+    }
+    if doc.cut_end {
+        out.push(PdfError.new(.InvalidPdf, "the file ends too early: what came after is missing, and older versions of it may stand in"))
+    }
+    if tree.limited {
+        out.push(PdfError.new(.LimitExceeded, "a limit was reached while listing the pages; some may be missing"))
+    }
+    if tree.lost > 0 {
+        let lost = tree.lost
+        let message: str = "$lost page tree entries could not be read; their pages are missing"
+        out.push(PdfError.new(.InvalidPdf, message))
+    }
+    out
+}
+
+/// A file that could not be processed: its message, and its record in the JSON formats.
+pub fn refuse(job: Job, o: Options, e: PdfError, emit: (move Chunk) -> bool) -> FileResult {
+    let chunk = Chunk.new()
+    error_line(mut chunk.err, job, e)
+    if o.format == FORMAT_JSONL {
+        chunk.out.push_str("{\"file\":")
+        json_text(mut chunk.out, job.name)
+        chunk.out.push_str(",\"page\":null,\"result\":null,\"error\":")
+        json_error(mut chunk.out, e)
+        chunk.out.push_str("}\n")
+    } else if o.format == FORMAT_JSON && job.named {
+        chunk.out.push_str("{\"file\":")
+        json_text(mut chunk.out, job.name)
+        chunk.out.push_str(",\"error\":")
+        json_error(mut chunk.out, e)
+        chunk.out.push_str("}\n")
+    }
+    chunk.last = true
+    let _ = emit(move chunk)
+    FileResult { status: exit_status(e.code), produced: false }
+}
+
+/// What closes the output of a file that cannot be read on: `begun` when the list of its pages was opened.
+pub fn cut_short(job: Job, o: Options, begun: bool, e: PdfError) -> Chunk {
+    let out = Chunk.new()
+    if begun && o.format == FORMAT_JSON {
+        error_line(mut out.err, job, e)
+        out.out.push_str("],\"error\":")
+        json_error(mut out.out, e)
+        out.out.push_str("}\n")
+        return out
+    }
+    let _ = refuse(job, o, e) { move chunk =>
+        out = move chunk
+        true
+    }
+    out
+}
+
+/// Runs the command over the bytes of one file.
+pub fn run_document(move data: Vec<u8>, o: Options, password: Option<Vec<u8>>, job: Job, emit: (move Chunk) -> bool) -> FileResult {
+    let doc = Document.empty()
+    run_opened(mut doc, move data, o, password, job, emit)
+}
+
+/// The same over an empty `doc`, which has the file's bytes afterwards.
+pub fn run_opened(mut doc: Document, move data: Vec<u8>, o: Options, password: Option<Vec<u8>>, job: Job, emit: (move Chunk) -> bool) -> FileResult {
+    let again = FileResult { status: 0, produced: false, again: true }
+    if job.sharing > 0 {
+        doc.limits = Limits.share(job.sharing)
+    }
+    let store = FontStore.new()
+    let opened = try open_document(move data, password, o.rules, mut doc)
+    if doc.wants_more() {
+        return again
+    }
+    if opened is .Err(e) {
+        if o.command == COMMAND_INFO && e.code == .Encrypted {
+            let chunk = Chunk.new()
+            if o.format == FORMAT_JSONL || job.named {
+                chunk.out.push_str("{\"file\":")
+                json_text(mut chunk.out, job.name)
+                chunk.out.push_str(",")
+            } else {
+                chunk.out.push_str("{")
+            }
+            chunk.out.push_str("\"encrypted\":true,\"page_count\":null,\"pages\":null}\n")
+            chunk.last = true
+            let _ = emit(move chunk)
+            return FileResult { status: 0, produced: true }
+        }
+        return refuse(job, o, PdfError.new(e.code, e.message), emit)
+    }
+    let tree = doc.page_tree()
+    if doc.wants_more() {
+        return again
+    }
+    let count = tree.pages.len()
+    if count == 0 {
+        let chunk = Chunk.new()
+        doc_warnings(mut doc, job, mut chunk.err)
+        let _ = emit(move chunk)
+        return refuse(job, o, PdfError.new(.InvalidPdf, "no readable pages"), emit)
+    }
+    let selected = try select_pages(o.pages, count)
+    let pages: Vec<u64> = []
+    match selected {
+        .Ok(list) => pages = list.clone()
+        .Err(e) => return refuse(job, o, PdfError.new(e.code, e.message), emit)
+    }
+    let status: u8 = 0
+    let head = Chunk.new()
+    doc_warnings(mut doc, job, mut head.err)
+    let json = o.format == FORMAT_JSON
+    if json {
+        head.out.push_str("{")
+        if job.named {
+            head.out.push_str("\"file\":")
+            json_text(mut head.out, job.name)
+            head.out.push_str(",")
+        }
+        if o.command == COMMAND_INFO {
+            head.out.push_str(if doc.is_encrypted() { "\"encrypted\":true," } else { "\"encrypted\":false," })
+            head.out.push_str("\"page_count\":")
+            head.out.push_u64(count)
+            head.out.push_str(",")
+        }
+        if o.command == COMMAND_INSPECT {
+            head.out.push_str(if doc.is_encrypted() { "\"encrypted\":true," } else { "\"encrypted\":false," })
+            head.out.push_str("\"page_count\":")
+            head.out.push_u64(count)
+            head.out.push_str(",\"file_size\":")
+            head.out.push_u64(doc.data.len())
+            head.out.push_str(",\"producer\":")
+            json_text(mut head.out, producer_of(mut doc))
+            head.out.push_str(",")
+        }
+        head.out.push_str("\"pages\":[")
+    } else if o.command == COMMAND_INSPECT && o.format == FORMAT_PLAIN {
+        head.out.push_str("# ")
+        head.out.push_str(job.name)
+        head.out.push_str(if doc.is_encrypted() { ": encrypted, " } else { ": " })
+        head.out.push_u64(count)
+        head.out.push_str(" pages, ")
+        head.out.push_u64(doc.data.len())
+        head.out.push_str(" bytes, producer: ")
+        head.out.push_str(quoted_words(producer_of(mut doc)))
+        head.out.push_byte('\n')
+    } else if job.named && o.format == FORMAT_PLAIN && (o.command == COMMAND_TEXT || o.command == COMMAND_MARKDOWN) {
+        head.out.push_str("==> ")
+        // in Markdown, what has a `<` is a mark of ours
+        head.out.push_str(if o.command == COMMAND_MARKDOWN { note_text(job.name) } else { job.name })
+        head.out.push_str(" <==\n")
+    }
+    head.head = true
+    if !emit(move head) {
+        return FileResult { status, produced: true }
+    }
+    let tables_written: u64 = if job.first { 0 } else { 1 }
+    let profile = if o.command == COMMAND_MARKDOWN { survey_document(mut doc, mut store, tree.pages, o) } else { Profile {} }
+    let tail: Option<TailTable> = .None
+    let said = Said {}
+    for k in 0..pages.len() {
+        let index = pages[k]
+        let number = index + 1
+        let chunk = Chunk.new()
+        let output = page_output(mut doc, mut store, tree.pages[index], number, o, job, mut profile, mut said, mut tables_written, mut tail)
+        if doc.wants_more() {
+            return again
+        }
+        doc_warnings(mut doc, job, mut chunk.err)
+        if output.error is .Some(e) {
+            status = 6
+            said.add(number, PageNote.error(e))
+        }
+        if json {
+            if k > 0 {
+                chunk.out.push_str(",")
+            }
+            chunk.out.push_str("{\"page\":")
+            chunk.out.push_u64(number)
+            if output.has_content {
+                if o.command == COMMAND_INFO || o.command == COMMAND_INSPECT {
+                    chunk.out.push_str(",")
+                } else {
+                    chunk.out.push_str(",\"")
+                    chunk.out.push_str(field_name(o.command))
+                    chunk.out.push_str("\":")
+                }
+                chunk.out.push_bytes(output.content.view_of())
+            }
+            if output.continues is .Some(p) {
+                chunk.out.push_str(",\"continues_page\":")
+                chunk.out.push_u64(p)
+            }
+            if output.error is .Some(e) {
+                chunk.out.push_str(",\"error\":")
+                json_error(mut chunk.out, e)
+            }
+            chunk.out.push_str("}")
+        } else if o.format == FORMAT_JSONL {
+            chunk.out.push_str("{\"file\":")
+            json_text(mut chunk.out, job.name)
+            chunk.out.push_str(",\"page\":")
+            chunk.out.push_u64(number)
+            chunk.out.push_str(",\"result\":")
+            if !output.has_content {
+                chunk.out.push_str("null")
+            } else if o.command == COMMAND_INFO || o.command == COMMAND_INSPECT {
+                chunk.out.push_str("{")
+                chunk.out.push_bytes(output.content.view_of())
+                chunk.out.push_str("}")
+            } else {
+                chunk.out.push_bytes(output.content.view_of())
+            }
+            chunk.out.push_str(",\"error\":")
+            if output.error is .Some(e) {
+                json_error(mut chunk.out, e)
+            } else {
+                chunk.out.push_str("null")
+            }
+            if output.continues is .Some(p) {
+                chunk.out.push_str(",\"continues_page\":")
+                chunk.out.push_u64(p)
+            }
+            chunk.out.push_str("}\n")
+        } else {
+            if o.command == COMMAND_TEXT && k > 0 {
+                chunk.out.push_byte(12)
+            }
+            if o.command == COMMAND_MARKDOWN && k > 0 {
+                chunk.out.push_byte('\n')
+                chunk.out.push_str(note("page $number"))
+                chunk.out.push_byte('\n')
+            }
+            chunk.out.push_bytes(output.content.view_of())
+        }
+        if !emit(move chunk) {
+            return FileResult { status, produced: true }
+        }
+    }
+    let tail = Chunk.new()
+    if json {
+        tail.out.push_str("]}\n")
+    }
+    said.print(job, mut tail.err)
+    for e in file_problems(doc, tree) {
+        status = 6
+        error_line(mut tail.err, job, e)
+    }
+    tail.last = true
+    let _ = emit(move tail)
+    FileResult { status, produced: true }
+}

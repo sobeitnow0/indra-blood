@@ -1,0 +1,553 @@
+// `pdfblood images`: writes every picture that the pages draw into a directory, each once, and says where it is drawn.
+namespace pdfblood
+
+/// Work that may go into the pictures of one file, in samples unpacked, turned and written: this much, and more for each of
+/// its bytes. Two hundred pages scanned in colour at 300 dots an inch have 5000 million, in a file of some 100 MB.
+const MADE_WORK: u64 = 8_000_000_000
+const MADE_WORK_PER_BYTE: u64 = 4000
+/// Places given for one picture; `drawn` says how many there are.
+const MAX_PLACES: u64 = 1000
+
+/// The first part of the names of a file's pictures when several files are read: letters, figures, `-` and `_` of its own
+/// name, which every system takes.
+pub fn safe_stem(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let d: [u8] = bytes.view_of()
+    let from: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == '/' || d[i] == '\\' {
+            from = i + 1
+        }
+    }
+    let to = d.len()
+    if to >= from + 4 && is_pdf_name(d[from..]) {
+        to -= 4
+    }
+    let out: Vec<u8> = []
+    for c in d[from..to] {
+        let plain = is_digit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-'
+        if plain {
+            out.push(c)
+        } else if out.len() > 0 && out[out.len() - 1] != '_' {
+            out.push('_')
+        }
+        if out.len() >= 60 {
+            break
+        }
+    }
+    if out.len() == 0 { "file" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+/// A number with zeros before it, so that names sort by it.
+priv fn with_zeros(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for _ in digits.len()..std.num.max(width, digits.len()) {
+        out.push("0")
+    }
+    out.push(digits)
+    out
+}
+
+priv fn format_name(format: u8) -> str {
+    if format == FORMAT_JPEG { "jpeg" } else if format == FORMAT_JPEG2000 { "jpeg2000" } else { "png" }
+}
+
+priv fn extension(m: Made) -> str {
+    if m.format == FORMAT_JPEG {
+        "jpg"
+    } else if m.format == FORMAT_JPEG2000 {
+        // a file with its header, or the bare codestream
+        if m.data.len() > 0 && m.data[0] == 0xff { "j2k" } else { "jp2" }
+    } else {
+        "png"
+    }
+}
+
+/// The box a picture covers.
+priv fn place_box(m: Matrix) -> Box4 {
+    Box4 {
+        x0: min4(m.e, m.e + m.a, m.e + m.c, m.e + m.a + m.c),
+        y0: min4(m.f, m.f + m.b, m.f + m.d, m.f + m.b + m.d),
+        x1: max4(m.e, m.e + m.a, m.e + m.c, m.e + m.a + m.c),
+        y1: max4(m.f, m.f + m.b, m.f + m.d, m.f + m.b + m.d),
+    }
+}
+
+/// Pixels to an inch along the two sides.
+priv fn density(m: Matrix, width: u64, height: u64) -> (f64, f64) {
+    let across = std.f64.sqrt(m.a * m.a + m.b * m.b) / 72.0
+    let down = std.f64.sqrt(m.c * m.c + m.d * m.d) / 72.0
+    (if across > 0.0 { width.to_f64() / across } else { 0.0 }, if down > 0.0 { height.to_f64() / down } else { 0.0 })
+}
+
+/// To a tenth: more says nothing.
+priv fn tenth(v: f64) -> f64 {
+    std.f64.round(v * 10.0) / 10.0
+}
+
+/// What is known of one picture before it is made.
+priv struct Listed {
+    picture: u64
+    /// Its name without the ending: the first page that draws it, and which of that page's pictures it is.
+    name: str
+    page: u64
+    /// Where it stands in `Gallery.drawn`, up to `MAX_PLACES`.
+    places: Vec<u64> = []
+    drawn: u64 = 0
+}
+
+/// The pictures in the order in which the pages draw them. The number in a name counts all pictures of its page, those
+/// too that an earlier page has drawn, so it does not depend on which pages are read.
+priv fn list_pictures(g: Gallery, stem: str, pages: u64) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    let of: Vec<u64> = Vec.filled(g.found.len(), std.u64.MAX)
+    // the last page that each was counted on
+    let counted: Vec<u32> = Vec.filled(g.found.len(), 0xffffffffu32)
+    let page: u32 = 0xffffffff
+    let number: u64 = 0
+    let width = std.num.max("$pages".len(), 3)
+    for i in 0..g.drawn.len() {
+        let p = g.drawn[i]
+        if p.page != page {
+            page = p.page
+            number = 0
+        }
+        let k = p.picture.to_u64()
+        if counted[k] != page {
+            counted[k] = page
+            number += 1
+        }
+        if of[k] == std.u64.MAX {
+            of[k] = out.len()
+            out.push(Listed { picture: k, name: "${stem}p${with_zeros(page.to_u64() + 1, width)}-${with_zeros(number, 2)}", page: page.to_u64() + 1 })
+        }
+        let at = of[k]
+        out[at].drawn += 1
+        if out[at].places.len() < MAX_PLACES {
+            out[at].places.push(i)
+        }
+    }
+    out
+}
+
+/// What tells two pictures apart: the bytes of their data and all entries that say how to read them. Many files hold the
+/// same picture again for every page.
+priv fn fingerprint(r: Recipe) -> (u64, u64) {
+    let h: Vec<u8> = []
+    mix_recipe(r, mut h)
+    let sum = std.crypto.sha256(h.view_of())
+    (be(sum, 0, 8), be(sum, 8, 8))
+}
+
+priv fn mix_number(mut h: Vec<u8>, v: u64) {
+    h.push_bytes([(v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16 & 255).to_u8(), (v >> 24 & 255).to_u8(), (v >> 32 & 255).to_u8(), (v >> 40 & 255).to_u8(), (v >> 48 & 255).to_u8(), (v >> 56).to_u8()])
+}
+
+priv fn mix_space(s: Space, mut h: Vec<u8>) {
+    for v in [s.family.to_u64(), s.parts, s.table.len(), s.profile.len(), s.ink.len()] {
+        mix_number(mut h, v)
+    }
+    for v in s.ranges {
+        mix_number(mut h, v.to_bits())
+    }
+    h.push_bytes(std.crypto.sha256(s.table.view_of()))
+    h.push_bytes(std.crypto.sha256(s.profile.view_of()))
+    for f in s.ink {
+        mix_function(f, mut h)
+    }
+    for o in s.other {
+        mix_space(o, mut h)
+    }
+}
+
+priv fn mix_function(f: Function, mut h: Vec<u8>) {
+    for v in [f.kind.to_u64(), f.inputs, f.outputs, f.power.to_bits(), f.values.len(), f.code.len(), f.parts.len()] {
+        mix_number(mut h, v)
+    }
+    for list in [f.domain.view_of(), f.range.view_of(), f.encode.view_of(), f.from.view_of(), f.to.view_of(), f.bounds.view_of()] {
+        mix_number(mut h, list.len())
+        for v in list {
+            mix_number(mut h, v.to_bits())
+        }
+    }
+    for n in f.sizes {
+        mix_number(mut h, n)
+    }
+    for v in f.values {
+        mix_number(mut h, v.to_f64().to_bits())
+    }
+    for c in f.code {
+        mix_number(mut h, c.op.to_u64())
+        mix_number(mut h, c.v.to_bits())
+    }
+    for p in f.parts {
+        mix_function(p, mut h)
+    }
+}
+
+priv fn mix_recipe(r: Recipe, mut h: Vec<u8>) {
+    let paint = r.paint[0].to_u64() << 16 | r.paint[1].to_u64() << 8 | r.paint[2].to_u64()
+    let flags = (if r.stencil { 1 } else { 0 }) | (if r.fax.black_is_one { 2 } else { 0 }) | (if r.fax.byte_align { 4 } else { 0 }) | (if r.fax.marked { 8 } else { 0 }) | (if r.cut { 16 } else { 0 })
+    for v in [r.width, r.height, r.bits, flags, paint, r.codec.to_u64(), r.fax.k.to_u64(), r.fax.columns, (r.transform ?? -1).to_u64(), r.decode.len(), r.keys.len(), r.matte.len(), r.mask.len(), r.steps.len(), r.data.len(), r.globals.len(), r.in_data.to_u64()] {
+        mix_number(mut h, v)
+    }
+    for s in r.steps {
+        for v in [s.filter.to_u64(), s.predictor.to_u64(), s.colors.to_u64(), s.bits.to_u64(), s.columns.to_u64(), s.early_change.to_u64()] {
+            mix_number(mut h, v)
+        }
+    }
+    for v in r.decode {
+        mix_number(mut h, v.to_bits())
+    }
+    for v in r.matte {
+        mix_number(mut h, v.to_bits())
+    }
+    for v in r.keys {
+        mix_number(mut h, v)
+    }
+    h.push_bytes(std.crypto.sha256(r.data.view_of()))
+    h.push_bytes(std.crypto.sha256(r.globals.view_of()))
+    if r.space is .Some(s) {
+        mix_space(s, mut h)
+    }
+    for m in r.mask {
+        mix_recipe(m, mut h)
+    }
+}
+
+/// Folds pictures that are the same into the first of them. Only those whose size and length another one has are read for it.
+priv fn fold_same(mut doc: Document, g: Gallery, mut list: Vec<Listed>) {
+    let likely: Map<u64, u64> = []
+    let keys: Vec<u64> = []
+    for l in list {
+        let f = g.found[l.picture]
+        let long = if doc.objs.stream_data(f.dict) is .Some(s) { s.len } else if f.inline > 0 { g.written[f.inline.to_u64() - 1].len() } else { 0 }
+        let width = std.num.max(doc.get_int(f.dict, "Width") ?? 0, 0).to_u64()
+        let height = std.num.max(doc.get_int(f.dict, "Height") ?? 0, 0).to_u64()
+        let key = long ^ (width.wrapping_mul(0x100000001) ^ height).wrapping_mul(0x9e3779b97f4a7c15)
+        likely.insert(key, (likely.lookup(key) ?? 0) + 1)
+        keys.push(key)
+    }
+    // by the first half of the fingerprint; the second half is compared
+    let known: Map<u64, u64> = []
+    let marks: Vec<u64> = []
+    let kept: u64 = 0
+    for i in 0..list.len() {
+        let same: Option<u64> = .None
+        let second: u64 = 0
+        if (likely.lookup(keys[i]) ?? 0) > 1 {
+            let read = try read_recipe(mut doc, g, g.found[list[i].picture])
+            if read is .Ok(r) {
+                let mark = fingerprint(r)
+                if known.lookup(mark.0) is .Some(k) {
+                    if marks[k] == mark.1 {
+                        same = .Some(k)
+                    }
+                } else {
+                    known.insert(mark.0, kept)
+                }
+                second = mark.1
+            }
+        }
+        if same is .Some(to) {
+            let places = std.mem.replace(mut list[i].places, [])
+            list[to].drawn += list[i].drawn
+            for p in places {
+                if list[to].places.len() < MAX_PLACES {
+                    list[to].places.push(p)
+                }
+            }
+            continue
+        }
+        list.swap(kept, i)
+        marks.push(second)
+        kept += 1
+    }
+    list.truncate(kept)
+}
+
+priv fn push_places(mut out: std.bytes.Bytes, g: Gallery, l: Listed, width: u64, height: u64) {
+    out.push_str("[")
+    for i in 0..l.places.len() {
+        let p = g.drawn[l.places[i]]
+        out.push_str(if i > 0 { ",{\"page\":" } else { "{\"page\":" })
+        out.push_u64(p.page.to_u64() + 1)
+        let b = place_box(p.matrix)
+        out.push_str(",\"box\":[")
+        json_number(mut out, b.x0)
+        out.push_byte(',')
+        json_number(mut out, b.y0)
+        out.push_byte(',')
+        json_number(mut out, b.x1)
+        out.push_byte(',')
+        json_number(mut out, b.y1)
+        let dpi = density(p.matrix, width, height)
+        out.push_str("],\"dpi\":[")
+        json_number(mut out, tenth(dpi.0))
+        out.push_byte(',')
+        json_number(mut out, tenth(dpi.1))
+        out.push_str("]")
+        if p.tiled {
+            out.push_str(",\"tiled\":true")
+        }
+        if p.in_mask {
+            out.push_str(",\"mask\":true")
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+/// One picture as an object, with its file or what kept it from being made.
+priv fn push_picture(mut out: std.bytes.Bytes, g: Gallery, l: Listed, made: Option<Made>, path: str, trouble: Option<PdfError>) {
+    out.push_str("{\"path\":")
+    if made is .Some(m) {
+        json_text(mut out, path)
+        out.push_str(",\"format\":\"")
+        out.push_str(format_name(m.format))
+        out.push_str("\",\"width\":")
+        out.push_u64(m.width)
+        out.push_str(",\"height\":")
+        out.push_u64(m.height)
+        out.push_str(",\"bytes\":")
+        out.push_u64(m.data.len())
+        out.push_str(if m.grey { ",\"color\":\"gray\"" } else if m.format == FORMAT_JPEG && m.approximate { ",\"color\":\"cmyk\"" } else { ",\"color\":\"rgb\"" })
+        out.push_str(if m.original { ",\"original\":true" } else { ",\"original\":false" })
+        out.push_str(if m.approximate { ",\"approximate\":true" } else { ",\"approximate\":false" })
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"drawn\":")
+    out.push_u64(l.drawn)
+    out.push_str(",\"places\":")
+    if made is .Some(m) {
+        push_places(mut out, g, l, m.width, m.height)
+    } else {
+        push_places(mut out, g, l, 0, 0)
+    }
+    out.push_str(",\"error\":")
+    if trouble is .Some(e) {
+        json_error(mut out, e)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("}")
+}
+
+/// One picture as a line: its path, page, size and density.
+priv fn push_line(mut out: std.bytes.Bytes, g: Gallery, l: Listed, m: Made, path: str) {
+    out.push_str(path)
+    out.push_str("\tpage ")
+    out.push_u64(l.page)
+    out.push_byte('\t')
+    out.push_u64(m.width)
+    out.push_byte('x')
+    out.push_u64(m.height)
+    let dpi = density(g.drawn[l.places[0]].matrix, m.width, m.height)
+    out.push_byte('\t')
+    out.push_u64(std.f64.round(std.f64.min(dpi.0, 1000000.0)).to_u64())
+    out.push_str(" dpi")
+    if l.drawn > 1 {
+        out.push_str("\tdrawn ")
+        out.push_u64(l.drawn)
+        out.push_str(" times")
+    }
+    out.push_byte('\n')
+}
+
+/// Runs the command over one file. `stem` is what the names of its pictures begin with.
+pub fn run_images(move data: Vec<u8>, input: Input, o: Options, password: Option<Vec<u8>>, job: Job, stem: str, emit: (move Chunk) -> bool) -> FileResult needs { std.sys.Fs } {
+    let size = data.len()
+    let doc = Document.empty()
+    let opened = try open_document(move data, password, o.rules, mut doc)
+    if opened is .Err(e) {
+        return refuse(job, o, PdfError.new(e.code, e.message), emit)
+    }
+    let tree = doc.page_tree()
+    let count = tree.pages.len()
+    if count == 0 {
+        return refuse(job, o, PdfError.new(.InvalidPdf, "no readable pages"), emit)
+    }
+    let selected = try select_pages(o.pages, count)
+    if selected is .Err(e) {
+        return refuse(job, o, PdfError.new(e.code, e.message), emit)
+    }
+    let folder = o.output.clone()
+    if make_folder(folder) is .Some(e) {
+        return refuse(job, o, e, emit)
+    }
+    let status: u8 = 0
+    let head = Chunk.new()
+    doc_warnings(mut doc, job, mut head.err)
+    if o.format == FORMAT_JSON {
+        head.out.push_str("{")
+        if job.named {
+            head.out.push_str("\"file\":")
+            json_text(mut head.out, job.name)
+            head.out.push_str(",")
+        }
+        head.out.push_str("\"images\":[")
+    }
+    head.head = true
+    if !emit(move head) {
+        return FileResult { status, produced: true }
+    }
+    let said = Said {}
+    let g = Gallery {}
+    let hidden: u64 = 0
+    if selected is .Ok(pages) {
+        for index in pages {
+            g.page(mut doc, tree.pages[index], index)
+            if g.hidden > hidden {
+                said.add(index + 1, PageNote.new(g.hidden - hidden, "1 picture is on a layer that is switched off and was left out", "# pictures are on layers that are switched off and were left out"))
+                hidden = g.hidden
+            }
+            if g.damaged {
+                status = 6
+                said.add(index + 1, PageNote.error(PdfError.new(.DamagedStream, "part of the page could not be read; pictures may be missing")))
+            }
+            if g.limited {
+                status = 6
+                said.add(index + 1, PageNote.error(PdfError.new(.LimitExceeded, "a limit was reached; pictures may be missing")))
+            }
+        }
+    }
+    let list = list_pictures(g, stem, count)
+    fold_same(mut doc, g, mut list)
+    let inputs: Vec<std.sys.Stat> = []
+    if !input.stdin {
+        if (try std.sys.Fs.stat_follow_os(reachable(input.path))) is .Ok(own) {
+            inputs.push(own)
+        }
+    }
+    let left = MADE_WORK + MADE_WORK_PER_BYTE * size
+    let first = true
+    let small: u64 = 0
+    for l in list {
+        let found = g.found[l.picture]
+        let made: Option<Made> = .None
+        let trouble: Option<PdfError> = .None
+        try {
+            let recipe = read_recipe(mut doc, g, found)?
+            made = .Some(make_picture(recipe, mut left)?)
+        } catch {
+            PdfError { code, message, .. } => trouble = .Some(PdfError.new(code, message))
+        }
+        let path: str = ""
+        if made is .Some(m) {
+            if m.width < o.least_width || m.height < o.least_height {
+                small += 1
+                continue
+            }
+            let place = folder.join_str("${l.name}.${extension(m)}")
+            path = shown_path(place)
+            let saved = try save_picture(place, o.force, inputs, job.temporary, m.data.view_of())
+            if saved is .Err(e) {
+                // the next one would fare no better
+                let end = cut_short(job, o, true, e)
+                let _ = emit(move end)
+                return FileResult { status: exit_status(e.code), produced: false }
+            }
+            if m.trouble.len() > 0 {
+                trouble = .Some(PdfError.new(.DamagedStream, m.trouble))
+            }
+            if m.approximate {
+                said.add(l.page, PageNote.new(1, "the colours of 1 picture are approximate: it is made of inks", "the colours of # pictures are approximate: they are made of inks"))
+            }
+            if found.guessed {
+                said.add(l.page, PageNote.new(1, "1 stencil is painted with a pattern and was written in black", "# stencils are painted with a pattern and were written in black"))
+            }
+        }
+        if trouble is .Some(e) {
+            status = 6
+            let what: str = if made is .Some(_) { "a picture is not complete" } else { "a picture could not be written" }
+            said.add(l.page, PageNote.error(PdfError.new(e.code, "$what: ${e.message}")))
+        }
+        let chunk = Chunk.new()
+        if o.format == FORMAT_JSON {
+            chunk.out.push_str(if first { "" } else { "," })
+            push_picture(mut chunk.out, g, l, made, path, trouble)
+        } else if o.format == FORMAT_JSONL {
+            chunk.out.push_str("{\"file\":")
+            json_text(mut chunk.out, job.name)
+            chunk.out.push_str(",\"page\":")
+            chunk.out.push_u64(l.page)
+            chunk.out.push_str(",\"result\":")
+            push_picture(mut chunk.out, g, l, made, path, .None)
+            chunk.out.push_str(",\"error\":")
+            if trouble is .Some(e) {
+                json_error(mut chunk.out, e)
+            } else {
+                chunk.out.push_str("null")
+            }
+            chunk.out.push_str("}\n")
+        } else if made is .Some(m) {
+            push_line(mut chunk.out, g, l, m, path)
+        }
+        first = false
+        if !emit(move chunk) {
+            return FileResult { status, produced: true }
+        }
+    }
+    let tail = Chunk.new()
+    if o.format == FORMAT_JSON {
+        tail.out.push_str("]}\n")
+    }
+    said.print(job, mut tail.err)
+    if small > 0 {
+        message_line(mut tail.err, job, "note", "", if small == 1 { "1 picture is smaller than --min-size and was left out" } else { "$small pictures are smaller than --min-size and were left out" })
+    }
+    if list.len() == 0 {
+        message_line(mut tail.err, job, "note", "", "no pictures")
+    }
+    for e in file_problems(doc, tree) {
+        status = 6
+        error_line(mut tail.err, job, e)
+    }
+    tail.last = true
+    let _ = emit(move tail)
+    FileResult { status, produced: true }
+}
+
+/// Makes the directory that the pictures go to, if it is not there.
+priv fn make_folder(folder: std.path.OsPath) -> Option<PdfError> needs { std.sys.Fs } {
+    let there = try std.sys.Fs.stat_follow_os(reachable(folder))
+    if there is .Ok(s) {
+        return if s.kind is .Dir { .None } else { .Some(PdfError.new(.Usage, "-o takes a directory; ${shown_path(folder)} is a file")) }
+    }
+    if refused_name(folder) is .Some(e) {
+        return .Some(PdfError.new(e.code, e.message))
+    }
+    let made = try std.sys.Fs.create_dir_os(reachable(folder))
+    match made {
+        .Ok(_) => .None
+        .Err(e) => .Some(write_problem(shown_path(folder), e.kind))
+    }
+}
+
+/// Writes a picture under its name in the directory. What has that name already is never written through: a link is replaced
+/// itself, whatever it leads to, and what is no file stays.
+priv fn save_picture(path: std.path.OsPath, replace: bool, inputs: Vec<std.sys.Stat>, temporary: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { PdfError } {
+    let shown = shown_path(path)
+    if (try std.sys.Fs.stat_os(reachable(path))) is .Ok(found) {
+        if !(found.kind is .File) && !(found.kind is .Symlink) {
+            fail write_error("cannot write $shown: something that is no file has that name")
+        }
+        let own = inputs.any { i => i.inode == found.inode && i.dev == found.dev && i.inode_hi == found.inode_hi }
+        if own {
+            fail PdfError.new(.Usage, "$shown is also an input; pdfblood never changes a file it reads: give another directory")
+        }
+        if !replace {
+            fail PdfError.new(.OutputExists, "$shown exists; --force replaces it")
+        }
+    }
+    save_bytes(Destination { target: path.clone(), temporary: temporary.clone(), replace, mode: 0o666 }, bytes)?
+}
+
+test "names of files are safe on every system" {
+    assert safe_stem("a/b/report 2024.pdf") == "report_2024"
+    assert safe_stem("C:\\x\\Año.PDF") == "A_o"
+    assert safe_stem("..pdf") == "file"
+    assert safe_stem("-") == "-"
+}

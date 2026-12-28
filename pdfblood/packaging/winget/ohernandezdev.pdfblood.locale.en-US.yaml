@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: ohernandezdev.pdfblood
+PackageVersion: @VERSION@
+PackageLocale: en-US
+Publisher: Omar Hernandez
+PublisherUrl: https://github.com/ohernandezdev
+PackageName: pdfblood
+PackageUrl: https://github.com/ohernandezdev/pdfblood
+License: MIT
+LicenseUrl: https://github.com/ohernandezdev/pdfblood/blob/v@VERSION@/LICENSE
+ShortDescription: "Read PDFs from the command line: Markdown with tables, text, words and tables"
+Tags:
+- cli
+- markdown
+- pdf
+- tables
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

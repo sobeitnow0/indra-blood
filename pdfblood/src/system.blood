@@ -1,0 +1,621 @@
+// What differs from one operating system to another: a second process that reads the files, the pipe between the two, and
+// the memory they may use. Everything else in pdfblood is the same everywhere.
+//
+// Linux and macOS copy the first process. Windows cannot, so there the first starts the same program once more and hands
+// it what it knows already: the words of the command line, the files they name and how far the output has come. The new
+// process goes the same way through `main`, takes what it was handed instead of finding it out again, and is then where a
+// copy would be. A job object holds the memory of that process, and ends it with the first one, however that ends. One that
+// writes a file is not ended so: it notices that the first is gone, removes what is not complete, and ends itself.
+namespace pdfblood
+
+@repr(C)
+@derive(Copy)
+priv struct AddressLimit {
+    now: u64
+    most: u64
+}
+
+/// A handle that Windows declares as a pointer.
+@repr(transparent)
+@derive(Copy)
+priv struct Handle {
+    priv raw: u64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct WrittenCount {
+    n: u32
+}
+
+/// Processes, the pipe between them and their memory. All of these are safe on any thread. What only some systems have
+/// stands behind `std.os.target()`, which is settled when compiling, so that the others do not look for it.
+shareable extern service Processes {
+    @target(os: "linux", os: "macos") fn split() -> i32 fails { std.os.Errno } = "fork"
+    @target(os: "linux", os: "macos") fn wait(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    @target(os: "linux", os: "macos") fn own_number() -> i32 = "getpid"
+    @target(os: "linux", os: "macos") fn parent() -> i32 = "getppid"
+    @target(os: "linux", os: "macos") fn leave(status: i32) = "_exit"
+    @target(os: "linux", os: "macos") fn set_mask(bits: u16) -> u16 = "umask"
+    @target(os: "linux", os: "macos") fn signal(number: i32, handler: u64) -> u64 = "signal"
+    @target(os: "linux", os: "macos") fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
+    @target(os: "linux", os: "macos") fn close(end: i32) -> i32 = "close"
+    @target(os: "linux", os: "macos") fn read(end: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read"
+    @target(os: "linux", os: "macos") fn write(end: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write"
+    @target(os: "linux", os: "macos") fn poll(@ptr mut set: [u32], n: u64, milliseconds: i32) -> i32 = "poll"
+
+    @target(os: "linux") fn getrlimit(kind: i32, mut limit: AddressLimit) -> i32 = "getrlimit"
+    @target(os: "linux") fn setrlimit(kind: i32, limit: AddressLimit) -> i32 = "setrlimit"
+
+    @target(os: "macos") fn usage_of(pid: i32, flavor: i32, @ptr mut words: [u64]) -> i32 = "proc_pid_rusage"
+    @target(os: "macos") fn system_value(name: std.ffi.CStr, @ptr mut value: [u64], @ptr mut size: [u64], @ptr new: Option<[u8]>, new_size: u64) -> i32 = "sysctlbyname"
+
+    // Windows; where a u64 stands for a pointer it is always 0
+    @target(os: "windows") fn create_pipe(mut read: u64, mut write: u64, security: u64, size: u32) -> i32 = "CreatePipe"
+    @target(os: "windows") fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn set_handle(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    @target(os: "windows") fn copy_handle(from: Option<Handle>, handle: u64, to: Option<Handle>, mut copy: u64, access: u32, inherit: i32, options: u32) -> i32 = "DuplicateHandle"
+    @target(os: "windows") fn file_type(handle: u64) -> u32 = "GetFileType"
+    @target(os: "windows") fn query_file(handle: u64, @ptr mut status: [u64], @ptr mut info: [u64], size: u32, class: u32) -> i32 = "NtQueryInformationFile"
+    @target(os: "windows") fn standard_handle(which: i32) -> Option<Handle> = "GetStdHandle"
+    @target(os: "windows") fn read_file(handle: Option<Handle>, @ptr mut into: [u8], n: u32, mut got: Option<WrittenCount>, overlapped: Option<Handle>) -> i32 = "ReadFile"
+    @target(os: "windows") fn write_file(handle: Option<Handle>, @ptr from: [u8], n: u32, mut sent: Option<WrittenCount>, overlapped: Option<Handle>) -> i32 = "WriteFile"
+    @target(os: "windows") fn own_path(module: u64, @ptr mut into: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+    @target(os: "windows") fn console_code_page() -> u32 = "GetConsoleCP"
+    @target(os: "windows") fn create_process(@ptr path: [u16], @ptr mut line: [u16], process_security: u64, thread_security: u64, inherit: i32, flags: u32, environment: u64, folder: u64, @ptr startup: [u64], @ptr mut made: [u64]) -> i32 = "CreateProcessW"
+    @target(os: "windows") fn terminate(process: Option<Handle>, status: u32) -> i32 = "TerminateProcess"
+    @target(os: "windows") fn wait_for(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows") fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    @target(os: "windows") fn create_job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    @target(os: "windows") fn set_job(job: u64, class: u32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject"
+    @target(os: "windows") fn query_job(job: u64, class: u32, @ptr mut info: [u64], size: u32, returned: u64) -> i32 = "QueryInformationJobObject"
+    @target(os: "windows") fn create_port(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    @target(os: "windows") fn next_event(port: u64, mut what: u32, mut key: u64, mut who: u64, milliseconds: u32) -> i32 = "GetQueuedCompletionStatus"
+    @target(os: "windows") fn assign_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    @target(os: "windows") fn memory_status(@ptr mut words: [u64]) -> i32 = "GlobalMemoryStatusEx"
+}
+
+const INTERRUPTED: i32 = 4
+
+/// How the reading process ends at the ceiling, and when nobody can read the output. A fault ends it with 101.
+pub const AT_CEILING: i32 = 102
+pub const UNHEARD: i32 = 103
+const FAULT: i32 = 101
+
+/// How the reading process ended.
+@derive(Copy)
+pub enum Ending {
+    Status { code: u8 },
+    /// By a signal that is meant for the whole program.
+    Stopped { signal: u8 },
+    AtCeiling,
+    Unheard,
+    Fault,
+    /// The system does not say.
+    Unknown,
+}
+
+/// The reading process, as the first one knows it. Windows says a process and a job, the others a number.
+@derive(Copy)
+pub struct Second {
+    /// The end of the pipe that its output comes from.
+    pipe: i32
+    number: i32 = 0
+    process: u64 = 0
+    job: u64 = 0
+    events: u64 = 0
+}
+
+/// What `split_off` came to.
+@derive(Copy)
+pub enum Split {
+    /// This is the reading process, a copy of the first: the pipe to that and its number.
+    Copy { pipe: i32, first: i32 },
+    /// This is the first process, and there is a second.
+    First { second: Second },
+    /// The system gave no second process.
+    Alone,
+}
+
+/// Gets a second process. `handed` is what it is to know where it cannot be a copy, and `room` the memory it may have there.
+/// With `clears_up` it has something to do when the first one is gone, and asks `left_alone`.
+pub fn split_off(handed: Vec<u8>, room: u64, clears_up: bool) -> Split needs { Processes } {
+    if std.os.target() is .Windows {
+        return start_again(handed, room, clears_up)
+    }
+    // a parent that wants no word of its children would keep us from ours; and a write that fails is to say so
+    let _ = Processes.signal(if std.os.linux() { 17 } else { 20 }, 0)
+    let _ = Processes.signal(13, 1)
+    let ends: [i32; 2] = [0, 0]
+    if Processes.pipe(mut ends) != 0 {
+        return .Alone
+    }
+    let first = Processes.own_number()
+    let child = try Processes.split()
+    match child {
+        .Ok(0) => {
+            let _ = Processes.close(ends[0])
+            .Copy { pipe: ends[1], first }
+        }
+        .Ok(number) => {
+            let _ = Processes.close(ends[1])
+            .First { second: Second { pipe: ends[0], number } }
+        }
+        .Err(_) => .Alone
+    }
+}
+
+/// Waits for the end of the reading process. `orderly` says that it announced its end, which on Windows is the only way to
+/// tell a status of its own from one that whoever ended it has chosen.
+pub fn wait_for(second: Second, orderly: bool) -> Ending needs { Processes } {
+    if std.os.target() is .Windows {
+        return end_of(second, orderly)
+    }
+    let status: [i32; 1] = [0]
+    let known = loop (k: u64 = 0) {
+        let got = try Processes.wait(second.number, mut status, 0)
+        match got {
+            .Ok(_) => break true
+            .Err(e) => if e.code != INTERRUPTED {
+                break false
+            }
+        }
+        continue(k + 1)
+    }
+    if !known {
+        return .Unknown
+    }
+    let signal = status[0] & 127
+    let code = status[0] >> 8 & 255
+    // hang-up, interrupt, quit, termination and the end of a time allowed are meant for the whole program
+    if signal == 1 || signal == 2 || signal == 3 || signal == 15 || signal == 24 {
+        .Stopped { signal: signal.to_u8() }
+    } else if signal != 0 || code == FAULT {
+        .Fault
+    } else if code == AT_CEILING {
+        .AtCeiling
+    } else if code == UNHEARD {
+        .Unheard
+    } else {
+        .Status { code: code.to_u8() }
+    }
+}
+
+/// Ends this process at once, whatever its other threads are doing: the usual way out of Windows waits for locks that one of
+/// them may hold.
+pub fn leave(status: i32) needs { Processes } {
+    if std.os.target() is .Windows {
+        let _ = Processes.terminate(.Some(Handle { raw: THIS_PROCESS }), status.to_u32())
+    } else {
+        Processes.leave(status)
+    }
+}
+
+/// Whether the first process is gone: `first` is its number, on Windows a handle on it.
+pub fn left_alone(first: i32) -> bool needs { Processes } {
+    if std.os.target() is .Windows { Processes.wait_for(first.to_u64(), 0) == 0 } else { Processes.parent() != first }
+}
+
+/// The permissions that new files do not get. From here on the system does not take them away by itself, so that a file can
+/// get exactly those of another one.
+pub fn take_mask() -> u32 needs { Processes } {
+    if std.os.target() is .Windows { 0 } else { Processes.set_mask(0).to_u32() & 0o777 }
+}
+
+/// Keeps hang-ups, interrupts and requests to end from ending this process before it has cleared up: whoever has the value asks
+/// `told_to_end`. It cannot go from one thread to another, so the thread that asks calls this for itself, and the first thread
+/// too before there are others, which then leave these signals alone as well. On Windows all processes of a console are told, in
+/// any order, so this one must not wait for the first to go.
+pub fn heed_requests() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let all: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int, .Quit, .Term, .Hup] } else { [.Int, .Term, .Hup] }
+    let watched = try std.sys.Signals.open(all)
+    match move watched {
+        .Ok(w) => .Some(move w)
+        .Err(_) => .None
+    }
+}
+
+/// The status to end with when somebody has asked this process to end.
+pub fn told_to_end(watched: Option<std.sys.SignalWatcher>) -> Option<i32> needs { std.sys.Signals } {
+    let .Some(w) = watched else { return .None }
+    let got = try std.sys.Signals.try_recv(w)
+    if got is .Ok(.Some(signal)) {
+        if std.os.target() is .Windows {
+            return .Some(CONTROL_C.to_i32())
+        }
+        return .Some(if signal is .Int { 130 } else if signal is .Hup { 129 } else { 143 })
+    }
+    .None
+}
+
+/// The end of `heed_requests`.
+pub fn heed_no_more(move watched: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move watched is .Some(w) {
+        let closed = try std.sys.Signals.close(move w)
+        if closed is .Err(_) {
+            // this process is about to end
+        }
+    }
+}
+
+const POLL_ERROR: u32 = 0x8
+const POLL_HANG_UP: u32 = 0x10
+
+/// Whether nobody can read standard output any more. A process that computes for long and writes only then would not find out:
+/// when a program that waits for it is killed, it would go on for nobody.
+pub fn is_unheard() -> bool needs { Processes } {
+    if std.os.target() is .Windows {
+        if Processes.standard_handle(-11) is .Some(h) && Processes.file_type(h.raw) == PIPE_TYPE {
+            let status: [u64; 2] = [0, 0]
+            // FILE_PIPE_LOCAL_INFORMATION: ten numbers of four bytes, of which the ninth is the state of the pipe
+            let info: [u64; 5] = [0, 0, 0, 0, 0]
+            let known = Processes.query_file(h.raw, mut status, mut info, 40, FILE_PIPE_LOCAL)
+            return known == 0 && info[4] & 0xffff_ffff == PIPE_CLOSING
+        }
+        return false
+    }
+    // struct pollfd: the descriptor, then what is asked and what is answered in two bytes each
+    let set: [u32; 2] = [1, 0]
+    Processes.poll(mut set, 1, 0) > 0 && (set[1] >> 16) & (POLL_ERROR | POLL_HANG_UP) != 0
+}
+
+// ---- The pipe ----
+
+/// Writes all of `bytes`; false once nobody reads.
+pub fn push_through(pipe: i32, bytes: [u8]) -> bool needs { Processes } {
+    let from: u64 = 0
+    while from < bytes.len() {
+        if std.os.target() is .Windows {
+            let sent: Option<WrittenCount> = .Some(WrittenCount { n: 0 })
+            let n = std.num.min(bytes.len() - from, 1_073_741_824).to_u32()
+            if Processes.write_file(handle_of(pipe), bytes[from..], n, mut sent, .None) == 0 {
+                return false
+            }
+            from += count_of(sent)
+        } else {
+            let sent = try Processes.write(pipe, bytes[from..], bytes.len() - from)
+            match sent {
+                .Ok(n) => from += n.to_u64()
+                .Err(e) => if e.code != INTERRUPTED {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Reads what there is into `buffer`; 0 when nobody writes any more.
+pub fn take_from(pipe: i32, mut buffer: Vec<u8>) -> u64 needs { Processes } {
+    let size = buffer.len()
+    if std.os.target() is .Windows {
+        let got: Option<WrittenCount> = .Some(WrittenCount { n: 0 })
+        let done = Processes.read_file(handle_of(pipe), mut buffer.view_of_mut(), size.to_u32(), mut got, .None)
+        return if done == 0 { 0 } else { count_of(got) }
+    }
+    loop (k: u64 = 0) {
+        let got = try Processes.read(pipe, mut buffer.view_of_mut(), size)
+        match got {
+            .Ok(n) => break n.to_u64()
+            .Err(e) => if e.code != INTERRUPTED {
+                break 0
+            }
+        }
+        continue(k + 1)
+    }
+}
+
+pub fn close_pipe(pipe: i32) needs { Processes } {
+    if std.os.target() is .Windows {
+        let _ = Processes.close_handle(pipe.to_u64())
+    } else {
+        let _ = Processes.close(pipe)
+    }
+}
+
+// ---- Memory ----
+
+/// RUSAGE_INFO_V4 of sys/resource.h: 296 bytes, of which `ri_phys_footprint` are the 8 after an identifier of 16 and
+/// seven other counts.
+const DARWIN_USAGE: i32 = 4
+const DARWIN_USAGE_WORDS: u64 = 64
+const DARWIN_FOOTPRINT: u64 = 9
+
+const LINUX_ADDRESS_SPACE: i32 = 9
+
+/// The memory in use. macOS packs away what has not been touched for a while and no longer counts it as resident, so
+/// there it is what the system holds this process to account for.
+pub fn memory_used() -> Option<u64> needs { Processes } {
+    let resident = std.perf.rss_bytes()
+    if std.os.target() is .MacOs {
+        let words: Vec<u64> = Vec.filled(DARWIN_USAGE_WORDS, 0u64)
+        if Processes.usage_of(Processes.own_number(), DARWIN_USAGE, mut words) == 0 {
+            return .Some(std.num.max(words[DARWIN_FOOTPRINT], resident ?? 0))
+        }
+    }
+    resident
+}
+
+/// The machine's memory in bytes, where it says so.
+pub fn machine_memory() -> u64 needs { std.sys.Fs, Processes } {
+    if std.os.target() is .MacOs {
+        let value: Vec<u64> = [0]
+        let size: Vec<u64> = [8]
+        let got = Processes.system_value(c"hw.memsize", mut value, mut size, .None, 0)
+        return if got == 0 { value[0] } else { 0 }
+    }
+    if std.os.target() is .Windows {
+        // MEMORYSTATUSEX: its size in four bytes, the load in four, and the memory there is in the eight after them
+        let words: [u64; 8] = [64, 0, 0, 0, 0, 0, 0, 0]
+        return if Processes.memory_status(mut words) != 0 { words[1] } else { 0 }
+    }
+    let read = try std.sys.Fs.read("/proc/meminfo")
+    let .Ok(text) = read else { return 0 }
+    let n: u64 = 0
+    for b in text {
+        if b == '\n' {
+            break
+        }
+        if b >= '0' && b <= '9' && n < 1_000_000_000_000 {
+            n = n * 10 + (b - '0').to_u64()
+        }
+    }
+    1024 * n
+}
+
+/// A second line where the system knows one: beyond it the program ends at once, however fast it grew. Addresses are
+/// not memory, so it is set well above the ceiling. On Windows the job has such a line already.
+pub fn limit_addresses(room: u64) needs { Processes } {
+    if std.os.target() is .Linux {
+        if room == 0 {
+            return
+        }
+        let limit = AddressLimit { now: 0, most: 0 }
+        if Processes.getrlimit(LINUX_ADDRESS_SPACE, mut limit) != 0 {
+            return
+        }
+        let wanted = std.num.min(2 * room + 4_294_967_296, limit.most)
+        if wanted < limit.now {
+            let _ = Processes.setrlimit(LINUX_ADDRESS_SPACE, AddressLimit { now: wanted, most: limit.most })
+        }
+    }
+}
+
+// ---- Names of files ----
+
+/// Whether `b` stands between the parts of a path. Windows takes both signs, and allows neither in a name.
+pub fn parts_path(b: u8) -> bool {
+    b == '/' || (b == '\\' && std.os.target() is .Windows)
+}
+
+/// Whether a path begins with `\\?\` or `\\.\`, which on Windows says that what follows is to be taken as it is.
+pub fn is_verbatim(raw: [u8]) -> bool {
+    std.os.target() is .Windows && raw.len() >= 4 && parts_path(raw[0]) && parts_path(raw[1]) && (raw[2] == '?' || raw[2] == '.') && parts_path(raw[3])
+}
+
+/// Windows takes at most 260 characters unless a path starts at the root of its disk and
+/// has no `..`; `std` marks such a path as long from 248 on, which this is a little below.
+const LONG_PATH: u64 = 240
+
+/// `path` as the system can find it, however long it is.
+pub fn reachable(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } {
+    let raw: [u8] = std.path.OsPath.view_of(path)
+    if !(std.os.target() is .Windows) || raw.len() == 0 || is_verbatim(raw) {
+        return path.clone()
+    }
+    if !std.path.OsPath.is_absolute_in(path, .Windows) {
+        // `C:x` and `\\x` begin somewhere else
+        if parts_path(raw[0]) || (raw.len() > 1 && raw[1] == ':') {
+            return path.clone()
+        }
+        let here = try std.sys.Fs.resolve(".")
+        let .Ok(folder) = here else { return path.clone() }
+        if folder.len() + raw.len() < LONG_PATH {
+            return path.clone()
+        }
+        let whole = std.bytes.Bytes.from_vec(std.bytes.of_str(folder))
+        whole.push_byte('\\')
+        whole.push_bytes(raw)
+        return std.path.OsPath.normalize_in(std.path.OsPath.from_owned_bytes(move whole), .Windows)
+    }
+    if raw.len() < LONG_PATH { path.clone() } else { std.path.OsPath.normalize_in(path, .Windows) }
+}
+
+// ---- Windows ----
+
+/// The first word of the command line of a reading process. No file has this name there, and no command of ours.
+const READER_WORD: str = ":reader"
+
+const THIS_PROCESS: u64 = 0xffff_ffff_ffff_ffff
+const INHERIT: u32 = 1
+const SYNCHRONIZE: u32 = 0x10_0000
+const PIPE_TYPE: u32 = 3
+const CREATE_NO_WINDOW: u32 = 0x0800_0000
+/// STARTF_USESTDHANDLES, in the upper half of its word.
+const USE_HANDLES: u64 = 0x100_0000_0000
+const FOREVER: u32 = 0xffff_ffff
+
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION in words of eight bytes, and the places of what is set in it.
+const JOB_LIMITS: u32 = 9
+const JOB_FLAGS: u64 = 2
+const JOB_PROCESSES: u64 = 5
+const JOB_MEMORY: u64 = 14
+/// The job has one process, in which a fault opens no window; that has a limit on its memory; it ends with its last handle.
+const JOB_WANTED: u64 = 0x8 | 0x400
+const JOB_HOLDS_MEMORY: u64 = 0x100
+const JOB_ENDS_WITH_US: u64 = 0x2000
+/// Windows counts what a process has asked for, used or not, and a buffer that grows asks for twice what it has. So the
+/// job has a second line well above the ceiling, for what grows too fast for the watch, and never ends what keeps below it.
+const JOB_SPARE: u64 = 268_435_456
+/// The events of a job go to a port, and the one that says that the memory was not enough.
+const JOB_EVENTS: u32 = 7
+const EVENT_MEMORY: u32 = 9
+
+/// FilePipeLocalInformation, and FILE_PIPE_CLOSING_STATE: the other end is gone.
+const FILE_PIPE_LOCAL: u32 = 24
+const PIPE_CLOSING: u64 = 4
+
+const CONTROL_C: u32 = 0xc000_013a
+
+/// Windows gives handles in 64 bits, of which only the lower 32 count.
+priv fn handle_of(pipe: i32) -> Option<Handle> {
+    .Some(Handle { raw: pipe.to_u64() })
+}
+
+priv fn count_of(n: Option<WrittenCount>) -> u64 {
+    if n is .Some(count) { count.n.to_u64() } else { 0 }
+}
+
+/// Starts this program once more, in a job, and hands it `handed`.
+priv fn start_again(handed: Vec<u8>, room: u64, clears_up: bool) -> Split needs { Processes } {
+    if !(std.os.target() is .Windows) {
+        return .Alone
+    }
+    // the longest path there is
+    let path: Vec<u16> = Vec.filled(32_768, 0u16)
+    let length = Processes.own_path(0, mut path.view_of_mut(), 32_768)
+    if length == 0 || length >= 32_768 {
+        return .Alone
+    }
+    let output: (u64, u64) = (0, 0)
+    let orders: (u64, u64) = (0, 0)
+    if Processes.create_pipe(mut output.0, mut output.1, 0, 65_536) == 0 {
+        return .Alone
+    }
+    if Processes.create_pipe(mut orders.0, mut orders.1, 0, 65_536) == 0 {
+        let _ = Processes.close_handle(output.0)
+        let _ = Processes.close_handle(output.1)
+        return .Alone
+    }
+    // its ends of the pipes, and the standard handles, as a copy would have them
+    let _ = Processes.set_handle(output.1, INHERIT, INHERIT)
+    let _ = Processes.set_handle(orders.0, INHERIT, INHERIT)
+    // STARTUPINFOW: its size, the flag that says that it has the standard handles, and those. They have to be named: a process
+    // that gets a console of its own would get the handles of that
+    let startup: [u64; 13] = [104, 0, 0, 0, 0, 0, 0, USE_HANDLES, 0, 0, 0, 0, 0]
+    for i in 0..3 {
+        if Processes.standard_handle(-10 - i.to_i32()) is .Some(h) {
+            let _ = Processes.set_handle(h.raw, INHERIT, INHERIT)
+            startup[10 + i] = h.raw
+        }
+    }
+    // a handle on this process, for the other one to see it end
+    let own: u64 = 0
+    let _ = Processes.copy_handle(.Some(Handle { raw: THIS_PROCESS }), THIS_PROCESS, .Some(Handle { raw: THIS_PROCESS }), mut own, SYNCHRONIZE, 1, 0)
+    let line = std.sys.utf8_to_utf16_nul("pdfblood $READER_WORD ${orders.0} ${output.1} $own")
+    let made: [u64; 3] = [0, 0, 0]
+    // without a console of our own, a new process would open one
+    let flags: u32 = if Processes.console_code_page() == 0 { CREATE_NO_WINDOW } else { 0 }
+    let started = Processes.create_process(path.view_of(), mut line.view_of_mut(), 0, 0, 1, flags, 0, 0, startup, mut made) != 0
+    let _ = Processes.close_handle(output.1)
+    let _ = Processes.close_handle(orders.0)
+    if own != 0 {
+        let _ = Processes.close_handle(own)
+    }
+    if !started {
+        let _ = Processes.close_handle(output.0)
+        let _ = Processes.close_handle(orders.1)
+        return .Alone
+    }
+    let second = Second { pipe: output.0.to_i32(), process: made[0] }
+    // it does nothing yet but wait for what it is handed, and ends by itself if that never comes
+    if own == 0 || !hold(mut second, room, clears_up) {
+        // without a job nothing would hold its memory, or end it with this one
+        let _ = Processes.terminate(.Some(Handle { raw: second.process }), 1)
+        let _ = Processes.close_handle(made[1])
+        let _ = Processes.close_handle(orders.1)
+        close_pipe(second.pipe)
+        let _ = end_of(second, false)
+        return .Alone
+    }
+    let _ = Processes.close_handle(made[1])
+    // if it ends before it has all of it, the pipe for its output says so
+    let _ = push_through(orders.1.to_i32(), handed.view_of())
+    let _ = Processes.close_handle(orders.1)
+    .First { second }
+}
+
+/// Puts the second process in a job of its own.
+priv fn hold(mut second: Second, room: u64, clears_up: bool) -> bool needs { Processes } {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    second.job = Processes.create_job(0, 0)
+    second.events = Processes.create_port(0xffff_ffff_ffff_ffff, 0, 0, 1)
+    if second.job == 0 || second.events == 0 {
+        return false
+    }
+    let limits: [u64; 18] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    limits[JOB_FLAGS] = JOB_WANTED | (if room > 0 { JOB_HOLDS_MEMORY } else { 0 }) | (if clears_up { 0 } else { JOB_ENDS_WITH_US })
+    limits[JOB_PROCESSES] = 1
+    limits[JOB_MEMORY] = 2 * room + JOB_SPARE
+    let port: [u64; 2] = [1, second.events]
+    Processes.set_job(second.job, JOB_LIMITS, limits, 144) != 0
+        && Processes.set_job(second.job, JOB_EVENTS, port, 16) != 0
+        && Processes.assign_job(second.job, second.process) != 0
+}
+
+priv fn end_of(second: Second, orderly: bool) -> Ending needs { Processes } {
+    if !(std.os.target() is .Windows) {
+        return .Unknown
+    }
+    let _ = Processes.wait_for(second.process, FOREVER)
+    let code: u32 = 0
+    let known = Processes.exit_code(second.process, mut code) != 0
+    let short = false
+    if second.events != 0 {
+        let what: u32 = 0
+        let key: u64 = 0
+        let who: u64 = 0
+        while Processes.next_event(second.events, mut what, mut key, mut who, 0) != 0 {
+            short = short || what == EVENT_MEMORY
+        }
+        let _ = Processes.close_handle(second.events)
+    }
+    let _ = Processes.close_handle(second.process)
+    if second.job != 0 {
+        let _ = Processes.close_handle(second.job)
+    }
+    if !known {
+        .Unknown
+    } else if code == CONTROL_C {
+        .Stopped { signal: 2 }
+    } else if orderly && code < 256 {
+        .Status { code: code.to_u8() }
+    } else if short || code == AT_CEILING.to_u32() {
+        .AtCeiling
+    } else if code == UNHEARD.to_u32() {
+        .Unheard
+    } else {
+        .Fault
+    }
+}
+
+/// What this process was handed by the first one, the pipe to that, and the handle on it; none when it is the first itself.
+pub fn handed_over(words: Vec<std.bytes.Bytes>) -> Option<(Vec<u8>, i32, i32)> needs { Processes } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    if words.len() != 4 || !same_bytes(words[0].view_of(), READER_WORD) {
+        return .None
+    }
+    let orders = std.num.parse_u64(std.text.from_utf8_lossy(words[1].view_of())) ?? 0
+    let output = std.num.parse_u64(std.text.from_utf8_lossy(words[2].view_of())) ?? 0
+    let first = std.num.parse_u64(std.text.from_utf8_lossy(words[3].view_of())) ?? 0
+    // somebody else may have written these words
+    if orders == 0 || output == 0 || first == 0 || orders >= 0x8000_0000 || output >= 0x8000_0000 || first >= 0x8000_0000 || Processes.file_type(orders) != PIPE_TYPE || Processes.file_type(output) != PIPE_TYPE {
+        return .None
+    }
+    let all: Vec<u8> = []
+    let buffer: Vec<u8> = Vec.filled(65_536, 0u8)
+    loop (k: u64 = 0) {
+        let n = take_from(orders.to_i32(), mut buffer)
+        if n == 0 {
+            break
+        }
+        all.push_bytes(buffer.view_of()[0..n])
+        continue(k + 1)
+    }
+    close_pipe(orders.to_i32())
+    .Some((all, output.to_i32(), first.to_i32()))
+}

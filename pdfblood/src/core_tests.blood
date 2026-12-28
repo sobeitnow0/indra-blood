@@ -1,0 +1,187 @@
+// Known answers for the parts that have published vectors, and the syntax corner cases.
+namespace pdfblood
+
+priv fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes: Vec<u8> = []
+    for i in 0..s.len() {
+        bytes.push(s.byte(i))
+    }
+    let _ = read_hex(bytes.view_of(), 0, true, mut out)
+    out
+}
+
+priv fn text_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+test "AES-128 and AES-256 follow FIPS 197 appendix C" {
+    let t = AesTables.new()
+    let plain = hex("00112233445566778899aabbccddeeff")
+    let zero = hex("00000000000000000000000000000000")
+    let cipher: Vec<u8> = []
+    aes_cbc_encrypt(t, hex("000102030405060708090a0b0c0d0e0f").view_of(), zero.view_of(), plain.view_of(), mut cipher)
+    assert std.bytes.eq(cipher.view_of(), hex("69c4e0d86a7b0430d8cdb78070b4c55a").view_of())
+    let back: Vec<u8> = []
+    aes_cbc_decrypt(t, hex("000102030405060708090a0b0c0d0e0f").view_of(), zero.view_of(), cipher.view_of(), mut back)
+    assert std.bytes.eq(back.view_of(), plain.view_of())
+    let long: Vec<u8> = []
+    let key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    aes_cbc_encrypt(t, key.view_of(), zero.view_of(), plain.view_of(), mut long)
+    assert std.bytes.eq(long.view_of(), hex("8ea2b7ca516745bfeafc49904b496089").view_of())
+    let again: Vec<u8> = []
+    aes_cbc_decrypt(t, key.view_of(), zero.view_of(), long.view_of(), mut again)
+    assert std.bytes.eq(again.view_of(), plain.view_of())
+}
+
+test "RC4 follows the RFC 6229 40-bit key stream" {
+    let zeros = hex("00000000000000000000000000000000")
+    let out: Vec<u8> = []
+    rc4(hex("0102030405").view_of(), zeros.view_of(), mut out)
+    assert std.bytes.eq(out.view_of(), hex("b2396305f03dc027ccc3524a0a1118a8").view_of())
+}
+
+test "LZW decodes the example of the PDF reference" {
+    let steps: Vec<FilterStep> = []
+    steps.push(FilterStep { filter: FILTER_LZW, predictor: 1, colors: 1, bits: 8, columns: 1, early_change: 1 })
+    let status: u32 = 0
+    let out = decode_chain(hex("800B6050220C0C8501").view_of(), steps.view_of(), 1000, mut status)
+    assert status == 0
+    assert std.bytes.eq(out.view_of(), text_bytes("-----A---B").view_of())
+}
+
+test "ASCII85, ASCIIHex and RunLength" {
+    let steps: Vec<FilterStep> = []
+    steps.push(FilterStep { filter: FILTER_ASCII85, predictor: 1, colors: 1, bits: 8, columns: 1, early_change: 1 })
+    let status: u32 = 0
+    let out = decode_chain(text_bytes("<~9jqo^z~>").view_of(), steps.view_of(), 1000, mut status)
+    assert status == 0
+    assert out.len() == 8
+    assert out[0] == 'M' && out[3] == ' ' && out[4] == 0
+    let run: Vec<FilterStep> = []
+    run.push(FilterStep { filter: FILTER_RUNLENGTH, predictor: 1, colors: 1, bits: 8, columns: 1, early_change: 1 })
+    let long = decode_chain(hex("024142 43FD5A80 41").view_of(), run.view_of(), 1000, mut status)
+    assert std.bytes.eq(long.view_of(), text_bytes("ABCZZZZ").view_of())
+}
+
+test "a PNG predictor row adds the one above" {
+    let steps: Vec<FilterStep> = []
+    steps.push(FilterStep { filter: FILTER_ASCIIHEX, predictor: 1, colors: 1, bits: 8, columns: 1, early_change: 1 })
+    let status: u32 = 0
+    let flat = decode_chain(text_bytes("78 9c 63 62 64 66 62 04 62 00 00 4a 00 10>").view_of(), steps.view_of(), 100, mut status)
+    let out: Vec<u8> = []
+    assert flate_decode(flat.view_of(), 100, mut out) == DECODE_CHECKED
+}
+
+test "a flushed stream without an end is whole, a cut one is not" {
+    // "abc", then an empty stored block and no final one
+    let out: Vec<u8> = []
+    assert flate_decode(hex("789c4a4c4a06000000ffff").view_of(), 100, mut out) == 0
+    assert std.bytes.eq(out.view_of(), text_bytes("abc").view_of())
+    out.clear()
+    assert flate_decode(hex("789c4a4c4a060000").view_of(), 100, mut out) == DECODE_DAMAGED
+}
+
+test "numbers are correctly rounded and stop where they cannot go on" {
+    let d = text_bytes("104.64 1.2.3 --4 12abc")
+    let a = read_number(d.view_of(), 0)
+    assert a.value == 104.64
+    let b = read_number(d.view_of(), 7)
+    assert b.value == 1.2
+    let c = read_number(d.view_of(), b.end)
+    assert c.value == 0.3
+    let bad = read_number(d.view_of(), c.end + 1)
+    assert !bad.ok
+    let e = read_number(d.view_of(), 17)
+    assert e.int == 12 && !e.real
+}
+
+test "names decode #xx and drop a lone #" {
+    let out: Vec<u8> = []
+    let _ = read_name(text_bytes("A#20B#zz ").view_of(), 0, mut out)
+    assert std.bytes.eq(out.view_of(), text_bytes("A Bzz").view_of())
+}
+
+test "glyph names map through the list, uni and u forms" {
+    let out: Vec<u8> = []
+    assert glyph_text(text_bytes("f_f.alt").view_of(), false, mut out)
+    assert std.bytes.eq(out.view_of(), text_bytes("ff").view_of())
+    out.clear()
+    assert glyph_text(text_bytes("uni00410042").view_of(), false, mut out)
+    assert std.bytes.eq(out.view_of(), text_bytes("AB").view_of())
+    assert !glyph_text(text_bytes("uniD800").view_of(), false, mut out)
+    assert !glyph_text(text_bytes("g123").view_of(), false, mut out)
+}
+
+test "SASLprep maps spaces and soft hyphens and normalises" {
+    // the examples of RFC 4013 section 3
+    assert saslprep(text_bytes("I\u{00AD}X").view_of()) is .Some(a) && std.bytes.eq(a.view_of(), text_bytes("IX").view_of())
+    assert saslprep(text_bytes("\u{00AA}").view_of()) is .Some(b) && std.bytes.eq(b.view_of(), text_bytes("a").view_of())
+    assert saslprep(text_bytes("\u{2168}").view_of()) is .Some(c) && std.bytes.eq(c.view_of(), text_bytes("IX").view_of())
+}
+
+test "page ranges keep order and repeats" {
+    let items = parse_pages("2,1,1,3-,z")?
+    let picked = select_pages(items, 4)?
+    assert picked.len() == 6
+    assert picked[0] == 1 && picked[1] == 0 && picked[2] == 0 && picked[3] == 2 && picked[5] == 3
+}
+
+test "every rule has a name and a bit of its own" {
+    let names = RULE_NAMES.split(" ")
+    assert ALL_RULES == (1u64 << names.len()) - 1
+    // the newest ones, each added where others were added too
+    assert rule_bit("cmap-resync") is .Some(a) && a == RULE_CMAP_RESYNC
+    assert rule_bit("annotations") is .Some(b) && b == RULE_ANNOTATIONS
+    assert rule_bit("right-to-left") is .Some(c) && c == RULE_RIGHT_TO_LEFT
+    assert rule_bit("auto-tables") is .Some(d) && d == RULE_AUTO
+    assert rule_bit("csv-lines") is .Some(e) && e == RULE_CSV_LINES
+}
+
+test "a real far out of range reads as an integer that an index can be added to" {
+    let o = Objects.new()
+    let far = o.int(o.add_real(1e300)) ?? 0
+    let back = o.int(o.add_real(-1e300)) ?? 0
+    assert far + 1_000_000 > far
+    assert back - 1_000_000 < back
+    assert o.int(o.add_real(-2.9)) is .Some(v) && v == -2
+}
+
+test "ASCII85 ends in groups of every length" {
+    // written by Python's base64.a85encode
+    let pairs: [(str, str); 5] = [
+        ("@/", "a"),
+        ("@:B", "ab"),
+        ("@:E^", "abc"),
+        ("@:E_W", "abcd"),
+        ("@:E_WAH", "abcde"),
+    ]
+    let steps: Vec<FilterStep> = [FilterStep { filter: FILTER_ASCII85, predictor: 1, colors: 1, bits: 8, columns: 1, early_change: 1 }]
+    for pair in pairs {
+        let status: u32 = 0
+        let out = decode_chain(text_bytes(pair.0).view_of(), steps.view_of(), 1000, mut status)
+        assert status == 0
+        assert std.bytes.eq(out.view_of(), text_bytes(pair.1).view_of())
+    }
+}
+
+test "the system says what the program uses and what the machine has" {
+    provide { std.sys.Host, Processes } {
+        assert (memory_used() ?? 0) > 1_000_000
+        let machine = machine_memory()
+        assert machine > 1_000_000_000 && machine < 100_000_000_000_000
+    }
+}
+
+test "a pattern stands for names, whatever the size of their letters" {
+    for pair in [("*.pdf", "a.pdf"), ("*.pdf", "A.PDF"), ("*", ""), ("a*b*c", "aXbXbc"), ("?.pdf", "\u{e9}.pdf"), ("\u{c9}*", "\u{e9}t\u{e9}.pdf"), ("**a", "ba")] {
+        assert stands_for(pair.0, pair.1)
+    }
+    for pair in [("*.pdf", "a.pdfx"), ("?.pdf", ".pdf"), ("a*b", "ac"), ("", "a"), ("*.htm", "a.html")] {
+        assert !stands_for(pair.0, pair.1)
+    }
+}

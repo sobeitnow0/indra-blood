@@ -1,0 +1,770 @@
+// The command line: commands, options, page selections and `--set`.
+namespace pdfblood
+
+pub const VERSION: str = "0.2.0"
+
+pub const COMMAND_TEXT: u8 = 0
+pub const COMMAND_WORDS: u8 = 1
+pub const COMMAND_TABLES: u8 = 2
+pub const COMMAND_CHARS: u8 = 3
+pub const COMMAND_INFO: u8 = 4
+pub const COMMAND_INSPECT: u8 = 5
+pub const COMMAND_MARKDOWN: u8 = 6
+pub const COMMAND_READ: u8 = 7
+pub const COMMAND_IMAGES: u8 = 8
+
+pub const FORMAT_PLAIN: u8 = 0
+pub const FORMAT_JSON: u8 = 1
+pub const FORMAT_CSV: u8 = 2
+pub const FORMAT_JSONL: u8 = 3
+
+/// One item of `--pages`: pages `first..last`, with 0 standing for the last page.
+@derive(Copy)
+pub struct PageItem {
+    first: u64
+    last: u64
+}
+
+pub struct Options {
+    command: u8 = 0
+    format: u8 = 0
+    files: Vec<std.path.OsPath> = []
+    /// Empty means every page.
+    pages: Vec<PageItem> = []
+    crop: Option<Box4> = Option.None
+    words: WordSettings = WordSettings {}
+    tables: TableSettings = TableSettings {}
+    rules: Rules
+    /// 0 chooses from the CPU count.
+    jobs: u64 = 0
+    /// Bytes of memory the program may use; 0 for no limit of its own.
+    max_memory: Option<u64> = Option.None
+    recursive: bool = false
+    /// `read`: the most it prints, 0 for no limit.
+    max_bytes: u64 = 25000
+    /// `read`: print only the lines with these words.
+    find: str = ""
+    /// `inspect` decodes the pictures and looks for writing in them.
+    look: bool = false
+    /// Where the output goes, a file or a directory; empty when not said.
+    output: std.path.OsPath = std.path.OsPath.new()
+    /// Files that are there may be replaced.
+    force: bool = false
+    /// `images`: smaller pictures are left out.
+    least_width: u64 = 0
+    least_height: u64 = 0
+}
+
+pub const USAGE: str = """
+    usage: pdfblood COMMAND [OPTIONS] FILE...
+
+    commands:
+      read       one file as Markdown, for people and coding agents: start here
+      text       text of each page
+      words      words with their boxes
+      tables     tables
+      chars      characters with their boxes
+      markdown   headings, paragraphs, lists and tables as Markdown
+      inspect    what each page holds: text, scan, mixed or empty; whether it needs OCR
+      info       encryption, page count and page sizes, as JSON
+      images     writes the pictures of the pages into a directory: images FILE -o DIR
+
+    commands that write a new PDF, and never change the ones they read:
+      merge      A.pdf [--pages SPEC] B.pdf [--pages SPEC]... -o OUT.pdf
+                             files one after another; --pages is for the file before it
+      split      FILE -o DIR [--every N | --ranges 1-3,4- | --bookmarks]
+                             a file for each page, for every N pages, for each range or for each
+                             bookmark at the top; --pages SPEC splits only these pages
+      rotate     FILE --by 90|180|270 [--pages SPEC] -o OUT.pdf
+                             turns pages clockwise
+      pages      FILE --keep SPEC | --drop SPEC -o OUT.pdf
+                             takes pages in the order given (3,1-2 or z-1) or leaves some out
+      form       FILE        lists the fields of a form; --json with boxes and the values they take
+                 FILE --set NAME=VALUE | --fill DATA.json [--flatten] [--font FILE.ttf] -o OUT.pdf
+                             fills them; --flatten makes them part of the page
+      --force replaces an output that is there, --json tells what was written; -o - is standard output
+
+    FILE is a PDF, a directory of PDFs, or - for standard input.
+
+    read prints up to 25000 bytes. A longer file gives an outline, its first pages and the command
+    for the rest; pages that need OCR are named. Its options:
+      --pages SPEC           only these pages
+      --find WORDS           only the lines with these words, and their pages; "a|b" finds either
+      --max-bytes N          another limit, from 1000; 0 for none
+
+    options:
+      --pages SPEC           pages to read: 1,3-5,8- (z or end is the last page)
+      --json                 one JSON object per file
+      --jsonl                one JSON object per page: file, page, result, error
+      --csv                  tables as CSV, one line for each row; with --compat csv-lines the line breaks
+                             inside cells stay
+      --layout               text laid out as on the page
+      --crop x0,top,x1,bottom
+      --set name=value       a pdfplumber setting, for example x_tolerance=1.5
+      --strategy NAME        auto, lines, lines_strict, text or explicit
+      --compat pdfplumber    behave as pdfplumber 0.11.11 (or name rules, comma separated)
+      --jobs N               files read at the same time (default: the CPU count, at most 8)
+      --max-memory SIZE      the most memory to use, such as 512M or 4G (default: 2G, more for files over
+                             340 MB, never over three quarters of the machine's); 0 for no limit
+      --look                 inspect: look for writing in the pictures too (slower)
+      -o, --output DIR       images: where the pictures go
+      --min-size N or WxH    images: leave out pictures with fewer pixels across or down
+      --force                replace files that are there
+      --recursive            look into the directories inside a directory
+      --licenses             licences and notices
+      --version, --help
+
+    A password is read only from the environment variable PDFBLOOD_PASSWORD.
+
+    """
+
+priv fn usage_error(message: str) -> PdfError {
+    PdfError.new(.Usage, message)
+}
+
+/// A usage error with what to run instead.
+pub fn usage_hint(message: str, step: Step) -> PdfError {
+    PdfError { code: .Usage, message: message.clone(), step: .Some(step.clone()) }
+}
+
+/// The same with a part to fill in.
+priv fn usage_form(message: str, command: str) -> PdfError {
+    usage_hint(message, Step.Try { command: command.clone() })
+}
+
+/// `512M`, `4G`, `300000K` or a number of bytes.
+priv fn parse_size(t: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(t)
+    if bytes.len() == 0 {
+        return .None
+    }
+    let last = bytes[bytes.len() - 1]
+    let unit: u64 = if last == 'K' || last == 'k' { 1024 } else if last == 'M' || last == 'm' { 1_048_576 } else if last == 'G' || last == 'g' { 1_073_741_824 } else { 1 }
+    let n: u64 = 0
+    for b in bytes.view_of()[0..if unit > 1 { bytes.len() - 1 } else { bytes.len() }] {
+        if b < '0' || b > '9' || n > 1_000_000_000_000 {
+            return .None
+        }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    if unit > 1 && bytes.len() == 1 || n > 1_000_000_000_000_000 / unit { .None } else { .Some(n * unit) }
+}
+
+priv fn parse_count(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 9 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !is_digit(c) {
+            return .None
+        }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// A page number, `z` or `end` (returned as 0).
+priv fn parse_page(s: str) -> Option<u64> {
+    if s == "z" || s == "end" {
+        return .Some(0)
+    }
+    match parse_count(s) {
+        .Some(n) => if n == 0 { Option.None } else { Option.Some(n) }
+        .None => .None
+    }
+}
+
+pub fn parse_pages(spec: str) -> Vec<PageItem> fails { PdfError } {
+    let out: Vec<PageItem> = []
+    for item in spec.split(",") {
+        let dash: Option<u64> = .None
+        for i in 0..item.len() {
+            if item.byte(i) == '-' {
+                dash = .Some(i)
+                break
+            }
+        }
+        let parsed: Option<PageItem> = .None
+        match dash {
+            .None => {
+                if parse_page(item) is .Some(n) {
+                    parsed = .Some(PageItem { first: n, last: n })
+                }
+            }
+            .Some(at) => {
+                let head = item[0..at]
+                let tail = item[at + 1..]
+                if parse_page(head) is .Some(a) {
+                    if tail.len() == 0 {
+                        parsed = .Some(PageItem { first: a, last: 0 })
+                    } else if parse_page(tail) is .Some(b) {
+                        parsed = .Some(PageItem { first: a, last: b })
+                    }
+                }
+            }
+        }
+        match parsed {
+            .Some(p) => out.push(p)
+            .None => fail PdfError.new(.BadPageRange, "bad page range: $spec")
+        }
+        if out.len() > 100_000 {
+            fail PdfError.new(.BadPageRange, "the page range has too many items")
+        }
+    }
+    out
+}
+
+/// The pages (from 0) that the items select in a document of `count` pages.
+pub fn select_pages(items: Vec<PageItem>, count: u64) -> Vec<u64> fails { PdfError } {
+    let out: Vec<u64> = []
+    if items.len() == 0 {
+        for i in 0..count {
+            out.push(i)
+        }
+        return out
+    }
+    for item in items {
+        let first = if item.first == 0 { count } else { item.first }
+        let last = if item.last == 0 { count } else { item.last }
+        if first > count || last > count {
+            fail PdfError.new(.BadPageRange, "page range past the end: the document has $count pages")
+        }
+        if first > last {
+            fail PdfError.new(.BadPageRange, "the page range is reversed")
+        }
+        if out.len() + (last - first + 1) > 1_000_000 {
+            fail PdfError.new(.BadPageRange, "the page range selects too many pages")
+        }
+        for p in first - 1..last {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn parse_boolean(name: str, value: str) -> bool fails { PdfError } {
+    if value == "true" || value == "True" || value == "1" {
+        true
+    } else if value == "false" || value == "False" || value == "0" {
+        false
+    } else {
+        fail usage_error("$name takes true or false")
+    }
+}
+
+priv fn parse_number(name: str, value: str) -> f64 fails { PdfError } {
+    let text = value.trim()
+    if text.len() == 0 {
+        fail usage_error("$name takes a number")
+    }
+    let v: f64 = 0.0
+    let parsed = try std.num.parse_f64(text)
+    match parsed {
+        .Ok(n) => v = n
+        .Err(_) => fail usage_error("$name takes a number")
+    }
+    if !std.f64.is_finite(v) || std.f64.abs(v) >= 1e300 {
+        fail usage_error("$name is out of range")
+    }
+    v
+}
+
+priv fn parse_length(name: str, value: str) -> f64 fails { PdfError } {
+    let v = parse_number(name, value)?
+    if v < 0.0 {
+        fail usage_error("$name must be 0 or more")
+    }
+    v
+}
+
+priv fn parse_list(name: str, value: str) -> Vec<f64> fails { PdfError } {
+    let out: Vec<f64> = []
+    for item in value.split(",") {
+        if out.len() >= 2000 {
+            fail usage_error("$name takes at most 2000 numbers")
+        }
+        out.push(parse_number(name, item)?)
+    }
+    out
+}
+
+priv fn parse_strategy(name: str, value: str) -> u8 fails { PdfError } {
+    if value == "lines" {
+        STRATEGY_LINES
+    } else if value == "lines_strict" {
+        STRATEGY_LINES_STRICT
+    } else if value == "text" {
+        STRATEGY_TEXT
+    } else if value == "explicit" {
+        STRATEGY_EXPLICIT
+    } else if value == "auto" {
+        STRATEGY_AUTO
+    } else {
+        fail usage_error("$name: unknown strategy $value")
+    }
+}
+
+/// A word setting; false if the name is not one.
+priv fn set_word(mut w: WordSettings, name: str, value: str, label: str, mut both: bool) -> bool fails { PdfError } {
+    if name == "x_tolerance" {
+        w.x_tolerance = parse_length(label, value)?
+        w.x_tolerance_set = true
+    } else if name == "y_tolerance" {
+        w.y_tolerance = parse_length(label, value)?
+    } else if name == "x_tolerance_ratio" {
+        w.x_tolerance_ratio = .Some(parse_length(label, value)?)
+    } else if name == "keep_blank_chars" {
+        w.keep_blank_chars = parse_boolean(label, value)?
+    } else if name == "use_text_flow" {
+        w.use_text_flow = parse_boolean(label, value)?
+    } else if name == "split_at_punctuation" {
+        w.split_at_punctuation = if value == "false" || value == "False" { "" } else if value == "True" { "true" } else { value.clone() }
+    } else if name == "expand_ligatures" {
+        w.expand_ligatures = parse_boolean(label, value)?
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn set_layout(mut w: WordSettings, name: str, value: str, label: str) -> bool fails { PdfError } {
+    if name == "layout" {
+        w.layout = parse_boolean(label, value)?
+    } else if name == "x_density" || name == "y_density" {
+        let v = parse_number(label, value)?
+        if v <= 0.01 {
+            fail usage_error("$label must be above 0.01")
+        }
+        if name == "x_density" {
+            w.x_density = v
+        } else {
+            w.y_density = v
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Specific {
+    snap_x: bool
+    snap_y: bool
+    join_x: bool
+    join_y: bool
+    intersection_x: bool
+    intersection_y: bool
+    text_x: bool
+    text_y: bool
+}
+
+/// Applies `--set name=value` pairs. A general tolerance never overrides a specific one.
+priv fn apply_settings(mut o: Options, names: Vec<str>, values: Vec<str>) fails { PdfError } {
+    let seen = Specific { snap_x: false, snap_y: false, join_x: false, join_y: false, intersection_x: false, intersection_y: false, text_x: false, text_y: false }
+    for i in 0..names.len() {
+        let n: str = names[i].clone()
+        if n == "snap_x_tolerance" {
+            seen.snap_x = true
+        } else if n == "snap_y_tolerance" {
+            seen.snap_y = true
+        } else if n == "join_x_tolerance" {
+            seen.join_x = true
+        } else if n == "join_y_tolerance" {
+            seen.join_y = true
+        } else if n == "intersection_x_tolerance" {
+            seen.intersection_x = true
+        } else if n == "intersection_y_tolerance" {
+            seen.intersection_y = true
+        } else if n == "text_x_tolerance" {
+            seen.text_x = true
+        } else if n == "text_y_tolerance" {
+            seen.text_y = true
+        }
+    }
+    for i in 0..names.len() {
+        let n: str = names[i].clone()
+        let v: str = values[i].clone()
+        let unused = false
+        if o.command == COMMAND_WORDS || o.command == COMMAND_TEXT {
+            if set_word(mut o.words, n, v, n, mut unused)? {
+                continue
+            }
+            if o.command == COMMAND_TEXT && set_layout(mut o.words, n, v, n)? {
+                continue
+            }
+            fail usage_error("unknown setting $n")
+        }
+        let t = o.command == COMMAND_TABLES || o.command == COMMAND_MARKDOWN
+        if !t {
+            fail usage_error("this command takes no settings")
+        }
+        if n == "vertical_strategy" {
+            o.tables.vertical_strategy = parse_strategy(n, v)?
+        } else if n == "horizontal_strategy" {
+            o.tables.horizontal_strategy = parse_strategy(n, v)?
+        } else if n == "explicit_vertical_lines" {
+            o.tables.explicit_vertical_lines = parse_list(n, v)?
+        } else if n == "explicit_horizontal_lines" {
+            o.tables.explicit_horizontal_lines = parse_list(n, v)?
+        } else if n == "snap_tolerance" {
+            let x = parse_length(n, v)?
+            if !seen.snap_x {
+                o.tables.snap_x_tolerance = x
+            }
+            if !seen.snap_y {
+                o.tables.snap_y_tolerance = x
+            }
+        } else if n == "snap_x_tolerance" {
+            o.tables.snap_x_tolerance = parse_length(n, v)?
+        } else if n == "snap_y_tolerance" {
+            o.tables.snap_y_tolerance = parse_length(n, v)?
+        } else if n == "join_tolerance" {
+            let x = parse_length(n, v)?
+            if !seen.join_x {
+                o.tables.join_x_tolerance = x
+            }
+            if !seen.join_y {
+                o.tables.join_y_tolerance = x
+            }
+        } else if n == "join_x_tolerance" {
+            o.tables.join_x_tolerance = parse_length(n, v)?
+        } else if n == "join_y_tolerance" {
+            o.tables.join_y_tolerance = parse_length(n, v)?
+        } else if n == "edge_min_length" {
+            o.tables.edge_min_length = parse_length(n, v)?
+        } else if n == "edge_min_length_prefilter" {
+            o.tables.edge_min_length_prefilter = parse_length(n, v)?
+        } else if n == "min_words_vertical" || n == "min_words_horizontal" {
+            let x = parse_length(n, v)?
+            let count = if x > 1000000000.0 { 1000000000 } else { x.to_u64() }
+            if n == "min_words_vertical" {
+                o.tables.min_words_vertical = count
+            } else {
+                o.tables.min_words_horizontal = count
+            }
+        } else if n == "intersection_tolerance" {
+            let x = parse_length(n, v)?
+            if !seen.intersection_x {
+                o.tables.intersection_x_tolerance = x
+            }
+            if !seen.intersection_y {
+                o.tables.intersection_y_tolerance = x
+            }
+        } else if n == "intersection_x_tolerance" {
+            o.tables.intersection_x_tolerance = parse_length(n, v)?
+        } else if n == "intersection_y_tolerance" {
+            o.tables.intersection_y_tolerance = parse_length(n, v)?
+        } else if n == "text_tolerance" {
+            let x = parse_length(n, v)?
+            if !seen.text_x {
+                o.tables.text.x_tolerance = x
+                o.tables.text.x_tolerance_set = true
+            }
+            if !seen.text_y {
+                o.tables.text.y_tolerance = x
+            }
+        } else if n.starts_with("text_") {
+            let rest = n[5..]
+            if !set_word(mut o.tables.text, rest, v, n, mut unused)? && !set_layout(mut o.tables.text, rest, v, n)? {
+                fail usage_error("unknown setting $n")
+            }
+        } else {
+            fail usage_error("unknown setting $n")
+        }
+    }
+}
+
+priv fn parse_crop(value: str) -> Box4 fails { PdfError } {
+    let parts = value.split(",")
+    if parts.len() != 4 {
+        fail usage_error("--crop takes x0,top,x1,bottom")
+    }
+    let x0 = parse_number("--crop", parts[0])?
+    let top = parse_number("--crop", parts[1])?
+    let x1 = parse_number("--crop", parts[2])?
+    let bottom = parse_number("--crop", parts[3])?
+    Box4 { x0, y0: top, x1, y1: bottom }
+}
+
+priv fn parse_compat(value: str) -> Rules fails { PdfError } {
+    let rules = Rules.better()
+    for name in value.split(",") {
+        if name == "pdfplumber" {
+            rules.bits = 0
+        } else if rule_bit(name) is .Some(bit) {
+            rules.bits &= ~bit
+        } else {
+            fail usage_error("--compat takes pdfplumber or rule names: $RULE_NAMES")
+        }
+    }
+    rules
+}
+
+priv fn command_of(name: str) -> Option<u8> {
+    let names: [str; 9] = ["text", "words", "tables", "chars", "info", "inspect", "markdown", "read", "images"]
+    for i in 0u64..9 {
+        if names[i] == name {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+/// Whether an argument is this option, and its value if written as `--name=value`.
+priv fn option_value(arg: str, name: str) -> Option<str> {
+    if arg.len() > name.len() && arg.starts_with(name) && arg.byte(name.len()) == '=' {
+        .Some(arg[name.len() + 1..].clone())
+    } else {
+        .None
+    }
+}
+
+/// Parses what follows the command. Arguments that are not UTF-8 can only be files.
+pub fn parse_options(args: Vec<std.bytes.Bytes>) -> Options fails { PdfError } {
+    let o = Options { rules: Rules.better() }
+    let name = std.text.from_utf8_lossy(args[0].view_of())
+    match command_of(name) {
+        .Some(c) => o.command = c
+        .None => {
+            // a file where the command should be
+            let lowered = std.text.lower(name)
+            if lowered.ends_with(".pdf") {
+                fail usage_hint("unknown command $name", step_with("read", args[0].view_of()))
+            }
+            fail usage_error("unknown command $name")
+        }
+    }
+    let set_names: Vec<str> = []
+    let set_values: Vec<str> = []
+    let json = false
+    let csv = false
+    let jsonl = false
+    let layout = false
+    let strategy: str = ""
+    let only_files = false
+    let for_read = false
+    let i: u64 = 1
+    while i < args.len() {
+        let raw: [u8] = args[i].view_of()
+        i += 1
+        if only_files || raw.len() < 2 || raw[0] != '-' {
+            o.files.push(std.path.OsPath.from_bytes(raw))
+            continue
+        }
+        // a path can hold any bytes
+        if same_bytes(raw, "-o") || same_bytes(raw, "--output") {
+            if i >= args.len() || args[i].len() == 0 {
+                fail usage_error("-o needs a value")
+            }
+            o.output = std.path.OsPath.from_bytes(args[i].view_of())
+            i += 1
+            continue
+        }
+        if std.bytes.starts_with(raw, b"--output=") && raw.len() > 9 {
+            o.output = std.path.OsPath.from_bytes(raw[9..])
+            continue
+        }
+        let arg = std.text.from_utf8_lossy(raw)
+        if arg == "--" {
+            only_files = true
+            continue
+        }
+        if arg == "--json" {
+            json = true
+            continue
+        }
+        if arg == "--csv" {
+            csv = true
+            continue
+        }
+        if arg == "--jsonl" {
+            jsonl = true
+            continue
+        }
+        if arg == "--layout" {
+            layout = true
+            continue
+        }
+        if arg == "--recursive" {
+            o.recursive = true
+            continue
+        }
+        if arg == "--look" {
+            o.look = true
+            continue
+        }
+        if arg == "--force" {
+            o.force = true
+            continue
+        }
+        let valued: [str; 10] = ["--pages", "--crop", "--set", "--strategy", "--compat", "--jobs", "--max-bytes", "--find", "--max-memory", "--min-size"]
+        let which: Option<u64> = .None
+        let value: str = ""
+        for k in 0u64..10 {
+            if arg == valued[k] {
+                if i >= args.len() {
+                    fail usage_error("$arg needs a value")
+                }
+                value = std.text.from_utf8_lossy(args[i].view_of())
+                i += 1
+                which = .Some(k)
+                break
+            }
+            if option_value(arg, valued[k]) is .Some(v) {
+                value = v
+                which = .Some(k)
+                break
+            }
+        }
+        match which {
+            .Some(k) => {
+                if k == 0 {
+                    o.pages = parse_pages(value)?
+                } else if k == 1 {
+                    o.crop = .Some(parse_crop(value)?)
+                } else if k == 2 {
+                    if set_names.len() >= 100 {
+                        fail usage_error("too many --set options")
+                    }
+                    let eq: Option<u64> = .None
+                    for j in 0..value.len() {
+                        if value.byte(j) == '=' {
+                            eq = .Some(j)
+                            break
+                        }
+                    }
+                    let .Some(at) = eq else { fail usage_error("--set takes name=value") }
+                    set_names.push(value[0..at].clone())
+                    set_values.push(value[at + 1..].clone())
+                } else if k == 3 {
+                    strategy = value
+                } else if k == 4 {
+                    o.rules = parse_compat(value)?
+                } else if k == 6 {
+                    let n = parse_count(value) ?? 1
+                    if n != 0 && n < LEAST_READ_BYTES {
+                        fail usage_form("--max-bytes takes a number from $LEAST_READ_BYTES, or 0 for no limit", "pdfblood read FILE --max-bytes $DEFAULT_READ_BYTES")
+                    }
+                    o.max_bytes = n
+                    for_read = true
+                } else if k == 7 {
+                    if value.replace("|", "").trim().len() == 0 {
+                        fail usage_form("--find takes the words to look for", in_these_quotes("pdfblood read FILE --find 'WORDS'"))
+                    }
+                    o.find = value
+                    for_read = true
+                } else if k == 8 {
+                    let n = parse_size(value) ?? 1
+                    if n != 0 && n < LEAST_CEILING {
+                        fail usage_error("--max-memory takes a size from 64M, such as 512M or 4G, or 0 for no limit")
+                    }
+                    o.max_memory = .Some(n)
+                } else if k == 9 {
+                    let sides = value.split("x")
+                    let across = parse_count(sides[0]) ?? 0
+                    let down = if sides.len() == 2 { parse_count(sides[1]) ?? 0 } else { across }
+                    if across == 0 || down == 0 || sides.len() > 2 {
+                        fail usage_form("--min-size takes a number of pixels, or two such as 200x100", "pdfblood images FILE -o DIR --min-size 50")
+                    }
+                    o.least_width = across
+                    o.least_height = down
+                } else {
+                    let n = parse_count(value) ?? 0
+                    if n == 0 || n > 256 {
+                        fail usage_error("--jobs takes a number from 1 to 256")
+                    }
+                    o.jobs = n
+                }
+            }
+            .None => fail usage_error("unknown option $arg")
+        }
+    }
+    let tables = o.command == COMMAND_TABLES
+    if o.command == COMMAND_READ {
+        if o.files.len() == 0 {
+            fail usage_form("no file given", "pdfblood read FILE")
+        }
+        let file: [u8] = std.path.OsPath.view_of(o.files[0])
+        if o.files.len() > 1 {
+            fail usage_hint("read takes one file at a time", step_with("read", file))
+        }
+        if json || jsonl {
+            fail usage_hint("read prints Markdown", step_with(if json { "markdown --json" } else { "markdown --jsonl" }, file))
+        }
+        if csv {
+            fail usage_hint("read prints Markdown", step_with("tables --csv", file))
+        }
+        if layout {
+            fail usage_hint("read has no --layout", step_with("text --layout", file))
+        }
+        if strategy.len() > 0 || set_names.len() > 0 || o.crop is .Some(_) || o.recursive || o.jobs > 0 {
+            fail usage_hint("read takes only --pages, --find, --max-bytes and --compat", step_with("read", file))
+        }
+    } else if for_read {
+        fail usage_error("--find and --max-bytes are for read")
+    }
+    if o.command == COMMAND_IMAGES {
+        if o.output.len() == 0 {
+            fail usage_form("images needs a directory to write to", "pdfblood images FILE -o DIR")
+        }
+        if csv || layout || strategy.len() > 0 || set_names.len() > 0 || o.crop is .Some(_) || o.look {
+            fail usage_form("images takes only -o, --pages, --min-size, --force, --json and --jsonl", "pdfblood images FILE -o DIR")
+        }
+    } else if o.output.len() > 0 || o.force || o.least_width > 0 {
+        fail usage_error("-o, --force and --min-size are for images")
+    }
+    if (json && csv) || (jsonl && (json || csv)) {
+        fail usage_error("choose one of --json, --jsonl and --csv")
+    }
+    if csv && !tables {
+        fail usage_error("--csv is for tables")
+    }
+    o.format = if json { FORMAT_JSON } else if csv { FORMAT_CSV } else if jsonl { FORMAT_JSONL } else { FORMAT_PLAIN }
+    // `info` always prints JSON
+    if o.command == COMMAND_INFO && o.format == FORMAT_PLAIN {
+        o.format = FORMAT_JSON
+    }
+    let reads_only = o.command == COMMAND_INFO || o.command == COMMAND_INSPECT
+    if reads_only && (set_names.len() > 0 || o.crop is .Some(_)) {
+        fail usage_error("this command takes no --set and no --crop")
+    }
+    if o.look && o.command != COMMAND_INSPECT {
+        fail usage_error("--look is for inspect")
+    }
+    if layout {
+        if o.command != COMMAND_TEXT {
+            fail usage_error("--layout is for text")
+        }
+        o.words.layout = true
+    }
+    if strategy.len() > 0 {
+        if !tables && o.command != COMMAND_MARKDOWN {
+            fail usage_error("--strategy is for tables")
+        }
+        let s = parse_strategy("--strategy", strategy)?
+        o.tables.vertical_strategy = s
+        o.tables.horizontal_strategy = s
+    }
+    apply_settings(mut o, set_names, set_values)?
+    if o.tables.vertical_strategy == STRATEGY_EXPLICIT && o.tables.explicit_vertical_lines.len() < 2 {
+        fail usage_error("the explicit strategy needs at least two explicit_vertical_lines")
+    }
+    if o.tables.horizontal_strategy == STRATEGY_EXPLICIT && o.tables.explicit_horizontal_lines.len() < 2 {
+        fail usage_error("the explicit strategy needs at least two explicit_horizontal_lines")
+    }
+    if o.files.len() == 0 {
+        fail usage_error("no file given")
+    }
+    let dashes: u64 = 0
+    for f in o.files {
+        if std.path.OsPath.is_dash(f) {
+            dashes += 1
+        }
+    }
+    if dashes > 1 {
+        fail usage_error("standard input (-) can be named only once")
+    }
+    o
+}

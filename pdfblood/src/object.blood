@@ -1,0 +1,366 @@
+// The object model: every PDF object of a document in one arena, addressed by a plain index.
+// Handles are copies, so reading never borrows the arena for longer than one call, and a writer can
+// later walk the same nodes. Node 0 is the null object.
+namespace pdfblood
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Null,
+    Bool,
+    Int,
+    Real,
+    Name,
+    Text,
+    Array,
+    Dict,
+    Stream,
+    Ref,
+}
+
+/// One object. `a` and `b` mean, by kind: Name/Text: offset and length in `text`; Array: first item and
+/// count; Dict: first entry and count; Stream: dictionary handle and index in `streams`; Ref: number
+/// and generation. `v` holds the value of Bool, Int and Real.
+@derive(Copy)
+pub struct Node {
+    kind: Kind
+    a: u32
+    b: u32
+    v: u64
+}
+
+@derive(Copy)
+pub struct Entry {
+    key: u32
+    key_len: u32
+    val: u32
+}
+
+/// Where the encoded bytes of a stream lie in the file, and which object it is (for its key).
+@derive(Copy)
+pub struct StreamData {
+    start: u64
+    len: u64
+    num: u32
+    gen: u32
+    /// The file ends inside the data: what is there is not all of it.
+    cut: bool = false
+}
+
+pub struct Objects {
+    nodes: Vec<Node>
+    text: Vec<u8>
+    items: Vec<u32>
+    entries: Vec<Entry>
+    streams: Vec<StreamData>
+    /// The most bytes the arena may hold.
+    room: u64 = LEAST_ARENA
+    /// Set once it holds them; further objects read as null.
+    full: bool = false
+}
+
+/// The room of an arena nobody set another for: two million small objects and their text.
+pub const LEAST_ARENA: u64 = 67_108_864
+/// Offsets into the text pool are 32 bits wide.
+pub const MOST_ARENA: u64 = 3_000_000_000
+
+/// The bytes the arena's contents take.
+@inline
+pub fn Objects.used(o: Objects) -> u64 {
+    24 * o.nodes.len() + o.text.len() + 4 * o.items.len() + 12 * o.entries.len() + 32 * o.streams.len()
+}
+
+pub fn Objects.new() -> Objects {
+    let nodes: Vec<Node> = []
+    nodes.push(Node { kind: .Null, a: 0, b: 0, v: 0 })
+    Objects { nodes, text: [], items: [], entries: [], streams: [] }
+}
+
+pub fn Objects.add(mut o: Objects, node: Node) -> u32 {
+    if o.full || o.used() >= o.room {
+        o.full = true
+        return 0
+    }
+    o.nodes.push(node)
+    (o.nodes.len() - 1).to_u32()
+}
+
+pub fn Objects.add_bool(mut o: Objects, v: bool) -> u32 {
+    o.add(Node { kind: .Bool, a: 0, b: 0, v: if v { 1 } else { 0 } })
+}
+
+pub fn Objects.add_int(mut o: Objects, v: i64) -> u32 {
+    o.add(Node { kind: .Int, a: 0, b: 0, v: v.to_u64() })
+}
+
+pub fn Objects.add_real(mut o: Objects, v: f64) -> u32 {
+    o.add(Node { kind: .Real, a: 0, b: 0, v: v.to_bits() })
+}
+
+pub fn Objects.add_ref(mut o: Objects, num: u32, gen: u32) -> u32 {
+    o.add(Node { kind: .Ref, a: num, b: gen, v: 0 })
+}
+
+/// A name or a string: the bytes are copied to the text pool.
+pub fn Objects.add_bytes(mut o: Objects, kind: Kind, bytes: [u8]) -> u32 {
+    if o.full || o.used() + bytes.len() >= o.room {
+        o.full = true
+        return 0
+    }
+    let at = o.text.len().to_u32()
+    for b in bytes {
+        o.text.push(b)
+    }
+    o.add(Node { kind, a: at, b: bytes.len().to_u32(), v: 0 })
+}
+
+/// A name or a string whose bytes were already appended to the pool from `from` on.
+pub fn Objects.add_tail(mut o: Objects, kind: Kind, from: u64) -> u32 {
+    o.add(Node { kind, a: from.to_u32(), b: (o.text.len() - from).to_u32(), v: 0 })
+}
+
+pub fn Objects.add_array(mut o: Objects, items: [u32]) -> u32 {
+    let at = o.items.len().to_u32()
+    for h in items {
+        o.items.push(h)
+    }
+    o.add(Node { kind: .Array, a: at, b: items.len().to_u32(), v: 0 })
+}
+
+pub fn Objects.add_dict(mut o: Objects, entries: [Entry]) -> u32 {
+    let at = o.entries.len().to_u32()
+    for e in entries {
+        o.entries.push(e)
+    }
+    o.add(Node { kind: .Dict, a: at, b: entries.len().to_u32(), v: 0 })
+}
+
+pub fn Objects.add_stream(mut o: Objects, dict: u32, data: StreamData) -> u32 {
+    let at = o.streams.len().to_u32()
+    o.streams.push(data)
+    o.add(Node { kind: .Stream, a: dict, b: at, v: 0 })
+}
+
+pub fn Objects.node(o: Objects, h: u32) -> Node {
+    let i = h.to_u64()
+    if i < o.nodes.len() {
+        o.nodes[i]
+    } else {
+        Node { kind: .Null, a: 0, b: 0, v: 0 }
+    }
+}
+
+pub fn Objects.kind(o: Objects, h: u32) -> Kind {
+    o.node(h).kind
+}
+
+pub fn Objects.is_null(o: Objects, h: u32) -> bool {
+    o.node(h).kind == .Null
+}
+
+/// Numbers read as integers stay within this, as `read_number` keeps them, so that adding an index to one cannot
+/// overflow.
+pub const MAX_INTEGER: f64 = 1000000000000000000.0
+
+/// The value of an integer, or of a real truncated toward zero.
+pub fn Objects.int(o: Objects, h: u32) -> Option<i64> {
+    let n = o.node(h)
+    if n.kind == .Int {
+        .Some(n.v.to_i64())
+    } else if n.kind == .Real {
+        .Some(std.f64.min(std.f64.max(std.f64.from_bits(n.v), 0.0 - MAX_INTEGER), MAX_INTEGER).to_i64())
+    } else {
+        .None
+    }
+}
+
+pub fn Objects.number(o: Objects, h: u32) -> Option<f64> {
+    let n = o.node(h)
+    if n.kind == .Int {
+        .Some(n.v.to_i64().to_f64())
+    } else if n.kind == .Real {
+        .Some(std.f64.from_bits(n.v))
+    } else {
+        .None
+    }
+}
+
+pub fn Objects.boolean(o: Objects, h: u32) -> Option<bool> {
+    let n = o.node(h)
+    if n.kind == .Bool {
+        .Some(n.v != 0)
+    } else {
+        .None
+    }
+}
+
+/// The bytes of a name or string; empty for anything else.
+pub fn Objects.bytes(o: Objects, h: u32) -> [u8] from { o } {
+    let n = o.node(h)
+    let text: [u8] = o.text.view_of()
+    if n.kind == .Name || n.kind == .Text {
+        let from = n.a.to_u64()
+        let to = from + n.b.to_u64()
+        if to <= text.len() {
+            return text[from..to]
+        }
+    }
+    text[0..0]
+}
+
+pub fn Objects.is_name(o: Objects, h: u32, name: str) -> bool {
+    o.node(h).kind == .Name && same_bytes(o.bytes(h), name)
+}
+
+pub fn same_bytes(a: [u8], b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// How many items an array has; 0 for anything else.
+pub fn Objects.array_len(o: Objects, h: u32) -> u64 {
+    let n = o.node(h)
+    if n.kind == .Array { n.b.to_u64() } else { 0 }
+}
+
+/// The unresolved item `i` of an array, or null.
+pub fn Objects.item(o: Objects, h: u32, i: u64) -> u32 {
+    let n = o.node(h)
+    if n.kind != .Array || i >= n.b.to_u64() {
+        return 0
+    }
+    let at = n.a.to_u64() + i
+    if at < o.items.len() { o.items[at] } else { 0 }
+}
+
+/// The dictionary of a dictionary or stream handle, else null.
+pub fn Objects.dict_of(o: Objects, h: u32) -> u32 {
+    let n = o.node(h)
+    if n.kind == .Dict {
+        h
+    } else if n.kind == .Stream {
+        n.a
+    } else {
+        0
+    }
+}
+
+/// How many entries a dictionary (or a stream's dictionary) has.
+pub fn Objects.dict_len(o: Objects, h: u32) -> u64 {
+    let n = o.node(o.dict_of(h))
+    if n.kind == .Dict { n.b.to_u64() } else { 0 }
+}
+
+pub fn Objects.dict_key(o: Objects, h: u32, i: u64) -> [u8] from { o } {
+    let n = o.node(o.dict_of(h))
+    let text: [u8] = o.text.view_of()
+    if n.kind == .Dict && i < n.b.to_u64() {
+        let e = o.entries[n.a.to_u64() + i]
+        let from = e.key.to_u64()
+        let to = from + e.key_len.to_u64()
+        if to <= text.len() {
+            return text[from..to]
+        }
+    }
+    text[0..0]
+}
+
+/// The unresolved value of entry `i`, or null.
+pub fn Objects.dict_value(o: Objects, h: u32, i: u64) -> u32 {
+    let n = o.node(o.dict_of(h))
+    if n.kind == .Dict && i < n.b.to_u64() { o.entries[n.a.to_u64() + i].val } else { 0 }
+}
+
+/// The unresolved value of `key` in a dictionary or stream; the last definition wins. 0 if absent.
+pub fn Objects.lookup(o: Objects, h: u32, key: str) -> u32 {
+    let n = o.node(o.dict_of(h))
+    if n.kind != .Dict {
+        return 0
+    }
+    let text: [u8] = o.text.view_of()
+    let first = n.a.to_u64()
+    let want = key.len()
+    loop (i: u64 = n.b.to_u64()) {
+        if i == 0 {
+            break 0u32
+        }
+        let e = o.entries[first + i - 1]
+        if e.key_len.to_u64() == want {
+            let from = e.key.to_u64()
+            if from + want <= text.len() && same_bytes(text[from..from + want], key) {
+                break e.val
+            }
+        }
+        continue(i - 1)
+    }
+}
+
+pub fn Objects.stream_data(o: Objects, h: u32) -> Option<StreamData> {
+    let n = o.node(h)
+    if n.kind == .Stream && n.b.to_u64() < o.streams.len() {
+        .Some(o.streams[n.b.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Points a name or string at new bytes (after decryption).
+pub fn Objects.replace_bytes(mut o: Objects, h: u32, bytes: [u8]) {
+    let i = h.to_u64()
+    if i >= o.nodes.len() {
+        return
+    }
+    if o.used() + bytes.len() >= o.room {
+        // what is there is still encrypted: better no text than that
+        o.full = true
+        o.nodes[i].b = 0
+        return
+    }
+    let at = o.text.len().to_u32()
+    o.text.append_copy(bytes.to_vec())
+    o.nodes[i].a = at
+    o.nodes[i].b = bytes.len().to_u32()
+}
+
+pub fn Objects.count(o: Objects) -> u64 {
+    o.nodes.len()
+}
+
+/// Forgets every object but null. Only for a scratch arena.
+pub fn Objects.reset(mut o: Objects) {
+    o.nodes.truncate(1)
+    o.text.clear()
+    o.items.clear()
+    o.entries.clear()
+    o.streams.clear()
+    o.full = false
+}
+
+/// How much an arena holds at some moment, to go back to.
+@derive(Copy)
+pub struct ArenaMark {
+    nodes: u64
+    text: u64
+    items: u64
+    entries: u64
+    streams: u64
+}
+
+pub fn Objects.mark(o: Objects) -> ArenaMark {
+    ArenaMark { nodes: o.nodes.len(), text: o.text.len(), items: o.items.len(), entries: o.entries.len(), streams: o.streams.len() }
+}
+
+/// Forgets what was added since `m`.
+pub fn Objects.rewind(mut o: Objects, m: ArenaMark) {
+    o.nodes.truncate(m.nodes)
+    o.text.truncate(m.text)
+    o.items.truncate(m.items)
+    o.entries.truncate(m.entries)
+    o.streams.truncate(m.streams)
+}

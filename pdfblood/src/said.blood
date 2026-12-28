@@ -1,0 +1,157 @@
+// What pdfblood says about the pages of a file on standard error. A file can have thousands of pages with the same trouble,
+// so each kind is said once, with the pages and how often. Nothing from a file goes into a message but a name, `quoted`.
+namespace pdfblood
+
+/// Something to say about one page. `#` in `many` stands for the count; `one` is said for a count of 1.
+pub struct PageNote {
+    /// `warning`, `note`, or `error` with a code.
+    kind: str = "warning"
+    code: str = ""
+    count: u64 = 1
+    one: str
+    many: str
+}
+
+pub fn PageNote.new(count: u64, one: str, many: str) -> PageNote {
+    PageNote { count, one: one.clone(), many: many.clone() }
+}
+
+/// The same with no count in it.
+pub fn PageNote.plain(text: str) -> PageNote {
+    PageNote { one: text.clone(), many: text.clone() }
+}
+
+pub fn PageNote.error(e: PdfError) -> PageNote {
+    PageNote { kind: "error", code: code_name(e.code), one: e.message.clone(), many: e.message.clone() }
+}
+
+/// One kind of note with all that was said of it.
+priv struct SaidKind {
+    note: PageNote
+    /// The note without the names in it, by which it is told from others.
+    key: str
+    pages: Vec<u64>
+    /// Another name stood in it on some other page.
+    others: bool = false
+}
+
+/// All that was said about the pages of a file.
+pub struct Said {
+    kinds: Vec<SaidKind> = []
+}
+
+pub fn Said.add(mut s: Said, page: u64, note: PageNote) {
+    let key = "${note.kind}${without_names(note.many)}"
+    for i in 0..s.kinds.len() {
+        if s.kinds[i].key == key {
+            s.kinds[i].note.count += note.count
+            s.kinds[i].others = s.kinds[i].others || s.kinds[i].note.many != note.many
+            let n = s.kinds[i].pages.len()
+            if n == 0 || s.kinds[i].pages[n - 1] != page {
+                s.kinds[i].pages.push(page)
+            }
+            return
+        }
+    }
+    s.kinds.push(SaidKind { note: note.clone(), key, pages: [page] })
+}
+
+/// A sentence for each kind, with its pages before it, or after it for lines that are not to look like the mark of a page.
+pub fn Said.texts(s: Said, after: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.kinds {
+        let text: str = if k.note.count == 1 { k.note.one.clone() } else { k.note.many.replace("#", "${k.note.count}") }
+        if k.others {
+            text = after_name(text, " and others")
+        }
+        let pages = page_words(k.pages.view_of())
+        out.push(if after { "$text, on $pages" } else { "$pages: $text" })
+    }
+    out
+}
+
+/// Writes a line for each kind.
+pub fn Said.print(s: Said, job: Job, mut err: std.bytes.Bytes) {
+    let texts = s.texts(false)
+    for i in 0..texts.len() {
+        message_line(mut err, job, s.kinds[i].note.kind, s.kinds[i].note.code, texts[i])
+    }
+}
+
+/// The longest name that is quoted: longer than any font needs, too short for a sentence.
+const LONGEST_NAME: u64 = 40
+
+/// A name from the file as it may stand in a message: in quotes, short, and with a `?` for every character that names of
+/// fonts and programs do not need, blanks included, so that nothing in it reads as words of ours.
+pub fn quoted(name: str) -> str {
+    let out: str = "'"
+    let shown: u64 = 0
+    let open = false
+    for b in std.bytes.of_str(name) {
+        if shown == LONGEST_NAME {
+            out.push("…")
+            break
+        }
+        // the first byte of a character stands for all of it
+        if b >= 0x80 && b < 0xc0 {
+            continue
+        }
+        let plain = is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '+' || b == '-' || b == '_' || b == '.' || b == ','
+        // one mark for a row of them
+        if !plain && open {
+            continue
+        }
+        open = !plain
+        out.push(if plain { std.text.from_utf8_lossy([b]) } else { "?" })
+        shown += 1
+    }
+    out.push("'")
+    out
+}
+
+/// The name of a program, which can have blanks: words of the file in a line of ours, but in quotes and short.
+pub fn quoted_words(name: str) -> str {
+    let out: str = ""
+    for word in name.split(" ") {
+        if out.len() > 2 * LONGEST_NAME {
+            out.push(" …")
+            break
+        }
+        if word.len() > 0 {
+            let q = quoted(word)
+            out.push(if out.len() > 0 { " " } else { "" })
+            out.push(q[1..q.len() - 1])
+        }
+    }
+    "'$out'"
+}
+
+/// A message without what stands in quotes.
+priv fn without_names(text: str) -> str {
+    let out: Vec<u8> = []
+    let inside = false
+    for b in std.bytes.of_str(text) {
+        if b == '\'' {
+            inside = !inside
+        } else if !inside {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A message with `more` after the first name in it.
+priv fn after_name(text: str, more: str) -> str {
+    let out: Vec<u8> = []
+    let quotes: u64 = 0
+    for b in std.bytes.of_str(text) {
+        out.push(b)
+        if b == '\'' {
+            quotes += 1
+            if quotes == 2 {
+                push_text(mut out, more)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

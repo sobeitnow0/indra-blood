@@ -1,0 +1,7 @@
+Package {
+    name: "pdfblood"
+    version: "0.2.0"
+    entry: "pdfblood.main"
+    ffi: Ffi { windows: Link { libs: ["ntdll"] }, symbols: ["_exit", "close", "fork", "getpid", "getppid", "getrlimit", "pipe", "poll", "proc_pid_rusage", "read", "setrlimit", "signal", "sysctlbyname", "umask", "waitpid", "write",
+        "AssignProcessToJobObject", "CloseHandle", "CreateIoCompletionPort", "CreateJobObjectW", "CreatePipe", "CreateProcessW", "DuplicateHandle", "GetConsoleCP", "GetExitCodeProcess", "GetFileType", "GetModuleFileNameW", "GetQueuedCompletionStatus", "GetStdHandle", "GlobalMemoryStatusEx", "NtQueryInformationFile", "QueryInformationJobObject", "ReadFile", "SetHandleInformation", "SetInformationJobObject", "TerminateProcess", "WaitForSingleObject", "WriteFile"] }
+}

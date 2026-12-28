@@ -1,0 +1,156 @@
+// Layers (optional content, ISO 32000 §8.11): which are switched off when the file is opened. What stands on
+// them is not on the page a reader sees.
+namespace pdfblood
+
+/// Groups listed in a file; more are taken to be on.
+const MAX_LAYERS: u64 = 100_000
+/// How deep the expressions of `/VE` may nest.
+const MAX_LAYER_DEPTH: u64 = 16
+
+/// The layers of a file that differ from the state the others have.
+pub struct Layers {
+    known: bool = false
+    off_by_default: bool = false
+    /// By the object of the group: whether it is on.
+    state: Map<u32, bool> = []
+    /// What was found for the groups and memberships asked for: content can name one a million times.
+    asked: Map<u32, bool> = []
+}
+
+priv fn Document.set_layers(mut doc: Document, list: u32, on: bool) {
+    let n = doc.objs.array_len(list)
+    for i in 0..(if n > MAX_LAYERS { MAX_LAYERS } else { n }) {
+        let group = doc.item(list, i)
+        if doc.objs.dict_of(group) != 0 {
+            doc.layers.state.insert(group, on)
+        }
+    }
+}
+
+/// Reads the default configuration once.
+priv fn Document.read_layers(mut doc: Document) {
+    doc.layers.known = true
+    let broken = doc.broken_hits
+    let root = doc.resolve(doc.root)
+    let properties = doc.get(root, "OCProperties")
+    let config = doc.get(properties, "D")
+    let base = doc.get(config, "BaseState")
+    doc.layers.off_by_default = doc.objs.is_name(base, "OFF")
+    let on = doc.get(config, "ON")
+    doc.set_layers(on, true)
+    let off = doc.get(config, "OFF")
+    doc.set_layers(off, false)
+    // groups that viewers switch by themselves: the state for the screen counts
+    let usages = doc.get(config, "AS")
+    let n = doc.objs.array_len(usages)
+    for i in 0..(if n > 100 { 100 } else { n }) {
+        let usage = doc.item(usages, i)
+        if !doc.objs.is_name(doc.get(usage, "Event"), "View") {
+            continue
+        }
+        let groups = doc.get(usage, "OCGs")
+        let count = doc.objs.array_len(groups)
+        for k in 0..(if count > MAX_LAYERS { MAX_LAYERS } else { count }) {
+            let group = doc.item(groups, k)
+            let view = doc.get(doc.get(group, "Usage"), "View")
+            let state = doc.get(view, "ViewState")
+            if doc.objs.is_name(state, "OFF") {
+                doc.layers.state.insert(group, false)
+            } else if doc.objs.is_name(state, "ON") {
+                doc.layers.state.insert(group, true)
+            }
+        }
+    }
+    // a layer that is not there switches nothing
+    doc.broken_hits = broken
+}
+
+/// Whether what is marked with the group or membership `entry` (an `/OC` value) is on the page.
+pub fn Document.shows(mut doc: Document, entry: u32) -> bool {
+    if !doc.rules.has(RULE_LAYERS) {
+        return true
+    }
+    if !doc.layers.known {
+        doc.read_layers()
+    }
+    let broken = doc.broken_hits
+    let group = doc.resolve(entry)
+    let shown = true
+    if doc.layers.asked.lookup(group) is .Some(known) {
+        shown = known
+    } else {
+        shown = doc.shows_group(group)
+        doc.layers.asked.insert(group, shown)
+    }
+    doc.broken_hits = broken
+    shown
+}
+
+priv fn Document.shows_group(mut doc: Document, group: u32) -> bool {
+    if doc.objs.dict_of(group) == 0 {
+        return true
+    }
+    let kind = doc.get(group, "Type")
+    if !doc.objs.is_name(kind, "OCMD") {
+        return doc.layers.state.lookup(group) ?? !doc.layers.off_by_default
+    }
+    let expression = doc.get(group, "VE")
+    if doc.objs.array_len(expression) > 0 {
+        return doc.holds_true(expression, 0)
+    }
+    let groups = doc.get(group, "OCGs")
+    let members: Vec<bool> = []
+    if doc.objs.kind(groups) == .Array {
+        let n = doc.objs.array_len(groups)
+        // many memberships can share one long list
+        if !doc.spend(n) {
+            return true
+        }
+        for i in 0..(if n > MAX_LAYERS { MAX_LAYERS } else { n }) {
+            let one = doc.item(groups, i)
+            if doc.objs.dict_of(one) != 0 {
+                members.push(doc.layers.state.lookup(one) ?? !doc.layers.off_by_default)
+            }
+        }
+    } else if doc.objs.dict_of(groups) != 0 {
+        members.push(doc.layers.state.lookup(groups) ?? !doc.layers.off_by_default)
+    }
+    if members.len() == 0 {
+        return true
+    }
+    let any_on = members.contains(true)
+    let any_off = members.contains(false)
+    let policy = doc.get(group, "P")
+    if doc.objs.is_name(policy, "AllOn") {
+        !any_off
+    } else if doc.objs.is_name(policy, "AnyOff") {
+        any_off
+    } else if doc.objs.is_name(policy, "AllOff") {
+        !any_on
+    } else {
+        any_on
+    }
+}
+
+/// An expression of `/And`, `/Or` and `/Not` over groups.
+priv fn Document.holds_true(mut doc: Document, expression: u32, depth: u64) -> bool {
+    let e = doc.resolve(expression)
+    if doc.objs.kind(e) != .Array {
+        return doc.objs.dict_of(e) == 0 || (doc.layers.state.lookup(e) ?? !doc.layers.off_by_default)
+    }
+    if depth > MAX_LAYER_DEPTH || !doc.spend(100) {
+        return true
+    }
+    let operator = doc.item(e, 0)
+    let n = doc.objs.array_len(e)
+    if doc.objs.is_name(operator, "Not") {
+        return n < 2 || !doc.holds_true(doc.item(e, 1), depth + 1)
+    }
+    let every = doc.objs.is_name(operator, "And")
+    for i in 1..(if n > 1000 { 1000 } else { n }) {
+        if doc.holds_true(doc.item(e, i), depth + 1) != every {
+            return !every
+        }
+    }
+    every
+}

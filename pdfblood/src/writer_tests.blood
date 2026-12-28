@@ -1,0 +1,207 @@
+// Files are written, read back with the reader and compared.
+namespace pdfblood
+
+priv fn written(f: (mut Vec<u8>) -> ()) -> str {
+    let out: Vec<u8> = []
+    f(mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The whole file, from a writer nobody took anything from.
+priv fn all_bytes(mut w: PdfWriter, source: [u8]) -> Vec<u8> {
+    let all: Vec<u8> = Vec.with_capacity(w.out.len() + w.pieces_len)
+    let _ = w.hand_on() { bytes, start, len, digest =>
+        all.push_bytes(bytes)
+        if len > 0 {
+            all.push_bytes(source[start..start + len])
+            digest.update(source[start..start + len])
+        }
+        true
+    }
+    all
+}
+
+test "numbers have no exponent and keep their value" {
+    assert written({ out => put_number(mut out, 0.5) }) == "0.5"
+    assert written({ out => put_number(mut out, -12.0) }) == "-12"
+    assert written({ out => put_number(mut out, 0.0) }) == "0"
+    assert written({ out => put_number(mut out, 0.0000001) }) == "0.0000001"
+    assert written({ out => put_number(mut out, 595.27559) }) == "595.27559"
+    assert written({ out => put_number(mut out, 1e18) }) == "1000000000000000000.0"
+    assert written({ out => put_int(mut out, -9223372036854775808) }) == "-9223372036854775808"
+}
+
+test "blanks stand only where two tokens would join" {
+    assert written({ out =>
+        put(mut out, "[")
+        put_int(mut out, 1)
+        put_int(mut out, 2)
+        put_name(mut out, b"A B#/")
+        put_ref(mut out, 7)
+        put_string(mut out, b"a(b)\\c\r")
+        put_bool(mut out, true)
+        put(mut out, "]")
+    }) == "[1 2/A#20B#23#2F 7 0 R(a\\(b\\)\\\\c\\r)true]"
+}
+
+test "an empty name stays empty" {
+    assert written({ out =>
+        put_name(mut out, b"")
+        put_int(mut out, 200)
+        put_name(mut out, b"")
+        put_name(mut out, b"A")
+    }) == "/ 200//A"
+}
+
+test "text outside ASCII is UTF-16" {
+    let out: Vec<u8> = []
+    put_text(mut out, "é😀")
+    assert std.bytes.eq(out.view_of(), b"(\xfe\xff\x00\xe9\xd8\x3d\xde\x00)")
+}
+
+/// A document of one page with `text`, written object by object.
+priv fn small_file(packed: bool, text: str) -> Vec<u8> {
+    let w = PdfWriter.new(PdfWriterOptions { packed })
+    let root = w.reserve()
+    let pages = w.reserve()
+    let page = w.reserve()
+    let content = w.reserve()
+    // one that is never written
+    let _ = w.reserve()
+    let data: Vec<u8> = []
+    put(mut data, text)
+    w.add_stream(content, [], data.view_of())
+    let body: Vec<u8> = []
+    put(mut body, "<</Type/Page/MediaBox[0 0 100 100]/Parent")
+    put_ref(mut body, pages)
+    put(mut body, "/Contents")
+    put_ref(mut body, content)
+    put(mut body, ">>")
+    w.add(page, body.view_of())
+    body.clear()
+    put(mut body, "<</Type/Pages/Count 1/Kids[")
+    put_ref(mut body, page)
+    put(mut body, "]>>")
+    w.add(pages, body.view_of())
+    body.clear()
+    put(mut body, "<</Type/Catalog/Pages")
+    put_ref(mut body, pages)
+    put(mut body, ">>")
+    w.add(root, body.view_of())
+    w.finish(root, 0, [])
+    all_bytes(mut w, [])
+}
+
+/// The content of the first page, and that nothing was wrong with the file.
+priv fn check_content(bytes: Vec<u8>, pages: u64) -> str fails { PdfError } {
+    let doc = Document.empty()
+    open_document(bytes.clone(), .None, Rules.better(), mut doc)?
+    let tree = doc.page_tree()
+    assert tree.pages.len() == pages
+    assert tree.lost == 0
+    let content = doc.get(tree.pages[0].dict, "Contents")
+    let decoded = doc.decode_stream(content, 100_000)
+    assert decoded.status == 0
+    assert !doc.scanned
+    assert doc.broken_hits == 0
+    std.text.from_utf8_lossy(decoded.data.view_of())
+}
+
+const LINES: str = "0 0 10 10 re f 0 0 10 10 re f 0 0 10 10 re f 0 0 10 10 re f"
+
+test "a new file reads back, with object streams and without" {
+    assert check_content(small_file(true, LINES), 1)? == LINES
+    assert check_content(small_file(false, LINES), 1)? == LINES
+    assert check_content(small_file(true, "n"), 1)? == "n"
+}
+
+test "the same input gives the same bytes, another input another identifier" {
+    let a = small_file(false, "1 g")
+    let b = small_file(false, "0 g")
+    assert std.bytes.eq(a.view_of(), small_file(false, "1 g").view_of())
+    let at = std.bytes.find(a.view_of(), 0, a.len(), b"/ID[")
+    assert at < a.len()
+    assert !std.bytes.eq(a.view_of()[at..at + 38], b.view_of()[at..at + 38])
+}
+
+/// Writes `bytes` again through a copier, with another box for the page.
+priv fn rewritten(bytes: Vec<u8>, packed: bool, update: bool) -> Vec<u8> fails { PdfError } {
+    let doc = Document.empty()
+    open_document(bytes.clone(), .None, Rules.better(), mut doc)?
+    let kids = doc.get(doc.get(doc.catalog(), "Pages"), "Kids")
+    let page = doc.objs.node(doc.objs.item(kids, 0)).a
+    let w = if update { PdfWriter.update(doc)? } else { PdfWriter.new(PdfWriterOptions { packed }) }
+    let c = if update { Copier.update(doc) } else { Copier.new(doc) }
+    c.set(page, "Rotate", b"90")
+    c.set(page, "MediaBox", b"[0 0 50 50]")
+    c.queue_document(mut w, mut doc)
+    while c.step(mut w, mut doc) {
+        // everything stays in memory here
+    }
+    c.finish(mut w, doc)
+    assert c.lost == 0 && c.doubtful == 0
+    all_bytes(mut w, doc.data.view_of())
+}
+
+test "a copied and an updated file read back with the change" {
+    for packed in [true, false] {
+        let first = small_file(packed, LINES)
+        for update in [true, false] {
+            let again = rewritten(first, packed, update)?
+            assert check_content(again, 1)? == LINES
+            let doc = Document.empty()
+            open_document(again.clone(), .None, Rules.better(), mut doc)?
+            let page = doc.page_tree().pages[0]
+            assert page.rotate == 90 && page.media.x1 == 50.0
+            // an update leaves every byte of the file where it is
+            assert !update || std.bytes.eq(again.view_of()[0..first.len()], first.view_of())
+        }
+    }
+}
+
+priv fn there(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_os(path)) is .Ok(_)
+}
+
+priv fn save_twice(path: std.path.OsPath) needs { std.sys.Fs, std.sys.Stdio } fails { PdfError, std.sys.IoError } {
+    let none: Vec<std.sys.Stat> = []
+    let place = find_destination(path, false, none)?
+    let file = OutputFile.create(place)?
+    let w = PdfWriter.new(PdfWriterOptions {})
+    let root = w.reserve()
+    w.add(root, b"<</Type/Catalog>>")
+    w.finish(root, 0, [])
+    assert file.take(mut w, [])
+    assert there(place.temporary) && !there(path)
+    let size = file.commit(mut w, [])?
+    assert !there(place.temporary)
+    assert std.sys.Fs.stat_os(path)?.len == size
+    // it is there now
+    let again = try find_destination(path, false, none)
+    assert again is .Err(e) && e.code == .OutputExists
+    let inputs: Vec<std.sys.Stat> = [std.sys.Fs.stat_os(path)?]
+    let own = try find_destination(path, true, inputs)
+    assert own is .Err(e) && e.code == .Usage
+    // given up: the old one stays
+    let other = find_destination(path, true, none)?
+    let second = OutputFile.create(other)?
+    second.abandon()
+    assert !there(other.temporary)
+    assert std.sys.Fs.stat_os(path)?.len == size
+}
+
+test "a file gets its name when it is complete, and never takes the place of another by itself" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pdfblood")?
+        let path = std.path.OsPath.from_str(std.path.join(dir.path(), "a.pdf"))
+        defer std.r#test.TempDir.close_quiet(move dir)
+        save_twice(path)?
+    }
+}
+
+test "places are sorted, and equal ones keep their order" {
+    let list: Vec<u64> = [5, 3, 9, 3, 1, 5, 0, 7, 3]
+    let order = sorted_order(list.len()) { a, b => list[a] > list[b] }
+    assert order == [6, 4, 1, 3, 8, 0, 5, 7, 2]
+    assert sorted_order(0, { _, _ => false }).len() == 0
+}

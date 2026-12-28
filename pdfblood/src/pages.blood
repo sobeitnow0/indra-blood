@@ -1,0 +1,265 @@
+// The page tree (ISO 32000 §7.7.3), with its inherited attributes.
+namespace pdfblood
+
+pub const MAX_PAGES: u64 = 100_000
+pub const MAX_TREE_DEPTH: u64 = 256
+
+@derive(Copy)
+pub struct Box4 {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+@derive(Copy)
+pub struct PageRef {
+    dict: u32
+    resources: u32
+    /// The MediaBox as written (corners not sorted).
+    media: Box4
+    crop: Box4
+    has_crop: bool
+    rotate: i64
+    /// The page's own dictionary could only be read in part.
+    damaged: bool = false
+    /// The number of its object; 0 when it stands inside another.
+    num: u32 = 0
+}
+
+pub struct PageTree {
+    pages: Vec<PageRef>
+    /// The numbers of the objects between the catalog and the pages.
+    nodes: Vec<u32> = []
+    /// Entries of the tree that could not be read: their pages are missing.
+    lost: u64
+    /// A limit was reached on the way: there may be more pages.
+    limited: bool = false
+}
+
+@derive(Copy)
+priv struct Inherited {
+    resources: u32
+    media: u32
+    crop: u32
+    rotate: u32
+}
+
+@derive(Copy)
+priv struct Pending {
+    node: u32
+    depth: u64
+    inherited: Inherited
+}
+
+/// Four numbers, or none when `h` is anything else.
+pub fn Document.rectangle(mut doc: Document, h: u32) -> Option<Box4> {
+    let array = doc.resolve(h)
+    if doc.objs.array_len(array) != 4 {
+        return .None
+    }
+    let v: [f64; 4] = [0.0f64, 0.0, 0.0, 0.0]
+    for k in 0u64..4 {
+        let item = doc.item(array, k)
+        let .Some(n) = doc.objs.number(item) else { return .None }
+        v[k] = n
+    }
+    .Some(Box4 { x0: v[0], y0: v[1], x1: v[2], y1: v[3] })
+}
+
+priv fn Document.page_of(mut doc: Document, dict: u32, inherited: Inherited) -> PageRef {
+    let media = doc.rectangle(inherited.media) ?? Box4 { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+    let crop = doc.rectangle(inherited.crop)
+    let has_crop = crop is .Some(_)
+    let turn = doc.resolve(inherited.rotate)
+    let rotate = (doc.objs.int(turn) ?? 0) % 360
+    if rotate < 0 {
+        rotate += 360
+    }
+    PageRef { dict, resources: inherited.resources, media, crop: crop ?? media, has_crop, rotate }
+}
+
+priv fn Document.inherit(mut doc: Document, dict: u32, from: Inherited) -> Inherited {
+    let out = from
+    let resources = doc.objs.lookup(dict, "Resources")
+    if resources != 0 {
+        out.resources = resources
+    }
+    let media = doc.objs.lookup(dict, "MediaBox")
+    if media != 0 {
+        out.media = media
+    }
+    let crop = doc.objs.lookup(dict, "CropBox")
+    if crop != 0 {
+        out.crop = crop
+    }
+    let rotate = doc.objs.lookup(dict, "Rotate")
+    if rotate != 0 {
+        out.rotate = rotate
+    }
+    out
+}
+
+priv fn Document.is_page(mut doc: Document, h: u32) -> bool {
+    let dict = doc.resolve(h)
+    doc.objs.is_name(doc.get(dict, "Type"), "Page")
+}
+
+/// The keys of a page (ISO 32000-2, table 31).
+const PAGE_KEYS: str = "Type Parent LastModified Resources MediaBox CropBox BleedBox TrimBox ArtBox BoxColorInfo Contents Rotate Group Thumb B Dur Trans Annots AA Metadata PieceInfo StructParents ID PZ SeparationInfo Tabs TemplateInstantiated PresSteps UserUnit VP AF OutputIntents DPart"
+
+pub fn is_page_key(key: [u8]) -> bool {
+    for known in PAGE_KEYS.split(" ") {
+        if same_bytes(key, known) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a page without `/Contents`, which would be blank, had some: a stream, or a list of streams, is under a key
+/// that says nothing, or the box every page has is gone too and an unknown key is what is left of the two.
+priv fn Document.lost_contents(mut doc: Document, dict: u32, media: u32) -> bool {
+    if doc.objs.lookup(dict, "Contents") != 0 {
+        return false
+    }
+    // the dictionary of another object ran into this one
+    if doc.objs.lookup(dict, "BaseFont") != 0 || doc.objs.lookup(dict, "Length") != 0 || doc.objs.lookup(dict, "Kids") != 0 {
+        return true
+    }
+    for i in 0..doc.objs.dict_len(dict) {
+        let key = doc.objs.dict_key(dict, i)
+        if same_bytes(key, "Metadata") || same_bytes(key, "Thumb") {
+            continue
+        }
+        let broken = doc.broken_hits
+        let value = doc.resolve(doc.objs.dict_value(dict, i))
+        if doc.objs.kind(value) == .Array {
+            value = doc.item(value, 0)
+        }
+        doc.broken_hits = broken
+        if doc.objs.kind(value) == .Stream || (media == 0 && !is_page_key(doc.objs.dict_key(dict, i))) {
+            return true
+        }
+    }
+    false
+}
+
+/// Walks the tree depth first. With no page from it, every object of type Page is one.
+pub fn Document.page_tree(mut doc: Document) -> PageTree {
+    let pages: Vec<PageRef> = []
+    let nodes: Vec<u32> = []
+    let lost: u64 = 0
+    let catalog = doc.catalog()
+    let nothing = Inherited { resources: 0, media: 0, crop: 0, rotate: 0 }
+    let stack: Vec<Pending> = []
+    let top = doc.objs.lookup(catalog, "Pages")
+    let root = doc.resolve(top)
+    let said = doc.get_int(root, "Count") ?? 0
+    if top != 0 {
+        stack.push(Pending { node: top, depth: 0, inherited: nothing })
+    }
+    let seen: Vec<bool> = Vec.filled(doc.xref.len(), false)
+    let better = doc.rules.has(RULE_UNTYPED_PAGE)
+    let visited: u64 = 0
+    while (try stack.pop()).ok() is .Some(pending) {
+        visited += 1
+        if pages.len() >= MAX_PAGES || visited > 4 * MAX_PAGES {
+            doc.limit_hits += 1
+            break
+        }
+        let h = pending.node
+        let node = doc.objs.node(h)
+        if node.kind == .Ref {
+            let num = node.a.to_u64()
+            if num < seen.len() {
+                // a page listed twice is there twice; a part of the tree met again is a loop
+                if seen[num] && !(better && doc.is_page(h)) {
+                    continue
+                }
+                seen[num] = true
+            }
+        }
+        let broken = doc.broken_hits
+        let dict = doc.resolve(h)
+        if doc.objs.dict_of(dict) == 0 {
+            lost += 1
+            continue
+        }
+        let kind = doc.get(dict, "Type")
+        if doc.objs.is_null(kind) {
+            kind = doc.get(dict, "type")
+        }
+        doc.check_keys(dict)
+        let kids = doc.get(dict, "Kids")
+        let is_pages = doc.objs.is_name(kind, "Pages")
+        let is_page = doc.objs.is_name(kind, "Page")
+        if !is_pages && !is_page && doc.objs.is_null(kind) && better {
+            if doc.objs.kind(kids) == .Array {
+                is_pages = true
+            } else if doc.objs.lookup(dict, "Contents") != 0 {
+                is_page = true
+            }
+        }
+        if is_page {
+            let inherited = doc.inherit(dict, pending.inherited)
+            let page = doc.page_of(dict, inherited)
+            page.damaged = doc.broken_hits != broken || doc.lost_contents(dict, inherited.media)
+            page.num = if node.kind == .Ref { node.a } else { 0 }
+            pages.push(page)
+        } else if is_pages {
+            if pending.depth >= MAX_TREE_DEPTH {
+                lost += 1
+                continue
+            }
+            if node.kind == .Ref {
+                nodes.push(node.a)
+            }
+            let inherited = doc.inherit(dict, pending.inherited)
+            let n = doc.objs.array_len(kids)
+            if doc.objs.kind(kids) != .Array {
+                lost += 1
+                continue
+            }
+            if stack.len() + n > 4 * MAX_PAGES {
+                doc.limit_hits += 1
+                n = 0
+            }
+            let k = n
+            while k > 0 {
+                k -= 1
+                stack.push(Pending { node: doc.objs.item(kids, k), depth: pending.depth + 1, inherited })
+            }
+        } else {
+            lost += 1
+        }
+    }
+    if pages.len() == 0 {
+        for num in 0..doc.xref.len() {
+            let broken = doc.broken_hits
+            let h = doc.load(num)
+            let damaged = doc.broken_hits != broken || doc.lost_contents(h, doc.objs.lookup(h, "MediaBox"))
+            if doc.objs.is_name(doc.objs.lookup(h, "Type"), "Page") {
+                if pages.len() >= MAX_PAGES {
+                    doc.limit_hits += 1
+                    break
+                }
+                let inherited = doc.inherit(h, nothing)
+                let page = doc.page_of(h, inherited)
+                page.damaged = damaged
+                page.num = num.to_u32()
+                pages.push(page)
+            }
+        }
+        said = 0
+        // pages found this way are the ones that survived: the tree that lists them all did not
+        if pages.len() > 0 {
+            lost += 1
+        }
+    }
+    // pdfplumber leaves out a page listed twice, and so does its compatibility mode without a word
+    if better && lost == 0 && said > 0 && said.to_u64() > pages.len() {
+        lost = said.to_u64() - pages.len()
+    }
+    PageTree { pages, nodes, lost, limited: doc.limit_hits > 0 }
+}

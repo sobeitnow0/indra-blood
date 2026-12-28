@@ -1,0 +1,393 @@
+// What pdfblood says itself, beside what a PDF says.
+//
+// Coding agents run the commands that `read` offers as they are, so nothing from a PDF, and no file name, may look like a
+// note of ours or do anything in a shell. Two rules see to that, and they do not depend on knowing the tricks:
+//
+//   - In Markdown, no `<` comes from the file: `neutral` writes every one `&lt;`, whatever is around it. Our marks are the
+//     lines `<!-- ... -->`, so whatever has a `<` is ours.
+//   - All our marks are made by `note`, and what stands in one goes through `note_text`: it can hold no `<`, `>` or line end.
+//
+// A file name is put in a command only if `note_text` leaves it as it is, and then in single quotes, inside which sh, dash,
+// bash and zsh take every byte for itself. No other quoting is used: `$'..'`, for one, is not known to dash. For a name that
+// cannot be written so, no command is given, and that is said.
+//
+// On Windows the command has to do in cmd, PowerShell and the bash of Git, and only double quotes are quotes to all three.
+// Inside them each takes some signs for its own, so a name with one of those gets no command. The parts of a path are
+// written with `/`, which every program there understands, because bash drops a backslash.
+namespace pdfblood
+
+/// Something to do after an error.
+pub enum Step {
+    /// Arguments for pdfblood, to be run as they are.
+    Next { args: str },
+    /// A command of another program, or one with a part to fill in.
+    Try { command: str },
+    /// The command would hold a name or words that cannot be written safely.
+    Unsafe,
+}
+
+/// What `neutral` left out or wrote in another way.
+@derive(Copy)
+pub struct Changes {
+    hidden: u64 = 0
+    comments: u64 = 0
+    /// Characters that nobody can see on the page: `take_unseen`.
+    unseen: u64 = 0
+}
+
+pub const UNSAFE_NAME: str = "the name of this file has characters that are not safe in a command, so no command is given: rename the file, or give its content on standard input with - as the name"
+
+/// Characters that show nothing or turn the order of others: Default_Ignorable_Code_Point of Unicode's
+/// DerivedCoreProperties, and the marks of interlinear annotations. The soft hyphen is not here: a PDF draws it.
+pub fn shows_nothing(c: u32) -> bool {
+    if c < 0x34f {
+        return false
+    }
+    c == 0x34f || c == 0x61c || c == 0x115f || c == 0x1160 || c == 0x17b4 || c == 0x17b5 || (c >= 0x180b && c <= 0x180f)
+        || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0x3164
+        || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || c == 0xffa0 || (c >= 0xfff0 && c <= 0xfffb)
+        || (c >= 0x1bca0 && c <= 0x1bca3) || (c >= 0x1d173 && c <= 0x1d17a) || (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+/// The character at `i` and its length in bytes; U+FFFD for a byte that is not UTF-8.
+priv fn character_at(b: [u8], i: u64) -> (u32, u64) {
+    let n = utf8_length(b, i)
+    let a = b[i].to_u32()
+    if n == 1 {
+        (a, 1)
+    } else if n == 2 {
+        (((a & 0x1f) << 6) | (b[i + 1].to_u32() & 0x3f), 2)
+    } else if n == 3 {
+        (((a & 0x0f) << 12) | ((b[i + 1].to_u32() & 0x3f) << 6) | (b[i + 2].to_u32() & 0x3f), 3)
+    } else if n == 4 {
+        (((a & 0x07) << 18) | ((b[i + 1].to_u32() & 0x3f) << 12) | ((b[i + 2].to_u32() & 0x3f) << 6) | (b[i + 3].to_u32() & 0x3f), 4)
+    } else {
+        (0xfffd, 1)
+    }
+}
+
+/// The next character from `i` on that shows; 0 at the end.
+priv fn next_shown(b: [u8], i: u64) -> u32 {
+    let at = i
+    while at < b.len() {
+        let c = character_at(b, at)
+        if c.0 != 0 && !shows_nothing(c.0) {
+            return c.0
+        }
+        at += c.1
+    }
+    0
+}
+
+priv fn is_control(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c < 0xa0)
+}
+
+/// Text of the file for Markdown: every `<` is `&lt;`, and characters that show nothing are gone.
+pub fn neutral(raw: [u8], mut changes: Changes) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // the last character kept
+    let before: u32 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let read = character_at(raw, i)
+        let c = read.0
+        let next = i + read.1
+        if c == '<' || ((c == 0xff1c || c == 0xfe64) && opens_comment(next_shown(raw, next))) {
+            // the wide forms are ordinary in Chinese and Japanese, but not before `!`
+            push_text(mut out, "&lt;")
+            if opens_comment(next_shown(raw, next)) {
+                changes.comments += 1
+            }
+        } else if c == 0 {
+            // some fonts give NUL for a glyph without a character: there is nothing to show
+        } else if c == 0x85 || c == 0x2028 || c == 0x2029 {
+            // line ends to some programs, and to others not
+            out.push(' ')
+        } else if is_control(c) && c != '\n' && c != '\t' {
+            push_escaped(mut out, c.to_u8())
+        } else if c == 0xad {
+            // drawn, so it is seen
+            out.push('-')
+        } else if c == 0x200c || c == 0x200d {
+            // these join or part letters inside the words of many scripts, but not of Latin ones
+            let after = next_shown(raw, next)
+            if before >= 0x300 && !shows_nothing(before) && after >= 0x300 {
+                push_all(mut out, raw[i..next])
+                before = c
+            } else {
+                changes.hidden += 1
+            }
+            i = next
+            continue
+        } else if shows_nothing(c) {
+            changes.hidden += 1
+        } else if c == 0xfffd {
+            push_utf8(mut out, c)
+        } else {
+            push_all(mut out, raw[i..next])
+        }
+        if c != 0 && !shows_nothing(c) {
+            before = c
+        }
+        i = next
+    }
+    out
+}
+
+priv fn opens_comment(c: u32) -> bool {
+    c == '!' || c == 0xff01 || c == 0xfe57
+}
+
+/// How many characters of a page's text show nothing; joiners are left to `neutral`, which sees the words.
+pub fn hidden_in(raw: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] < 0xcd {
+            i += 1
+            continue
+        }
+        let read = character_at(raw, i)
+        if shows_nothing(read.0) && read.0 != 0x200c && read.0 != 0x200d {
+            n += 1
+        }
+        i += read.1
+    }
+    n
+}
+
+/// The changes as notes.
+pub fn change_notes(c: Changes) -> Vec<PageNote> {
+    let out: Vec<PageNote> = []
+    if c.hidden > 0 {
+        out.push(PageNote.new(c.hidden, "1 invisible character was left out", "# invisible characters were left out"))
+    }
+    if c.unseen > 0 {
+        let how = " (white on white, transparent or too small to read); the command text gives them"
+        out.push(PageNote.new(c.unseen, "1 character that cannot be seen on the page was left out$how", "# characters that cannot be seen on the page were left out$how"))
+    }
+    if c.comments > 0 {
+        out.push(PageNote.new(c.comments, "1 comment in the text of the file is written &lt;!", "# comments in the text of the file are written &lt;!"))
+    }
+    out
+}
+
+/// Text for a note or a message: what is not plain to see is written out, and `<` and `>` as in Markdown. Doing it twice
+/// changes nothing more.
+pub fn note_text(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let read = character_at(raw.view_of(), i)
+        let c = read.0
+        if c == '<' {
+            push_text(mut out, "&lt;")
+        } else if c == '>' {
+            push_text(mut out, "&gt;")
+        } else if is_control(c) {
+            push_escaped(mut out, c.to_u8())
+        } else if shows_nothing(c) || c == 0xad || c == 0x2028 || c == 0x2029 {
+            push_text(mut out, "\\u{")
+            let shift: u32 = 24
+            let begun = false
+            while shift > 0 {
+                shift -= 4
+                let digit = (c >> shift) & 15
+                begun = begun || digit != 0
+                if begun {
+                    out.push("0123456789abcdef".byte(digit.to_u64()))
+                }
+            }
+            out.push('}')
+        } else {
+            push_all(mut out, raw.view_of()[i..i + read.1])
+        }
+        i += read.1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A line of ours in Markdown, or on standard error.
+pub fn note(s: str) -> str {
+    let inside = note_text(s)
+    "<!-- $inside -->\n"
+}
+
+/// One word of a shell command, or nothing when it cannot be written safely.
+pub fn shell_word(raw: [u8]) -> Option<str> {
+    let shown = std.text.from_utf8_lossy(raw)
+    // what a note would have to write in another way; and the backslash, which some shells read inside quotes
+    if raw.len() == 0 || !same(std.bytes.of_str(note_text(shown)).view_of(), raw) || shown.contains("\\") {
+        return .None
+    }
+    if std.os.target() is .Windows {
+        return windows_word(raw, shown)
+    }
+    let plain = true
+    for b in raw {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b)
+        if !letter && b != '_' && b != '.' && b != '/' && b != '-' && b != '+' && b != ',' && b != ':' && b != '@' && b != '%' {
+            plain = false
+        }
+    }
+    if plain {
+        return .Some(shown)
+    }
+    let inside = shown.replace("'", "'\\''")
+    .Some("'$inside'")
+}
+
+/// A command of ours with a part to fill in, with the quotes that the shells of the system take.
+pub fn in_these_quotes(command: str) -> str {
+    if std.os.target() is .Windows { command.replace("'", "\"") } else { command.clone() }
+}
+
+/// `raw` as a word for cmd, PowerShell and bash alike.
+priv fn windows_word(raw: [u8], shown: str) -> Option<str> {
+    // the bash of Git takes a word that starts with one slash for a place in its own folder
+    if raw[0] == '/' && !(raw.len() > 1 && raw[1] == '/') {
+        return .None
+    }
+    let plain = true
+    for b in raw {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b)
+        // `%` names a variable in cmd, `$` in the others, and `!` in some settings; PowerShell escapes with a backtick
+        if b == '"' || b == '%' || b == '$' || b == '!' || b == '`' {
+            return .None
+        }
+        if !letter && b != '_' && b != '.' && b != '/' && b != '-' && b != '+' && b != ':' {
+            plain = false
+        }
+    }
+    // PowerShell takes typographic double quotes for plain ones
+    if shown.contains("\u{201c}") || shown.contains("\u{201d}") || shown.contains("\u{201e}") {
+        return .None
+    }
+    .Some(if plain { shown.clone() } else { "\"$shown\"" })
+}
+
+/// A file name as one word of a command; one that starts with a dash would be taken for an option.
+pub fn file_word(raw: [u8]) -> Option<str> {
+    let whole: Vec<u8> = if raw.len() > 0 && raw[0] == '-' { ['.', '/'] } else { [] }
+    push_all(mut whole, raw)
+    if std.os.target() is .Windows {
+        for i in 0..whole.len() {
+            if whole[i] == '\\' {
+                whole[i] = '/'
+            }
+        }
+    }
+    shell_word(whole.view_of())
+}
+
+/// The step `pdfblood BEFORE FILE`.
+pub fn step_with(before: str, file: [u8]) -> Step {
+    match file_word(file) {
+        .Some(word) => Step.Next { args: "$before $word" }
+        .None => Step.Unsafe
+    }
+}
+
+/// A step as a line on standard error, where nothing has to be told from Markdown.
+pub fn step_line(step: Step, program: str) -> str {
+    let line: str = match step {
+        .Next { args } => "next: $program $args"
+        .Try { command } => "try: $command"
+        .Unsafe => "pdfblood: note: $UNSAFE_NAME"
+    }
+    let shown = note_text(line)
+    "$shown\n"
+}
+
+/// The last part of a path. One with a blank stands in quotes: `next: x.pdf` can be the name of a file.
+pub fn short_name(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let from: u64 = 0
+    let blank = false
+    for i in 0..raw.len() {
+        if parts_path(raw[i]) && i + 1 < raw.len() {
+            from = i + 1
+            blank = false
+        } else if raw[i] == ' ' {
+            blank = true
+        }
+    }
+    let last = std.text.from_utf8_lossy(raw.view_of()[from..raw.len()])
+    if blank { "\"$last\"" } else { last }
+}
+
+/// How the program was started, from the launcher; anything but plain words is not taken.
+pub fn program_name(given: str) -> str {
+    for i in 0..given.len() {
+        let b = given.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b)
+        if !letter && b != ' ' && b != '-' && b != '_' && b != '.' && b != '/' && b != '@' {
+            return "pdfblood"
+        }
+    }
+    if given.trim().len() == 0 { "pdfblood" } else { given.clone() }
+}
+
+/// Text of the file as a field of a plain line: no control character, line ends included, comes through.
+pub fn push_field(mut out: std.bytes.Bytes, text: [u8]) {
+    let i: u64 = 0
+    while i < text.len() {
+        let read = character_at(text, i)
+        if is_control(read.0) {
+            let escaped: Vec<u8> = []
+            push_escaped(mut escaped, read.0.to_u8())
+            out.push_bytes(escaped.view_of())
+        } else {
+            out.push_bytes(text[i..i + read.1])
+        }
+        i += read.1
+    }
+}
+
+/// Whether a line of the file would pass for a line of ours that starts with `mark`; backslashes before it count, as
+/// one more is put before such a line.
+pub fn needs_guard(line: [u8], mark: str) -> bool {
+    let at: u64 = 0
+    while at < line.len() && line[at] == '\\' {
+        at += 1
+    }
+    starts(line[at..], mark)
+}
+
+/// The text of a page in the plain form, where a form feed parts pages and, with `headers`, `==> name <==` files.
+/// With `exact` other control characters are left as they are.
+pub fn push_plain(mut out: std.bytes.Bytes, text: [u8], headers: bool, exact: bool) {
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i
+        while end < text.len() && text[end] != '\n' {
+            end += 1
+        }
+        let line = text[i..end]
+        if headers && needs_guard(line, "==>") {
+            out.push_byte('\\')
+        }
+        let at: u64 = 0
+        while at < line.len() {
+            let read = character_at(line, at)
+            let c = read.0
+            if is_control(c) && c != '\t' && (!exact || c == 12) {
+                // NUL stands for a glyph without a character
+                if c != 0 {
+                    let escaped: Vec<u8> = []
+                    push_escaped(mut escaped, c.to_u8())
+                    out.push_bytes(escaped.view_of())
+                }
+            } else {
+                out.push_bytes(line[at..at + read.1])
+            }
+            at += read.1
+        }
+        if end < text.len() {
+            out.push_byte('\n')
+        }
+        i = end + 1
+    }
+}

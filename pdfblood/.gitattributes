@@ -1,0 +1,4 @@
+# GitHub does not know Blood yet, and would call the project a Python one because of its test tools
+*.py linguist-detectable=false
+*.sh linguist-detectable=false
+*.js linguist-detectable=false

@@ -1,0 +1,92 @@
+// Matrices and the page's coordinate system.
+namespace pdfblood
+
+/// `[a b c d e f]` as in ISO 32000 §8.3: a point maps to (a·x + c·y + e, b·x + d·y + f).
+@derive(Copy)
+pub struct Matrix {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    e: f64
+    f: f64
+}
+
+pub fn Matrix.identity() -> Matrix {
+    Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+/// `m` applied first, then `n`.
+pub fn Matrix.then(m: Matrix, n: Matrix) -> Matrix {
+    Matrix {
+        a: m.a * n.a + m.b * n.c,
+        b: m.a * n.b + m.b * n.d,
+        c: m.c * n.a + m.d * n.c,
+        d: m.c * n.b + m.d * n.d,
+        e: m.e * n.a + m.f * n.c + n.e,
+        f: m.e * n.b + m.f * n.d + n.f,
+    }
+}
+
+/// Device space of a page and how it maps to output coordinates (y pointing down).
+@derive(Copy)
+pub struct PageGeometry {
+    matrix: Matrix
+    width: f64
+    height: f64
+    /// Added to device x.
+    x_shift: f64
+    /// `top = (height - y_high) + y_shift`.
+    y_shift: f64
+    /// The page box in output coordinates.
+    box: Box4
+}
+
+pub fn page_geometry(media: Box4, rotate: i64, rules: Rules) -> PageGeometry {
+    let x0 = media.x0
+    let y0 = media.y0
+    let x1 = media.x1
+    let y1 = media.y1
+    if rules.has(RULE_BOX_ORDER) {
+        x0 = std.f64.min(media.x0, media.x1)
+        x1 = std.f64.max(media.x0, media.x1)
+        y0 = std.f64.min(media.y0, media.y1)
+        y1 = std.f64.max(media.y0, media.y1)
+    }
+    let matrix = if rotate == 90 {
+        Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, e: 0.0 - y0, f: x1 }
+    } else if rotate == 180 {
+        Matrix { a: -1.0, b: 0.0, c: 0.0, d: -1.0, e: x1, f: y1 }
+    } else if rotate == 270 {
+        Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: y1, f: 0.0 - x0 }
+    } else {
+        Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0 - x0, f: 0.0 - y0 }
+    }
+    let low_x = std.f64.min(media.x0, media.x1)
+    let high_x = std.f64.max(media.x0, media.x1)
+    let low_y = std.f64.min(media.y0, media.y1)
+    let high_y = std.f64.max(media.y0, media.y1)
+    let turned = rotate == 90 || rotate == 270
+    let a0 = if turned { low_y } else { low_x }
+    let b0 = if turned { low_x } else { low_y }
+    let a1 = if turned { high_y } else { high_x }
+    let b1 = if turned { high_x } else { high_y }
+    let width = a1 - a0
+    let height = b1 - b0
+    if rules.has(RULE_PAGE_ORIGIN) {
+        PageGeometry { matrix, width, height, x_shift: 0.0, y_shift: 0.0, box: Box4 { x0: 0.0, y0: 0.0, x1: width, y1: height } }
+    } else {
+        PageGeometry { matrix, width, height, x_shift: a0, y_shift: height - b1, box: Box4 { x0: a0, y0: 0.0 - b0, x1: a1, y1: height - b0 } }
+    }
+}
+
+/// A device-space box (y up) in output coordinates: `y0` is the top.
+@inline
+pub fn PageGeometry.output(g: PageGeometry, x_low: f64, y_low: f64, x_high: f64, y_high: f64) -> Box4 {
+    Box4 {
+        x0: x_low + g.x_shift,
+        y0: (g.height - y_high) + g.y_shift,
+        x1: x_high + g.x_shift,
+        y1: (g.height - y_low) + g.y_shift,
+    }
+}

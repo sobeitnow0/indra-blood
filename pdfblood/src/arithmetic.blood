@@ -1,0 +1,98 @@
+// The adaptive binary arithmetic decoder that JPEG 2000 (T.800 annex C) and JBIG2 (T.88 annex E) share.
+namespace pdfblood
+
+/// T.800 table C.2: probability, next state after the likely and the unlikely symbol, and whether
+/// the likely symbol changes then.
+const MQ_VALUE: [u32; 47] = [
+    0x5601u32, 0x3401, 0x1801, 0x0ac1, 0x0521, 0x0221, 0x5601, 0x5401, 0x4801, 0x3801, 0x3001, 0x2401, 0x1c01, 0x1601, 0x5601, 0x5401,
+    0x5101, 0x4801, 0x3801, 0x3401, 0x3001, 0x2801, 0x2401, 0x2201, 0x1c01, 0x1801, 0x1601, 0x1401, 0x1201, 0x1101, 0x0ac1, 0x09c1,
+    0x08a1, 0x0521, 0x0441, 0x02a1, 0x0221, 0x0141, 0x0111, 0x0085, 0x0049, 0x0025, 0x0015, 0x0009, 0x0005, 0x0001, 0x5601,
+]
+const MQ_LIKELY: [u8; 47] = [
+    1u8, 2, 3, 4, 5, 38, 7, 8, 9, 10, 11, 12, 13, 29, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+    42, 43, 44, 45, 45, 46,
+]
+const MQ_UNLIKELY: [u8; 47] = [
+    1u8, 6, 9, 12, 29, 33, 6, 14, 14, 14, 17, 18, 20, 21, 14, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+    38, 39, 40, 41, 42, 43, 46,
+]
+
+@derive(Copy)
+pub struct ArithmeticReader {
+    at: u64
+    end: u64
+    c: u32
+    a: u32
+    count: u32
+}
+
+pub fn ArithmeticReader.new() -> ArithmeticReader {
+    ArithmeticReader { at: 0, end: 0, c: 0, a: 0, count: 0 }
+}
+
+/// Starts on the bytes from `from` to `end`.
+pub fn ArithmeticReader.start(mut r: ArithmeticReader, d: [u8], from: u64, end: u64) {
+    r.at = from
+    r.end = end
+    r.c = (if from < end { d[from].to_u32() } else { 0xff }) << 16
+    r.next_byte(d)
+    r.c <<= 7
+    r.count -= 7
+    r.a = 0x8000
+}
+
+@overflow(wrap)
+priv fn ArithmeticReader.next_byte(mut r: ArithmeticReader, d: [u8]) {
+    let now = if r.at < r.end { d[r.at] } else { 0xff }
+    let next = if r.at + 1 < r.end { d[r.at + 1] } else { 0xff }
+    if now == 0xff {
+        if next > 0x8f {
+            r.c += 0xff00
+            r.count = 8
+        } else {
+            r.at += 1
+            r.c += next.to_u32() << 9
+            r.count = 7
+        }
+    } else {
+        r.at += 1
+        r.c += next.to_u32() << 8
+        r.count = 8
+    }
+}
+
+/// Decodes one bit in a context, given as `state << 1 | likely symbol`. Returns the context after it,
+/// with the bit on top (`bit << 7`).
+@inline
+@overflow(wrap)
+pub fn ArithmeticReader.decode(mut r: ArithmeticReader, d: [u8], context: u8) -> u8 {
+    let s = (context >> 1).to_u64()
+    let likely = context & 1
+    let q = MQ_VALUE[s]
+    r.a -= q
+    let lower = (r.c >> 16) < q
+    if !lower {
+        r.c -= q << 16
+        if r.a & 0x8000 != 0 {
+            return (likely << 7) | context
+        }
+    }
+    // the larger part goes to the likely symbol
+    let expected = lower == (r.a < q)
+    if lower {
+        r.a = q
+    }
+    while r.a & 0x8000 == 0 {
+        if r.count == 0 {
+            r.next_byte(d)
+        }
+        r.a <<= 1
+        r.c <<= 1
+        r.count -= 1
+    }
+    if expected {
+        return (likely << 7) | (MQ_LIKELY[s] << 1) | likely
+    }
+    let turned = if s == 0 || s == 6 || s == 14 { 1 - likely } else { likely }
+    ((1 - likely) << 7) | (MQ_UNLIKELY[s] << 1) | turned
+}

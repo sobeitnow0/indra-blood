@@ -1,0 +1,76 @@
+// Pictures of every codec against the samples they must give (tools/gen_decoder_cases.py writes them, and says where the
+// answers come from).
+namespace pdfblood
+
+/// Compares every picture of a file that carries its answer. Says which ones are off, or that there were too few.
+priv fn wrong_pictures(name: str, count: u64) -> str needs { std.sys.Fs } {
+    let path: str = "tests/pictures/$name.pdf"
+    let data = std.sys.Fs.read(path) catch { _ => return "no such file" }
+    let doc = Document.empty()
+    let _ = open_document(move data, .None, Rules.better(), mut doc) catch { _ => return "not a document" }
+    doc.looks_left = LOOKED_SAMPLES
+    let out: str = ""
+    let seen: u64 = 0
+    for num in 0..doc.xref.len() {
+        let object = doc.load(num)
+        let answer = doc.get(object, "Known")
+        if doc.objs.kind(answer) != .Stream {
+            continue
+        }
+        seen += 1
+        let known = doc.decode_stream(answer, 10_000_000).data
+        let width = (doc.get_int(object, "KnownWidth") ?? 0).to_u64()
+        let title = text_up_to(doc.objs.bytes(doc.get(object, "Title")), 100)
+        let .Some(grey) = picture_grey(mut doc, object, (doc.get_int(object, "Least") ?? 0).to_u64()) else {
+            out.push("$title: nothing\n")
+            continue
+        }
+        let wide = grey.width
+        let samples = grey.data.len()
+        if wide != width || samples < known.len() {
+            let expected = known.len()
+            out.push("$title: $samples samples in rows of $wide, not $expected of $width\n")
+            continue
+        }
+        let sum: u64 = 0
+        let most: i64 = 0
+        for i in 0..known.len() {
+            let off = std.i64.abs(known[i].to_i64() - grey.data[i].to_i64())
+            sum += off.to_u64()
+            most = if off > most { off } else { most }
+        }
+        let mean = sum * 100 / known.len()
+        if mean > (doc.get_int(object, "Mean") ?? 0).to_u64() || most > (doc.get_int(object, "Most") ?? 0) {
+            out.push("$title: off by $mean hundredths, at most $most\n")
+        }
+    }
+    if seen != count {
+        out.push("$seen pictures\n")
+    }
+    out
+}
+
+test "JPEG pictures give the samples of libjpeg-turbo" {
+    let wrong = provide { std.sys.Host } { wrong_pictures("jpeg", 18) }
+    assert wrong == ""
+}
+
+test "JPEG 2000 pictures give the samples of OpenJPEG" {
+    let wrong = provide { std.sys.Host } { wrong_pictures("jpeg2000", 29) }
+    assert wrong == ""
+}
+
+test "fax pictures give the samples that went in" {
+    let wrong = provide { std.sys.Host } { wrong_pictures("fax", 16) }
+    assert wrong == ""
+}
+
+test "JBIG2 pictures give the samples that went in" {
+    let wrong = provide { std.sys.Host } { wrong_pictures("jbig2", 42) }
+    assert wrong == ""
+}
+
+test "pictures without a codec give their brightness" {
+    let wrong = provide { std.sys.Host } { wrong_pictures("raw", 25) }
+    assert wrong == ""
+}

@@ -1,0 +1,812 @@
+// Finds the pictures that the pages of a document draw: named ones and those written inside the content, also in forms,
+// patterns, masks and annotations, each once, with all the places where it is drawn.
+//
+// The content is read for this alone: text and paths are passed over, which takes a fraction of the time of reading the page.
+namespace pdfblood
+
+/// One drawing of a picture.
+@derive(Copy)
+pub struct Placement {
+    /// Page number from 0, and which of the pictures.
+    page: u32
+    picture: u32
+    /// From the unit square to the page as it is shown, y down.
+    matrix: Matrix
+    /// One tile of a pattern that repeats it.
+    tiled: bool
+    /// Not seen itself: it says how opaque something else is.
+    in_mask: bool
+}
+
+/// A picture of the file. For a stencil, together with the colour it is painted in.
+@derive(Copy)
+pub struct Found {
+    /// The stream, or the dictionary of one written inside the content, whose data is `written[inline - 1]`.
+    dict: u32
+    inline: u32
+    /// Where the names of its colour spaces are looked up.
+    resources: u32
+    paint: [u8; 3]
+    /// The colour is a pattern, or not known: `paint` is black instead.
+    guessed: bool
+}
+
+pub struct Gallery {
+    found: Vec<Found> = []
+    drawn: Vec<Placement> = []
+    written: Vec<Vec<u8>> = []
+    written_bytes: u64 = 0
+    /// By stream, place in it and colour, all mixed: what is found has to be compared.
+    known: Map<u64, u64> = []
+    /// Of each picture found, its stream and place in it, and its colour.
+    keys: Vec<(u64, u64)> = []
+    /// Drawn on layers that are off.
+    hidden: u64 = 0
+    /// Forms that draw no pictures, by the form and the resources it uses.
+    barren: Map<u64, bool> = []
+    spaces: Map<u64, u64> = []
+    space_list: Vec<Option<Space>> = []
+    /// What the page in hand lacks.
+    damaged: bool = false
+    limited: bool = false
+}
+
+/// Drawings of pictures in one file: a map can have a hundred thousand.
+const MAX_DRAWN: u64 = 2_000_000
+/// Bytes of pictures written inside the content that are kept.
+const MAX_WRITTEN: u64 = 268_435_456
+
+const COLOUR_GREY: u8 = 1
+const COLOUR_RGB: u8 = 3
+const COLOUR_CMYK: u8 = 4
+/// In the space `Pen.space`.
+const COLOUR_OTHER: u8 = 5
+
+@derive(Copy)
+priv struct Pen {
+    ctm: Matrix
+    colour: u8
+    space: u32
+    count: u8
+    v: [f64; 4]
+    /// The patterns that fills and outlines are painted with.
+    fill: u32
+    line: u32
+}
+
+/// A stream being read: a page's, or that of a form, a pattern or an appearance.
+priv struct Walk {
+    data: u64
+    pos: u64
+    resources: u32
+    /// Where patterns take their measure from.
+    base: Matrix
+    saved: Pen
+    pens: u64
+    form: u32
+    key: u64
+    /// `Walker.events` when it began.
+    events: u64
+    marks: u64
+    off: u64
+    off_forms: u64
+    tiled: bool
+    in_mask: bool
+}
+
+priv struct Walker {
+    page: u32
+    geometry: PageGeometry
+    pen: Pen
+    pens: Vec<Pen> = []
+    walks: Vec<Walk> = []
+    streams: Vec<Vec<u8>> = []
+    /// Decoded already on this page, by stream.
+    stream_of: Map<u64, u64> = []
+    content: u64 = 0
+    /// Where the operands of the next operator start.
+    starts: Vec<u64> = []
+    /// The last name read, and the one before.
+    name: Vec<u8> = []
+    before: Vec<u8> = []
+    names: u64 = 0
+    forms: u64 = 0
+    tokens: u64 = 0
+    /// Pictures met, whatever became of them, and all else that would have to happen again.
+    events: u64 = 0
+    marks: u64 = 0
+    off_marks: Vec<u64> = []
+    off_forms: u64 = 0
+    /// Patterns painted already, by pattern and measure.
+    painted: Map<u64, bool> = []
+    stop: bool = false
+}
+
+priv fn first_pen(ctm: Matrix) -> Pen {
+    Pen { ctm, colour: COLOUR_GREY, space: 0, count: 1, v: [0.0f64; 4], fill: 0, line: 0 }
+}
+
+/// Adds the pictures of a page. `g.damaged` and `g.limited` say whether some may be missing.
+pub fn Gallery.page(mut g: Gallery, mut doc: Document, info: PageRef, number: u64) {
+    g.damaged = info.damaged
+    g.limited = false
+    let broken = doc.broken_hits
+    let limits = doc.limit_hits
+    let geometry = page_geometry(info.media, info.rotate, doc.rules)
+    let w = Walker { page: number.to_u32(), geometry, pen: first_pen(geometry.matrix) }
+    let content = w.contents(mut doc, info.dict, mut g)
+    if may_draw(mut doc, info.resources, content.view_of()) {
+        w.streams.push(move content)
+        w.walks.push(Walk { data: 0, pos: 0, resources: info.resources, base: w.pen.ctm, saved: w.pen, pens: 0, form: 0, key: 0, events: 0, marks: 0, off: 0, off_forms: 0, tiled: false, in_mask: false })
+        w.run(mut doc, mut g)
+    }
+    w.appearances(mut doc, info, mut g)
+    g.damaged = g.damaged || doc.broken_hits != broken
+    g.limited = g.limited || doc.limit_hits != limits || doc.work_left == 0
+}
+
+/// Whether a page can draw a picture at all: most pages of books have none.
+priv fn may_draw(mut doc: Document, resources: u32, content: [u8]) -> bool {
+    let dict = doc.resolve(resources)
+    for kind in ["XObject", "Pattern", "ExtGState"] {
+        if doc.objs.dict_len(doc.get(dict, kind)) > 0 {
+            return true
+        }
+    }
+    // names of resources that are missing are to be reported
+    std.bytes.find(content, 0, content.len(), b"ID") < content.len() || std.bytes.find(content, 0, content.len(), b"Do") < content.len()
+}
+
+/// Decodes a stream of content to the end of `into`.
+priv fn Walker.decode(mut w: Walker, mut doc: Document, h: u32, mut into: Vec<u8>, mut g: Gallery) {
+    let most = doc.limits.content
+    let room = std.num.min(if w.content > most { 0 } else { most - w.content }, doc.limits.stream)
+    let decoded = doc.decode_stream(h, room)
+    if decoded.status & DECODE_LIMIT != 0 {
+        g.limited = true
+    }
+    if decoded.status & (DECODE_DAMAGED | DECODE_UNSUPPORTED) != 0 {
+        g.damaged = true
+        if decoded.data.len() == 0 {
+            decoded.data = doc.before_break(h, room)
+        }
+    }
+    w.content += decoded.data.len()
+    if into.len() == 0 {
+        into = std.mem.replace(mut decoded.data, [])
+    } else {
+        into.push_bytes(decoded.data.view_of())
+    }
+}
+
+/// The page's own content, its parts joined.
+priv fn Walker.contents(mut w: Walker, mut doc: Document, page: u32, mut g: Gallery) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let contents = doc.get(page, "Contents")
+    if doc.objs.kind(contents) == .Stream {
+        w.decode(mut doc, contents, mut out, mut g)
+        return out
+    }
+    for i in 0..std.num.min(doc.objs.array_len(contents), 100_000) {
+        let part = doc.item(contents, i)
+        if doc.objs.kind(part) != .Stream {
+            g.damaged = true
+            continue
+        }
+        w.decode(mut doc, part, mut out, mut g)
+        out.push('\n')
+    }
+    out
+}
+
+priv fn Walker.appearances(mut w: Walker, mut doc: Document, info: PageRef, mut g: Gallery) {
+    let list = doc.get(info.dict, "Annots")
+    let count = doc.objs.array_len(list)
+    if count > MAX_ANNOTATIONS {
+        g.limited = true
+        count = MAX_ANNOTATIONS
+    }
+    let interactive = doc.get(doc.resolve(doc.root), "AcroForm")
+    let shared = doc.get(interactive, "DR")
+    for i in 0..count {
+        if !doc.spend(NOTE_WORK) || w.stop {
+            break
+        }
+        let named = doc.objs.item(list, i)
+        if doc.leads_nowhere(named) {
+            continue
+        }
+        let note = doc.resolve(named)
+        if doc.objs.lookup(note, "AP") == 0 || !is_shown(mut doc, note) {
+            continue
+        }
+        let layer = doc.objs.lookup(note, "OC")
+        let form = appearance_of(mut doc, note)
+        let corners = doc.get(note, "Rect")
+        let .Some(rect) = rectangle(mut doc, corners) else { continue }
+        if form == 0 {
+            continue
+        }
+        let sides = doc.get(form, "BBox")
+        let box = rectangle(mut doc, sides) ?? Box4 { x0: 0.0, y0: 0.0, x1: rect.x1 - rect.x0, y1: rect.y1 - rect.y0 }
+        let own = doc.get(form, "Matrix")
+        let .Some(place) = fitted(box, doc.matrix(own) ?? Matrix.identity(), rect) else { continue }
+        w.pen = first_pen(place.then(w.geometry.matrix))
+        w.pens.clear()
+        w.marks = 0
+        w.off_marks.clear()
+        w.off_forms = if layer != 0 && !doc.shows(layer) { 1 } else { 0 }
+        w.enter(mut doc, form, if doc.objs.dict_len(shared) > 0 { shared } else { info.resources }, false, false, mut g)
+        w.run(mut doc, mut g)
+    }
+}
+
+/// Starts on the stream of a form (or a pattern), under the pen as it is now.
+priv fn Walker.enter(mut w: Walker, mut doc: Document, form: u32, resources: u32, tiled: bool, in_mask: bool, mut g: Gallery) {
+    for i in 0..w.walks.len() {
+        if w.walks[i].form == form {
+            return
+        }
+    }
+    let own = doc.get(form, "Resources")
+    let inner = if doc.objs.dict_len(own) > 0 { own } else { resources }
+    let key = form.to_u64() << 32 | inner.to_u64()
+    if g.barren.contains(key) {
+        return
+    }
+    if w.walks.len() > MAX_FORM_DEPTH || w.forms >= MAX_FORMS {
+        g.limited = true
+        return
+    }
+    w.forms += 1
+    let data: u64 = 0
+    if w.stream_of.lookup(form.to_u64()) is .Some(i) {
+        data = i
+    } else {
+        let bytes: Vec<u8> = []
+        w.decode(mut doc, form, mut bytes, mut g)
+        data = w.streams.len()
+        w.streams.push(move bytes)
+        w.stream_of.insert(form.to_u64(), data)
+    }
+    if !doc.spend(w.streams[data].len()) {
+        g.limited = true
+        w.stop = true
+        return
+    }
+    let saved = w.pen
+    let matrix = doc.get(form, "Matrix")
+    w.pen.ctm = (doc.matrix(matrix) ?? Matrix.identity()).then(saved.ctm)
+    let last = w.walks.len()
+    w.walks.push(Walk {
+        data,
+        pos: 0,
+        resources: inner,
+        base: w.pen.ctm,
+        saved,
+        pens: w.pens.len(),
+        form,
+        key,
+        events: w.events,
+        marks: w.marks,
+        off: w.off_marks.len(),
+        off_forms: w.off_forms,
+        tiled: tiled || (last > 0 && w.walks[last - 1].tiled),
+        in_mask: in_mask || (last > 0 && w.walks[last - 1].in_mask),
+    })
+    let layer = doc.objs.lookup(form, "OC")
+    if layer != 0 && !doc.shows(layer) {
+        w.off_forms += 1
+    }
+}
+
+priv fn Walker.run(mut w: Walker, mut doc: Document, mut g: Gallery) {
+    while w.walks.len() > 0 && !w.stop {
+        let top = w.walks.len() - 1
+        let index = w.walks[top].data
+        let data = std.mem.replace(mut w.streams[index], [])
+        let whole = w.read(data.view_of(), top, mut doc, mut g)
+        w.streams[index] = move data
+        if !whole {
+            // something was entered: it comes first
+            continue
+        }
+        let done = w.walks[top].events == w.events
+        if w.walks[top].form != 0 && done && !g.damaged && !g.limited {
+            g.barren.insert(w.walks[top].key, true)
+        }
+        w.pen = w.walks[top].saved
+        w.pens.truncate(w.walks[top].pens)
+        w.marks = w.walks[top].marks
+        w.off_marks.truncate(w.walks[top].off)
+        w.off_forms = w.walks[top].off_forms
+        w.walks.truncate(top)
+    }
+    w.walks.clear()
+}
+
+/// The place after a string whose `(` stands before `from`.
+priv fn string_end(d: [u8], from: u64) -> u64 {
+    let depth: u64 = 1
+    let i = from
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c == '\\' {
+            i += 1
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+    }
+    std.num.min(i, d.len())
+}
+
+/// The `count` numbers that end the operands; false when there are fewer.
+priv fn Walker.numbers(w: Walker, d: [u8], count: u64, mut v: [f64; 6]) -> bool {
+    let n = w.starts.len()
+    if n < count {
+        return false
+    }
+    for k in 0..count {
+        let found = read_number(d, w.starts[n - count + k])
+        if !found.ok {
+            return false
+        }
+        v[k] = found.value_of()
+    }
+    true
+}
+
+/// Reads on in the stream of walk `top`. True at its end, false when another one was entered.
+priv fn Walker.read(mut w: Walker, d: [u8], top: u64, mut doc: Document, mut g: Gallery) -> bool {
+    let i = w.walks[top].pos
+    let resources = w.walks[top].resources
+    let floor = w.walks[top].pens
+    let depth = w.walks.len()
+    w.starts.clear()
+    w.names = 0
+    while i < d.len() {
+        let c = d[i]
+        if is_digit(c) || c == '-' || c == '.' || c == '+' {
+            // only the last operands count
+            if w.starts.len() >= 64 {
+                w.starts.clear()
+            }
+            w.starts.push(i)
+            i += 1
+            while i < d.len() && (is_digit(d[i]) || d[i] == '.') {
+                i += 1
+            }
+            continue
+        }
+        if is_content_space(c) {
+            i += 1
+            continue
+        }
+        w.tokens += 1
+        if w.tokens > MAX_TOKENS {
+            g.limited = true
+            w.stop = true
+            return true
+        }
+        if c == '/' {
+            std.mem.swap(mut w.name, mut w.before)
+            w.name.clear()
+            i = read_name(d, i + 1, mut w.name)
+            w.names += 1
+            continue
+        }
+        if c == '(' {
+            i = string_end(d, i + 1)
+            continue
+        }
+        if c == '<' && at(d, i + 1) != '<' {
+            while i < d.len() && d[i] != '>' {
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c == '%' {
+            i = line_end(d, i)
+            continue
+        }
+        if !is_letter(c) && c != '\'' && c != '"' {
+            i += 1
+            continue
+        }
+        let end = if is_letter(c) { keyword_end(d, i) } else { i + 1 }
+        let key: u64 = 0
+        if end - i <= 5 {
+            for b in d[i..end] {
+                key = key << 8 | b.to_u64()
+            }
+        }
+        i = end
+        w.operator(key, d, mut i, floor, resources, mut doc, mut g)
+        w.starts.clear()
+        w.names = 0
+        if w.walks.len() != depth {
+            w.walks[top].pos = i
+            return false
+        }
+        if w.stop {
+            return true
+        }
+    }
+    true
+}
+
+/// One operator, its bytes as one number. `i` is the place after it.
+priv fn Walker.operator(mut w: Walker, key: u64, d: [u8], mut i: u64, floor: u64, resources: u32, mut doc: Document, mut g: Gallery) {
+    let v: [f64; 6] = [0.0f64; 6]
+    match key {
+        // q Q cm
+        0x71 => if w.pens.len() < MAX_SAVED_STATES {
+            w.pens.push(w.pen)
+        } else {
+            g.limited = true
+        }
+        0x51 => if w.pens.len() > floor {
+            w.pen = w.pens[w.pens.len() - 1]
+            w.pens.truncate(w.pens.len() - 1)
+        }
+        0x636d => if w.numbers(d, 6, mut v) {
+            w.pen.ctm = Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }.then(w.pen.ctm)
+        }
+        // Do BI gs
+        0x446f => if w.names > 0 {
+            w.draw(resources, mut doc, mut g)
+        }
+        0x4249 => i = w.written(d, i, resources, mut doc, mut g)
+        0x6773 => if w.names > 0 {
+            w.state(resources, mut doc, mut g)
+        }
+        // g rg k
+        0x67 => if w.numbers(d, 1, mut v) {
+            w.colour(COLOUR_GREY, 1, v)
+        }
+        0x7267 => if w.numbers(d, 3, mut v) {
+            w.colour(COLOUR_RGB, 3, v)
+        }
+        0x6b => if w.numbers(d, 4, mut v) {
+            w.colour(COLOUR_CMYK, 4, v)
+        }
+        // cs sc scn
+        0x6373 => if w.names > 0 {
+            w.pen.fill = 0
+            w.pen.count = 0
+            w.pen.colour = COLOUR_OTHER
+            let n: [u8] = w.name.view_of()
+            if same_bytes(n, "DeviceGray") || same_bytes(n, "DeviceRGB") || same_bytes(n, "DeviceCMYK") {
+                let parts: u8 = if same_bytes(n, "DeviceGray") { 1 } else if same_bytes(n, "DeviceRGB") { 3 } else { 4 }
+                w.colour(parts, parts, [0.0f64, 0.0, 0.0, 1.0, 0.0, 0.0])
+            } else {
+                let broken = doc.broken_hits
+                w.pen.space = resource(mut doc, resources, "ColorSpace", n)
+                doc.broken_hits = broken
+            }
+        }
+        0x7363 | 0x73636e => {
+            let n = std.num.min(w.starts.len(), 6)
+            if w.names > 0 {
+                w.pen.fill = w.pattern(resources, mut doc)
+            } else {
+                w.pen.fill = 0
+            }
+            if w.numbers(d, n, mut v) {
+                w.pen.count = (if w.starts.len() > 4 { 255 } else { n }).to_u8()
+                for k in 0u64..4 {
+                    w.pen.v[k] = v[k]
+                }
+            }
+        }
+        // SCN
+        0x53434e => w.pen.line = if w.names > 0 { w.pattern(resources, mut doc) } else { 0 }
+        0x4353 | 0x47 | 0x5247 | 0x4b => w.pen.line = 0
+        // f F f* B B* b b* and the operators that show text
+        0x66 | 0x46 | 0x662a | 0x42 | 0x422a | 0x62 | 0x622a | 0x546a | 0x544a | 0x27 | 0x22 => if w.pen.fill != 0 {
+            w.paint(w.pen.fill, resources, mut doc, mut g)
+        }
+        // S s
+        0x53 | 0x73 => if w.pen.line != 0 {
+            w.paint(w.pen.line, resources, mut doc, mut g)
+        }
+        // BMC BDC EMC
+        0x424d43 => w.marks += 1
+        0x424443 => {
+            w.marks += 1
+            if w.names >= 2 && same_bytes(w.before.view_of(), "OC") {
+                let broken = doc.broken_hits
+                let group = resource(mut doc, resources, "Properties", w.name.view_of())
+                doc.broken_hits = broken
+                if group != 0 && !doc.shows(group) && w.off_marks.len() < MAX_SAVED_STATES {
+                    w.off_marks.push(w.marks)
+                }
+            }
+        }
+        0x454d43 => {
+            let n = w.off_marks.len()
+            if n > 0 && w.off_marks[n - 1] == w.marks {
+                w.off_marks.truncate(n - 1)
+            }
+            w.marks -= if w.marks > 0 { 1 } else { 0 }
+        }
+        _ => {}
+    }
+}
+
+priv fn Walker.colour(mut w: Walker, kind: u8, count: u8, v: [f64; 6]) {
+    w.pen.fill = 0
+    w.pen.colour = kind
+    w.pen.count = count
+    for k in 0u64..4 {
+        w.pen.v[k] = v[k]
+    }
+}
+
+/// The tiling pattern of the last name; 0 for a shading, which holds no pictures.
+priv fn Walker.pattern(w: Walker, resources: u32, mut doc: Document) -> u32 {
+    let broken = doc.broken_hits
+    let entry = resource(mut doc, resources, "Pattern", w.name.view_of())
+    let found = doc.resolve(entry)
+    doc.broken_hits = broken
+    if doc.objs.kind(found) == .Stream { found } else { 0 }
+}
+
+/// Something is painted with a pattern: its tile is read, once for each measure.
+priv fn Walker.paint(mut w: Walker, pattern: u32, resources: u32, mut doc: Document, mut g: Gallery) {
+    let base = w.walks[w.walks.len() - 1].base
+    let measure = [base.a, base.b, base.c, base.d, base.e, base.f]
+    let mixed = pattern.to_u64()
+    for m in measure {
+        mixed = std.hash.wymix(mixed ^ m.to_bits(), 0x9e3779b97f4a7c15)
+    }
+    if w.painted.contains(mixed) {
+        return
+    }
+    w.painted.insert(mixed, true)
+    // the colour of a pattern that has none is the one given with it
+    let pen = w.pen
+    w.events += 1
+    w.pen.ctm = base
+    w.pen.fill = 0
+    w.pen.line = 0
+    if doc.get_int(pattern, "PaintType") is .Some(1) {
+        w.pen = first_pen(base)
+    }
+    let before = w.walks.len()
+    w.enter(mut doc, pattern, resources, true, false, mut g)
+    if w.walks.len() > before {
+        w.walks[before].saved = pen
+    } else {
+        w.pen = pen
+    }
+}
+
+/// A graphics state can bring a mask, which may be made of a picture.
+priv fn Walker.state(mut w: Walker, resources: u32, mut doc: Document, mut g: Gallery) {
+    let broken = doc.broken_hits
+    let entry = resource(mut doc, resources, "ExtGState", w.name.view_of())
+    let mask = doc.get(doc.resolve(entry), "SMask")
+    let group = doc.get(mask, "G")
+    doc.broken_hits = broken
+    if doc.objs.kind(group) == .Stream {
+        w.enter(mut doc, group, resources, false, true, mut g)
+    }
+}
+
+/// `Do`.
+priv fn Walker.draw(mut w: Walker, resources: u32, mut doc: Document, mut g: Gallery) {
+    if doc.work_left == 0 {
+        g.limited = true
+        w.stop = true
+        return
+    }
+    let entry = resource(mut doc, resources, "XObject", w.name.view_of())
+    // some forms leave names out of their own resources that the page around them has
+    let k = w.walks.len()
+    while entry == 0 && k > 0 {
+        k -= 1
+        entry = resource(mut doc, w.walks[k].resources, "XObject", w.name.view_of())
+    }
+    let object = doc.resolve(entry)
+    if doc.objs.kind(object) != .Stream {
+        g.damaged = true
+        w.events += 1
+        return
+    }
+    let subtype = doc.get(object, "Subtype")
+    if doc.objs.is_name(subtype, "Form") {
+        w.enter(mut doc, object, resources, false, false, mut g)
+        return
+    }
+    if !doc.objs.is_name(subtype, "Image") {
+        if !doc.objs.is_name(subtype, "PS") {
+            g.damaged = true
+        }
+        return
+    }
+    let layer = doc.objs.lookup(object, "OC")
+    let off = layer != 0 && !doc.shows(layer)
+    w.place(Found { dict: object, inline: 0, resources, paint: [0u8; 3], guessed: false }, object.to_u64() << 32, off, mut doc, mut g)
+}
+
+/// Notes a drawing of a picture. `key` tells it from all others.
+priv fn Walker.place(mut w: Walker, found: Found, key: u64, off: bool, mut doc: Document, mut g: Gallery) {
+    w.events += 1
+    if off || w.off_marks.len() > 0 || w.off_forms > 0 {
+        g.hidden += 1
+        return
+    }
+    if g.drawn.len() >= MAX_DRAWN {
+        g.limited = true
+        w.stop = true
+        return
+    }
+    let picture = found
+    let colour: u64 = 0
+    if doc.objs.boolean(doc.get(found.dict, "ImageMask")) ?? false {
+        let paint = w.paint_of(mut doc, mut g)
+        picture.paint = paint ?? [0u8; 3]
+        picture.guessed = paint is .None
+        colour = 1 << 24 | picture.paint[0].to_u64() << 16 | picture.paint[1].to_u64() << 8 | picture.paint[2].to_u64()
+    }
+    let index = g.found.len()
+    let mixed = std.hash.wymix(key ^ 0x9e3779b97f4a7c15, colour ^ 0xe7037ed1a0b428db)
+    if g.known.lookup(mixed) is .Some(i) && g.keys[i].0 == key && g.keys[i].1 == colour {
+        index = i
+    } else {
+        g.found.push(picture)
+        g.keys.push((key, colour))
+        g.known.insert(mixed, index)
+    }
+    let top = w.walks[w.walks.len() - 1]
+    g.drawn.push(Placement { page: w.page, picture: index.to_u32(), matrix: picture_matrix(w), tiled: top.tiled, in_mask: top.in_mask })
+    if picture.guessed && w.pen.fill != 0 {
+        w.paint(w.pen.fill, found.resources, mut doc, mut g)
+    }
+}
+
+/// The pen's matrix with the shift and the direction of the output's coordinates.
+priv fn picture_matrix(w: Walker) -> Matrix {
+    let g = w.geometry
+    w.pen.ctm.then(Matrix { a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: g.x_shift, f: g.height + g.y_shift })
+}
+
+/// The colour that stencils are painted in now; nothing for a pattern or a space that cannot be read.
+priv fn Walker.paint_of(w: Walker, mut doc: Document, mut g: Gallery) -> Option<[u8; 3]> {
+    let p = w.pen
+    if p.fill != 0 {
+        return .None
+    }
+    if p.colour != COLOUR_OTHER {
+        let family = if p.colour == COLOUR_GREY { SPACE_GREY } else if p.colour == COLOUR_RGB { SPACE_RGB } else { SPACE_CMYK }
+        return .Some(Space.plain(family).rgb(p.v))
+    }
+    let index = g.space_list.len()
+    if g.spaces.lookup(p.space.to_u64()) is .Some(i) {
+        index = i
+    } else {
+        let broken = doc.broken_hits
+        g.space_list.push(if p.space == 0 { .None } else { read_space(mut doc, p.space, 0, 0) })
+        doc.broken_hits = broken
+        g.spaces.insert(p.space.to_u64(), index)
+    }
+    let .Some(space) = g.space_list[index] else { return .None }
+    if p.count == 0 {
+        // the first colour of a space: no light, but all of an ink
+        let v: [f64; 32] = [if space.family == SPACE_INKS || space.family == SPACE_BLACK { 1.0f64 } else { 0.0 }; 32]
+        v[3] = 1.0
+        return .Some(space.rgb(v[0..space.parts]))
+    }
+    if p.count.to_u64() != space.parts {
+        return .None
+    }
+    .Some(space.rgb(p.v[0..space.parts]))
+}
+
+/// The full names of what the entries of a picture inside the content are called there (ISO 32000 table 91).
+const SHORT_KEYS: str = "BPC BitsPerComponent CS ColorSpace D Decode DP DecodeParms F Filter H Height IM ImageMask I Interpolate W Width L Length"
+
+/// A picture written inside the content, whose entries start at `from`. Returns the place after it.
+priv fn Walker.written(mut w: Walker, d: [u8], from: u64, resources: u32, mut doc: Document, mut g: Gallery) -> u64 {
+    // where both the short and the full name of an entry are there the full one counts: the last is looked up
+    let entries: Vec<Entry> = []
+    let full: Vec<Entry> = []
+    let i = from
+    let name: Vec<u8> = []
+    while true {
+        i = skip_space(d, i)
+        if i >= d.len() {
+            g.damaged = true
+            return d.len()
+        }
+        if d[i] == 'I' && at(d, i + 1) == 'D' {
+            i += 2
+            break
+        }
+        if d[i] != '/' || entries.len() + full.len() > 100 {
+            i += 1
+            continue
+        }
+        name.clear()
+        i = read_name(d, i + 1, mut name)
+        let p = Parser.new(i)
+        let value = p.value(d, mut doc.objs)
+        i = std.num.max(p.pos, i)
+        let short = name.len() <= 3
+        if short {
+            let words = SHORT_KEYS.split(" ")
+            for k in 0..words.len() / 2 {
+                if same_bytes(name.view_of(), words[2 * k]) {
+                    name = std.bytes.of_str(words[2 * k + 1])
+                    break
+                }
+            }
+        }
+        let key = doc.objs.add_bytes(.Name, name.view_of())
+        let node = doc.objs.node(key)
+        let entry = Entry { key: node.a, key_len: node.b, val: value }
+        if short {
+            entries.push(entry)
+        } else {
+            full.push(entry)
+        }
+    }
+    for entry in full {
+        entries.push(entry)
+    }
+    let dict = doc.objs.add_dict(entries.view_of())
+    let filter = doc.get(dict, "Filter")
+    if doc.objs.kind(filter) == .Array {
+        filter = doc.item(filter, 0)
+    }
+    let first = doc.objs.bytes(filter).to_vec()
+    let space = doc.get(dict, "ColorSpace")
+    if doc.objs.kind(space) == .Array {
+        space = doc.item(space, 0)
+    }
+    let space_name = doc.objs.bytes(space).to_vec()
+    let image = InlineImage {
+        width: std.num.max(doc.get_int(dict, "Width") ?? 0, 0).to_u64(),
+        height: std.num.max(doc.get_int(dict, "Height") ?? 0, 0).to_u64(),
+        bits: std.num.max(doc.get_int(dict, "BitsPerComponent") ?? 8, 0).to_u64(),
+        parts: if space_name.len() > 0 { parts_of(mut doc, resources, space_name.view_of()) } else { 0 },
+        mask: doc.objs.boolean(doc.get(dict, "ImageMask")) ?? false,
+        length: std.num.max(doc.get_int(dict, "Length") ?? 0, 0).to_u64(),
+        filter: if first.len() > 0 { filter_code(first.view_of()) } else { 0 },
+        jpeg: same_bytes(first.view_of(), "DCT") || same_bytes(first.view_of(), "DCTDecode"),
+    }
+    let found = inline_end(mut doc, d, i, image)
+    // one white space stands between `ID` and the data, or a line end of two bytes
+    let start = std.num.min(i + 1, found.0)
+    if at(d, i) == 13 && at(d, i + 1) == 10 {
+        let plain: Option<u64> = if image.filter == 0 { image.plain_length() } else { .None }
+        let fits = plain is .Some(n) && closing_mark(d, start + n) is .Some(_)
+        start = if fits { start } else { std.num.min(i + 2, found.0) }
+    }
+    let end = if found.0 >= start + 2 { found.0 - 2 } else { start }
+    let top = w.walks.len() - 1
+    let stream = if w.walks[top].form != 0 { w.walks[top].form.to_u64() << 32 } else { 1 << 63 | w.page.to_u64() << 32 }
+    let key = stream | from + 1
+    if g.written_bytes + end - start > MAX_WRITTEN {
+        g.limited = true
+        return found.0
+    }
+    // the same content can be read again
+    let known = g.found.len()
+    g.written.push(d[start..end].to_vec())
+    w.place(Found { dict, inline: g.written.len().to_u32(), resources, paint: [0u8; 3], guessed: false }, key, false, mut doc, mut g)
+    if g.found.len() == known {
+        g.written.truncate(g.written.len() - 1)
+    } else {
+        g.written_bytes += end - start
+    }
+    found.0
+}

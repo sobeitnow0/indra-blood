@@ -1,0 +1,88 @@
+/// Fast-path digital via ohernandezdev/pdfblood:
+/// - Triagem por pagina (`inspect_page`): identifica paginas 100% digitais sem imagens/ruido.
+/// - Extracao ultrarrapida de Markdown e tabelas digitais (~830 pags/s) sem acionar ONNX.
+namespace indra.fast_pdf
+
+pub struct FastDoc {
+    pub doc: pdfblood.Document
+    pub store: pdfblood.FontStore
+    pub opts: pdfblood.Options
+    pub profile: pdfblood.Profile
+    pub pages: Vec<pdfblood.PageRef>
+    pub ready: bool
+}
+
+pub fn empty_fast_doc() -> FastDoc {
+    FastDoc {
+        doc: pdfblood.Document.empty(),
+        store: pdfblood.FontStore.new(),
+        opts: pdfblood.Options { rules: pdfblood.Rules.better() },
+        profile: pdfblood.Profile {},
+        pages: [],
+        ready: false,
+    }
+}
+
+pub fn open_fast_doc(pdf_bytes: Vec<u8>, password: str) -> FastDoc {
+    let opts = pdfblood.Options {
+        command: pdfblood.COMMAND_MARKDOWN,
+        format: pdfblood.FORMAT_PLAIN,
+        rules: pdfblood.Rules.better(),
+    }
+    let pw: Option<Vec<u8>> = if password.len() > 0 {
+        .Some(std.bytes.of_str(password))
+    } else {
+        .None
+    }
+    let doc = pdfblood.Document.empty()
+    let store = pdfblood.FontStore.new()
+    let opened = try pdfblood.open_document(pdf_bytes.clone(), pw, opts.rules, mut doc)
+    if opened is .Err(_) {
+        return FastDoc {
+            doc: move doc,
+            store: move store,
+            opts,
+            profile: pdfblood.Profile {},
+            pages: [],
+            ready: false,
+        }
+    }
+    let tree = doc.page_tree()
+    let page_refs = tree.pages.clone()
+    let profile = pdfblood.survey_document(mut doc, mut store, page_refs.clone(), opts)
+    FastDoc {
+        doc: move doc,
+        store: move store,
+        opts,
+        profile: move profile,
+        pages: move page_refs,
+        ready: true,
+    }
+}
+
+/// Tenta extrair Markdown digital puro para a pagina `p0` (0-based).
+/// Em `force == false` (modo `auto`), so aceita se a pagina for `text`, sem imagens (`images == 0`),
+/// sem camada ruim (`!layer_poor`) e sem areas de OCR pendentes (`areas.len() == 0`).
+pub fn try_fast_markdown(mut fd: FastDoc, p0: u64, force: bool) -> Option<str> {
+    if !fd.ready || p0 >= fd.pages.len() { return .None }
+    let info = fd.pages[p0]
+    let page = pdfblood.read_page(mut fd.doc, mut fd.store, info)
+    if page.failed is .Some(_) { return .None }
+    let insp = pdfblood.inspect_page(mut fd.doc, page, info.dict, false)
+    let is_pure_digital = insp.kind == "text" && insp.images == 0 && !insp.layer_poor && insp.areas.len() == 0 && insp.readable >= 5
+    if !force && !is_pure_digital {
+        return .None
+    }
+    if force && insp.readable == 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let sampled = pdfblood.write_sampled(mut fd.profile, p0, pdfblood.FORMAT_PLAIN, mut out)
+    if sampled is .None {
+        let box = page.geometry.box
+        let res = try pdfblood.markdown_value(mut page, fd.store, fd.opts, box, fd.profile, p0, pdfblood.FORMAT_PLAIN, mut out)
+        if res is .Err(_) { return .None }
+    }
+    let txt = std.text.from_utf8_lossy(out.view_of())
+    if txt.len() == 0 { .None } else { .Some(move txt) }
+}

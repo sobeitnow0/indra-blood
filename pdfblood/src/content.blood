@@ -1,0 +1,2354 @@
+// The content stream interpreter (ISO 32000 §8 and §9): characters, painted paths and images.
+namespace pdfblood
+
+pub const MAX_FORM_DEPTH: u64 = 512
+pub const MAX_FORMS: u64 = 20_000
+pub const MAX_SAVED_STATES: u64 = 100_000
+pub const MAX_CLIPS: u64 = 200_000
+pub const MAX_TOKENS: u64 = 30_000_000
+pub const MAX_PAGE_FONTS: u64 = 4096
+
+/// A character on the page. Its text is `len` bytes of the page's pool from `at`.
+@derive(Copy)
+pub struct Char {
+    at: u32
+    len: u32
+    x0: f64
+    x1: f64
+    top: f64
+    bottom: f64
+    size: f64
+    /// The origin's position across the writing direction, in output coordinates.
+    base: f64
+    upright: bool
+    /// Writing direction on screen: 0 right, 1 up, 2 left, 3 down, 4 slanted, 5 vertical writing.
+    direction: u8
+    font: u32
+    /// `CHAR_UNSEEN` and `CHAR_WHITE`: ways a reader of the page does not see it.
+    shade: u8 = 0
+}
+
+/// Drawn invisibly (render modes 3 and 7, no opacity, under a point in size).
+pub const CHAR_UNSEEN: u8 = 1
+/// Filled in white, or not painted but made a hole for what is painted next (render mode 7): seen only where there is
+/// something else than paper (`take_unseen`).
+pub const CHAR_WHITE: u8 = 2
+/// Wholly outside the CropBox: not on the page that viewers show and printers print.
+pub const CHAR_CROPPED: u8 = 16
+/// Unseen only because its font says it is under a point high.
+pub const CHAR_TINY: u8 = 4
+/// Filled and outlined in one go, as programs do to make a bold face they do not have.
+pub const CHAR_STROKED: u8 = 8
+/// Shown by an annotation or a form field.
+pub const CHAR_NOTE: u8 = 32
+/// Of a stamp, a note or a signature that lies over text of the page: read apart from it.
+pub const CHAR_OVER: u8 = 128
+/// Filled in a colour, not in black, white or grey.
+pub const CHAR_TINTED: u8 = 64
+
+pub const SHAPE_LINE: u8 = 0
+pub const SHAPE_RECT: u8 = 1
+pub const SHAPE_CURVE: u8 = 2
+
+pub const PAINT_FILL: u8 = 1
+pub const PAINT_STROKE: u8 = 2
+pub const PAINT_FILL_WHITE: u8 = 4
+pub const PAINT_STROKE_WHITE: u8 = 8
+pub const PAINT_FILL_CLEAR: u8 = 16
+pub const PAINT_STROKE_CLEAR: u8 = 32
+/// What is painted darkens what lies under it instead of hiding it: overprinted inks, `Multiply`.
+pub const PAINT_DARKEN: u8 = 64
+/// Drawn by an annotation: the border of a field is no rule of a table.
+pub const PAINT_NOTE: u8 = 128
+
+/// A painted subpath. `first` and `count` locate a curve's points.
+@derive(Copy)
+pub struct Shape {
+    kind: u8
+    paint: u8
+    /// A line that runs down to the right.
+    falls: bool
+    /// How wide its outline is drawn, when it is.
+    width: f32
+    x0: f64
+    top: f64
+    x1: f64
+    bottom: f64
+    /// The height in device space, which is not always `bottom - top` to the last bit.
+    height: f64
+    first: u32
+    count: u32
+}
+
+@derive(Copy)
+pub struct Point {
+    x: f64
+    y: f64
+}
+
+/// What an image is made of, as far as it tells a scanned page from a photograph.
+pub const IMAGE_UNKNOWN: u8 = 0
+pub const IMAGE_BILEVEL: u8 = 1
+pub const IMAGE_GRAY: u8 = 2
+pub const IMAGE_COLOUR: u8 = 3
+
+/// An image on the page: the box it covers, in output coordinates.
+@derive(Copy)
+pub struct Picture {
+    area: Box4
+    /// The part of the area that clipping leaves, as a box; empty (`x1 <= x0`) when none is left.
+    seen: Box4
+    kind: u8
+    /// The picture's stream, 0 for one written inside the content.
+    object: u32
+    /// From the unit square to device space.
+    matrix: Matrix
+    /// A stencil painted in white.
+    white: bool
+    darken: bool
+    /// Lets through some of what lies under it: a stencil, or a picture with a mask.
+    sheer: bool
+    /// How many characters were drawn before it: those lie under it.
+    after: u32
+    /// How many shapes were painted before it.
+    over: u32
+}
+
+pub struct PageContent {
+    chars: Vec<Char> = []
+    text: Vec<u8> = []
+    shapes: Vec<Shape> = []
+    points: Vec<Point> = []
+    images: Vec<Picture> = []
+    /// Where a shading or a pattern was painted, which are not looked into: the boxes that clipping left of them.
+    washes: Vec<Box4> = []
+    /// Where curves reach out of the boxes of `shapes`, which go by their ends.
+    bulges: Vec<Box4> = []
+    geometry: PageGeometry
+    /// The page could not be processed at all.
+    failed: Option<PdfError> = Option.None
+    damaged: bool = false
+    limit: bool = false
+    /// The file has more words and shapes than are arranged: this page is given line by line.
+    unordered: bool = false
+    unknown_cmap: bool = false
+    missing_font: str = ""
+    estimated_font: str = ""
+    /// Characters that lie wholly outside the CropBox.
+    outside_crop: u64 = 0
+    /// Values of fields, and notes, that had no appearance and were laid out.
+    unshown_values: u64 = 0
+    /// Characters of annotations that lie outside the box that shows them, and were left out.
+    outside_box: u64 = 0
+    /// Characters on layers that are switched off, which were left out.
+    on_off_layers: u64 = 0
+    /// Field values drawn anew because the file asks for it, and values that are not the ones shown.
+    drawn_anew: u64 = 0
+    stale_values: u64 = 0
+    /// What the CropBox shows, in output coordinates.
+    visible: Option<Box4> = Option.None
+    /// What Markdown leaves out of the page's text or writes in another way.
+    changes: Changes = Changes {}
+    /// What Markdown leaves out because nobody can see it.
+    left_out: Vec<u8> = []
+}
+
+pub fn PageContent.empty(geometry: PageGeometry) -> PageContent {
+    PageContent { geometry }
+}
+
+/// The fonts of a document, loaded once each.
+pub struct FontStore {
+    fonts: Vec<Font> = []
+    by_object: Map<u64, u64> = []
+}
+
+pub fn FontStore.new() -> FontStore {
+    FontStore {}
+}
+
+/// Everything `q` saves: the CTM, the text parameters and the text position, and what paint looks
+/// like.
+@derive(Copy)
+pub struct State {
+    ctm: Matrix
+    line: Matrix
+    lx: f64
+    ly: f64
+    spacing: f64
+    word_spacing: f64
+    scale: f64
+    leading: f64
+    rise: f64
+    size: f64
+    /// The text render mode (`Tr`).
+    render: u8
+    font: u32
+    has_font: bool
+    paint: u8
+    /// Fills in a colour, not in black, white or grey.
+    tinted: bool
+    /// Fills with a pattern.
+    patterned: bool
+    /// Paints the difference to what is there, so that white on paper is black.
+    inverts: bool
+    line_width: f64
+    fill_space: u8
+    stroke_space: u8
+    /// The clip in force, in the interpreter's list; 0 for none.
+    clip: u32
+}
+
+priv fn initial_state(ctm: Matrix) -> State {
+    State {
+        ctm,
+        line: Matrix.identity(),
+        lx: 0.0,
+        ly: 0.0,
+        spacing: 0.0,
+        word_spacing: 0.0,
+        scale: 100.0,
+        leading: 0.0,
+        rise: 0.0,
+        size: 1.0,
+        render: 0,
+        font: 0,
+        has_font: false,
+        paint: 0,
+        tinted: false,
+        patterned: false,
+        inverts: false,
+        line_width: 1.0,
+        fill_space: 1,
+        stroke_space: 1,
+        clip: 0,
+    }
+}
+
+const OPERAND_NUMBER: u8 = 0
+const OPERAND_NAME: u8 = 1
+const OPERAND_STRING: u8 = 2
+const OPERAND_ARRAY: u8 = 3
+const OPERAND_OTHER: u8 = 4
+
+/// An operand: a number, or `len` bytes or items from `at`.
+@derive(Copy)
+pub struct Operand {
+    kind: u8
+    at: u32
+    len: u32
+    value: f64
+}
+
+@derive(Copy)
+pub struct Segment {
+    op: u8
+    x: f64
+    y: f64
+}
+
+/// A content stream being read: the page's, or a form's.
+pub struct Frame {
+    data: u64
+    pos: u64
+    resources: u32
+    saved: State
+    states: u64
+    operands: u64
+    form: u32
+    /// The marks open where it began.
+    marks: u64
+    off_marks: u64
+    off_forms: u64
+}
+
+pub struct Interpreter {
+    state: State
+    states: Vec<State> = []
+    operands: Vec<Operand> = []
+    bytes: Vec<u8> = []
+    items: Vec<Operand> = []
+    path: Vec<Segment> = []
+    path_broken: bool = false
+    segments: u64 = 0
+    limits: Limits
+    /// Operands were left out because there were too many.
+    crowded: bool = false
+    /// Operands read since the last operator.
+    fresh: u64 = 0
+    /// `W` was read: the path in hand clips what comes after it.
+    clip_next: bool = false
+    /// Letters shown since `BT` clip what comes after `ET` (render modes 4 to 7); where they start.
+    /// Control points outside the box around the ends of their curve, with the place of that end in the path.
+    bends: Vec<(u32, Point)> = []
+    text_clips: bool = false
+    text_from: u64 = 0
+    /// The boxes around clips, in device space; the first stands for no clip.
+    clips: Vec<Box4> = [Box4 { x0: -1000000000.0, y0: -1000000000.0, x1: 1000000000.0, y1: 1000000000.0 }]
+    /// Decoded streams: the page's content first, then forms.
+    streams: Vec<Vec<u8>> = []
+    /// Which of them passed their checksum, and whether the one that runs did. What is odd in such a stream was
+    /// written so: zeros in a string and operands to spare are no sign that something was lost.
+    checked: Vec<bool> = []
+    as_written: bool = false
+    stream_of: Map<u64, u64> = []
+    decoded: u64 = 0
+    forms: u64 = 0
+    tokens: u64 = 0
+    /// Depth of `BX` sections, where unknown operators are allowed.
+    compatibility: u64 = 0
+    /// Between `BT` and `ET`.
+    in_text: bool = false
+    /// The content holds bytes that no writer puts there.
+    garbled: bool = false
+    /// Marked content that is open, and at which depths it is on a layer that is off.
+    marks: u64 = 0
+    off_marks: Vec<u64> = []
+    /// How many forms and annotations around are on such a layer.
+    off_forms: u64 = 0
+    /// Fonts and forms already looked up by (resources, name).
+    fonts_seen: std.SecureMap<Vec<u8>, u64>
+    fonts_loaded: u64 = 0
+    name: Vec<u8> = []
+    stop: bool = false
+}
+
+priv fn new_interpreter(ctm: Matrix, limits: Limits) -> Interpreter {
+    let key: [u8; 16] = [0x35u8, 0x9d, 0x1c, 0x77, 0x4e, 0xa1, 0x08, 0xf3, 0x62, 0xbb, 0x90, 0x2d, 0xce, 0x41, 0x7a, 0x56]
+    Interpreter { state: initial_state(ctm), limits, fonts_seen: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key)) }
+}
+
+/// The value of `name` in the `category` dictionary of `resources`, unresolved.
+priv fn resource(mut doc: Document, resources: u32, category: str, name: [u8]) -> u32 {
+    let dict = doc.resolve(resources)
+    let group = doc.get(dict, category)
+    let n = doc.objs.dict_len(group)
+    // every entry may be looked at
+    let _ = doc.spend(n + doc.objs.dict_len(dict))
+    let k = n
+    while k > 0 {
+        k -= 1
+        if std.bytes.eq(doc.objs.dict_key(group, k), name) {
+            return doc.objs.dict_value(group, k)
+        }
+    }
+    0
+}
+
+priv fn Interpreter.select_font(mut it: Interpreter, mut doc: Document, mut store: FontStore, resources: u32, mut page: PageContent) {
+    let key: Vec<u8> = []
+    for k in 0u64..4 {
+        key.push(((resources >> (8 * k).to_u32()) & 255).to_u8())
+    }
+    for b in it.name {
+        key.push(b)
+    }
+    it.take_font(mut doc, mut store, resources, 0, key, mut page)
+}
+
+/// Makes a font the current one: that named `it.name`, or with `given` the one an entry of a graphics state refers to.
+priv fn Interpreter.take_font(mut it: Interpreter, mut doc: Document, mut store: FontStore, resources: u32, given: u32, key: Vec<u8>, mut page: PageContent) {
+    if it.fonts_seen.index_of_slice_opt(key.view_of()) is .Some(i) {
+        let index = it.fonts_seen.values_view()[i]
+        if store.fonts[index].damaged {
+            page.damaged = true
+        }
+        it.state.font = index.to_u32()
+        it.state.has_font = true
+        return
+    }
+    if it.fonts_loaded >= MAX_PAGE_FONTS || doc.room() == 0 || doc.work_left == 0 {
+        page.limit = true
+        it.state.has_font = false
+        return
+    }
+    it.fonts_loaded += 1
+    let entry = if given != 0 { given } else { resource(mut doc, resources, "Font", it.name.view_of()) }
+    let node = doc.objs.node(entry)
+    let cache_key: u64 = if node.kind == .Ref { node.a.to_u64() * 2 } else { entry.to_u64() * 2 + 1 }
+    let dict = doc.resolve(entry)
+    let index: u64 = 0
+    if doc.objs.dict_of(dict) == 0 {
+        if page.missing_font.len() == 0 {
+            page.missing_font = std.text.from_utf8_lossy(it.name.view_of())
+        }
+        index = store.fonts.len()
+        store.fonts.push(fallback_font(doc.rules.has(RULE_MISSING_FONT)))
+    } else if store.by_object.lookup(cache_key) is .Some(found) {
+        index = found
+    } else {
+        let before = doc.broken_hits
+        let font = load_font(mut doc, dict)
+        font.damaged = doc.broken_hits != before
+        doc.font_bytes += font.size()
+        let _ = doc.room()
+        index = store.fonts.len()
+        store.fonts.push(move font)
+        store.by_object.insert(cache_key, index)
+    }
+    if store.fonts[index].damaged {
+        page.damaged = true
+    }
+    it.fonts_seen.insert(key.clone(), index)
+    it.state.font = index.to_u32()
+    it.state.has_font = true
+}
+
+/// Shows one string at the current text position.
+priv fn Interpreter.glyphs(mut it: Interpreter, font: Font, m: Matrix, data: [u8], mut need_spacing: bool, mut page: PageContent, rules: Rules, limits: Limits) {
+    let s = it.state
+    let th = s.scale * 0.01
+    let spacing = s.spacing * th
+    let word = s.word_spacing * th
+    let after_each = rules.has(RULE_CHAR_SPACING)
+    let low_y = font.descent * s.size + s.rise
+    let high_y = low_y + s.size
+    let upright = m.a * m.d * th > 0.0 && m.b * m.c <= 0.0
+    // The writing direction on screen follows the baseline's direction.
+    // A negative size turns the glyphs and the way they advance.
+    let sense = if s.size < 0.0 { -1.0f64 } else { 1.0f64 }
+    let along_x = m.a * th * sense
+    let along_y = m.b * th * sense
+    // Only axis-aligned text has a direction of its own; slanted text is read as laid out.
+    let direction: u8 = if std.f64.abs(along_y) <= 0.1 * std.f64.abs(along_x) {
+        if along_x >= 0.0 { 0 } else { 2 }
+    } else if std.f64.abs(along_x) <= 0.1 * std.f64.abs(along_y) {
+        if along_y >= 0.0 { 1 } else { 3 }
+    } else {
+        4
+    }
+    let g = page.geometry
+    loop (at: u64 = 0) {
+        if at >= data.len() {
+            break
+        }
+        let step = font.next(data, at)
+        let end = step.1
+        let .Some(glyph) = step.0 else {
+            continue(end)
+        }
+        if page.chars.len() >= limits.chars || page.text.len() > limits.text {
+            page.limit = true
+            it.stop = true
+            break
+        }
+        if !after_each && need_spacing {
+            if font.vertical {
+                it.state.ly += spacing
+            } else {
+                it.state.lx += spacing
+            }
+        }
+        need_spacing = true
+        let adv = glyph.width * s.size * th
+        let lx = it.state.lx
+        let ly = it.state.ly
+        let e = lx * m.a + ly * m.c + m.e
+        let f = lx * m.b + ly * m.d + m.f
+        let x_from: f64 = 0.0
+        let x_to = adv
+        let y_from = low_y
+        let y_to = high_y
+        if font.vertical {
+            let vx = if glyph.vx_default {
+                if rules.has(RULE_VERTICAL_METRICS) {
+                    font.half_width(glyph.cid) * 0.001 * s.size
+                } else {
+                    s.size * 0.5
+                }
+            } else {
+                glyph.vx * s.size * 0.001
+            }
+            let vy = (1000.0 - glyph.vy) * s.size * 0.001
+            x_from = 0.0 - vx
+            x_to = x_from + s.size
+            y_from = vy + s.rise + adv
+            y_to = vy + s.rise
+        }
+        // the four corners, offsets added to the transformed origin
+        let ax = m.a * x_from + m.c * y_from + e
+        let ay = m.b * x_from + m.d * y_from + f
+        let bx = m.a * x_from + m.c * y_to + e
+        let by = m.b * x_from + m.d * y_to + f
+        let cx = m.a * x_to + m.c * y_from + e
+        let cy = m.b * x_to + m.d * y_from + f
+        let dx = m.a * x_to + m.c * y_to + e
+        let dy = m.b * x_to + m.d * y_to + f
+        let x_low = min4(ax, bx, cx, dx)
+        let x_high = max4(ax, bx, cx, dx)
+        let y_low = min4(ay, by, cy, dy)
+        let y_high = max4(ay, by, cy, dy)
+        let box = g.output(x_low, y_low, x_high, y_high)
+        // where the glyph sits, its rise included
+        let base = if direction == 1 || direction == 3 { e + m.c * s.rise + g.x_shift } else { (g.height - f - m.d * s.rise) + g.y_shift }
+        let text_at = page.text.len()
+        font.push_text(glyph.cid, mut page.text)
+        let size = if font.vertical { x_high - x_low } else { y_high - y_low }
+        let filled = s.render == 0 || s.render == 2 || s.render == 4 || s.render == 6
+        let unseen = s.render == 3 || s.render == 7 || (filled && s.render != 2 && s.render != 6 && s.paint & PAINT_FILL_CLEAR != 0)
+        let shade = (if unseen { CHAR_UNSEEN } else if size < 1.0 { CHAR_UNSEEN | CHAR_TINY } else { 0 }) | (if s.render == 7 || !unseen && !font.drawn && !s.inverts && (s.render == 0 || s.render == 4) && s.paint & PAINT_FILL_WHITE != 0 { CHAR_WHITE } else { 0 }) | (if s.render == 2 { CHAR_STROKED } else { 0 }) | (if s.render != 1 && s.tinted { CHAR_TINTED } else { 0 })
+        if it.is_off() {
+            page.on_off_layers += if is_blank(page.text.view_of()[text_at..page.text.len()]) { 0 } else { 1 }
+            page.text.truncate(text_at)
+        } else {
+            page.chars.push(Char {
+                shade,
+                at: text_at.to_u32(),
+                len: (page.text.len() - text_at).to_u32(),
+                x0: box.x0,
+                x1: box.x1,
+                top: box.y0,
+                bottom: box.y1,
+                size,
+                base,
+                upright,
+                direction: if font.vertical { 5 } else { direction },
+                font: s.font,
+            })
+        }
+        if font.vertical {
+            it.state.ly += adv
+            if glyph.word_space {
+                it.state.ly += word
+            }
+            if after_each {
+                it.state.ly += spacing
+            }
+        } else {
+            it.state.lx += adv
+            if glyph.word_space {
+                it.state.lx += word
+            }
+            if after_each {
+                it.state.lx += spacing
+            }
+        }
+        continue(end)
+    }
+}
+
+priv fn min4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let x = if b < a { b } else { a }
+    let y = if d < c { d } else { c }
+    if y < x { y } else { x }
+}
+
+priv fn max4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let x = if b > a { b } else { a }
+    let y = if d > c { d } else { c }
+    if y > x { y } else { x }
+}
+
+/// Notes codes that cannot be what was written. Four zero codes in a row, in a font of one byte per code, are an overwritten block and not text.
+priv fn Interpreter.check_codes(mut it: Interpreter, font: Font, data: [u8]) {
+    if font.unmapped.len() == 256 {
+        for b in data {
+            if b != 32 && font.unmapped[b.to_u64()] {
+                it.garbled = true
+            }
+        }
+    }
+    if font.unicode.odd {
+        // its map of characters has lost something: was it one of these?
+        loop (at: u64 = 0) {
+            if at >= data.len() {
+                break
+            }
+            let step = font.next(data, at)
+            if step.0 is .Some(glyph) {
+                if !glyph.word_space && font.unicode.find(glyph.cid) is .None {
+                    it.garbled = true
+                    break
+                }
+            }
+            continue(step.1)
+        }
+    }
+    if font.composite {
+        // codes of two bytes, and half of one is missing
+        if font.identity == 2 && data.len() % 2 == 1 {
+            it.garbled = true
+        }
+        return
+    }
+    if font.undefined.len() == 256 {
+        for b in data {
+            // a space has nothing to draw, so writers leave its procedure out
+            if b != 32 && font.undefined[b.to_u64()] {
+                it.garbled = true
+            }
+        }
+    }
+    // zeros over a part of a string; a string of nothing else is what the writer meant
+    let run: u64 = 0
+    let most: u64 = 0
+    let others = false
+    for b in data {
+        run = if b == 0 { run + 1 } else { 0 }
+        most = if run > most { run } else { most }
+        others = others || b != 0
+    }
+    if most >= 4 && others && !it.as_written {
+        it.garbled = true
+    }
+}
+
+/// `Tj`, `TJ`, `'` and `"`: a string operand, or an array of strings and numbers.
+priv fn Interpreter.show(mut it: Interpreter, store: FontStore, operand: Operand, mut page: PageContent, rules: Rules, limits: Limits) {
+    if !it.state.has_font {
+        return
+    }
+    let index = it.state.font.to_u64()
+    if index >= store.fonts.len() {
+        return
+    }
+    if store.fonts[index].status == FONT_UNKNOWN_CMAP {
+        page.unknown_cmap = true
+        return
+    }
+    if store.fonts[index].status == FONT_NO_DESCENDANT {
+        page.failed = .Some(PdfError.new(.UnsupportedFeature, "a composite font has no descendant font"))
+        it.stop = true
+        return
+    }
+    if store.fonts[index].estimated && page.estimated_font.len() == 0 {
+        page.estimated_font = store.fonts[index].name.clone()
+    }
+    if it.state.render >= 4 {
+        it.text_clips = true
+    }
+    let m = it.state.line.then(it.state.ctm)
+    let vertical = store.fonts[index].vertical
+    let need_spacing = false
+    if operand.kind == OPERAND_STRING {
+        let from = operand.at.to_u64()
+        let bytes: [u8] = it.bytes.view_of()[from..from + operand.len.to_u64()]
+        let data: Vec<u8> = bytes.to_vec()
+        it.check_codes(store.fonts[index], data.view_of())
+        it.glyphs(store.fonts[index], m, data.view_of(), mut need_spacing, mut page, rules, limits)
+        return
+    }
+    let from = operand.at.to_u64()
+    for i in from..from + operand.len.to_u64() {
+        let item = it.items[i]
+        if item.kind == OPERAND_NUMBER {
+            let th = it.state.scale * 0.01
+            let shift = item.value * (0.001 * it.state.size * th)
+            if vertical {
+                it.state.ly -= shift
+            } else {
+                it.state.lx -= shift
+            }
+            need_spacing = true
+        } else if item.kind == OPERAND_STRING {
+            let at = item.at.to_u64()
+            let bytes: [u8] = it.bytes.view_of()[at..at + item.len.to_u64()]
+            let data: Vec<u8> = bytes.to_vec()
+            it.check_codes(store.fonts[index], data.view_of())
+            it.glyphs(store.fonts[index], m, data.view_of(), mut need_spacing, mut page, rules, limits)
+            if it.stop {
+                break
+            }
+        }
+    }
+}
+
+priv fn Interpreter.next_line(mut it: Interpreter, tx: f64, ty: f64) {
+    let line = it.state.line
+    it.state.line.e = tx * line.a + ty * line.c + line.e
+    it.state.line.f = tx * line.b + ty * line.d + line.f
+    it.state.lx = 0.0
+    it.state.ly = 0.0
+}
+
+// ---- Paths ----
+
+priv fn Interpreter.segment(mut it: Interpreter, op: u8, x: f64, y: f64) {
+    if it.segments >= it.limits.segments {
+        it.path_broken = true
+        return
+    }
+    it.segments += 1
+    it.path.push(Segment { op, x, y })
+}
+
+/// Notes a control point of the curve that is about to end at `x`, `y`, when it pulls the curve out of the box around its
+/// ends. The path itself keeps only the ends.
+priv fn Interpreter.bend(mut it: Interpreter, cx: f64, cy: f64, x: f64, y: f64) {
+    let n = it.path.len()
+    if n == 0 || it.path_broken || it.path[n - 1].op == 'h' {
+        return
+    }
+    let p = it.path[n - 1]
+    if cx < std.f64.min(p.x, x) || cx > std.f64.max(p.x, x) || cy < std.f64.min(p.y, y) || cy > std.f64.max(p.y, y) {
+        it.bends.push((n.to_u32(), Point { x: cx, y: cy }))
+    }
+}
+
+/// Paints the current path: each subpath becomes a line, a rectangle or a curve.
+priv fn Interpreter.paint(mut it: Interpreter, mode: u8, mut page: PageContent, most: u64) {
+    if it.path_broken {
+        page.limit = true
+    }
+    if it.path.len() > 0 && it.path[0].op == 'm' && !it.is_off() {
+        let m = it.state.ctm
+        let kept: u8 = if it.state.inverts { PAINT_FILL_CLEAR | PAINT_STROKE_CLEAR } else { PAINT_FILL_WHITE | PAINT_STROKE_WHITE | PAINT_FILL_CLEAR | PAINT_STROKE_CLEAR }
+        let paint = mode | it.state.paint & kept
+        let first = page.shapes.len()
+        let n = it.path.len()
+        let start: u64 = 0
+        while start < n {
+            let end = start + 1
+            while end < n && it.path[end].op != 'm' {
+                end += 1
+            }
+            if end - start > 1 {
+                if page.shapes.len() >= most {
+                    page.limit = true
+                    break
+                }
+                it.subpath(start, end, m, paint, mut page)
+            }
+            start = end
+        }
+        // curves reach further than their ends
+        let seen = paint & PAINT_FILL != 0 && paint & (PAINT_FILL_WHITE | PAINT_FILL_CLEAR) == 0 || paint & PAINT_STROKE != 0 && paint & (PAINT_STROKE_WHITE | PAINT_STROKE_CLEAR) == 0
+        if seen && it.bends.len() > 0 {
+            it.note_bulges(m, mut page)
+        }
+        if mode & PAINT_FILL != 0 && it.state.patterned && paint & PAINT_FILL_CLEAR == 0 {
+            for i in first..page.shapes.len() {
+                let s = page.shapes[i]
+                page.wash(Box4 { x0: s.x0, y0: s.top, x1: s.x1, y1: s.bottom })
+            }
+        }
+    }
+    it.clear_path()
+}
+
+/// Adds the box around each curve of the path in hand that leaves the box around its ends.
+priv fn Interpreter.note_bulges(it: Interpreter, m: Matrix, mut page: PageContent) {
+    let k: u64 = 0
+    while k < it.bends.len() {
+        let at = it.bends[k].0.to_u64()
+        let p = it.path[at - 1]
+        let box = Box4 { x0: 1000000000.0, y0: 1000000000.0, x1: -1000000000.0, y1: -1000000000.0 }
+        let corners: Vec<Point> = [Point { x: p.x, y: p.y }]
+        if at < it.path.len() {
+            corners.push(Point { x: it.path[at].x, y: it.path[at].y })
+        }
+        while k < it.bends.len() && it.bends[k].0.to_u64() == at {
+            corners.push(it.bends[k].1)
+            k += 1
+        }
+        for c in corners {
+            let x = m.a * c.x + m.c * c.y + m.e
+            let y = m.b * c.x + m.d * c.y + m.f
+            box = Box4 { x0: std.f64.min(box.x0, x), y0: std.f64.min(box.y0, y), x1: std.f64.max(box.x1, x), y1: std.f64.max(box.y1, y) }
+        }
+        let area = page.geometry.output(box.x0, box.y0, box.x1, box.y1)
+        let n = page.bulges.len()
+        if n < MOST_BULGES {
+            page.bulges.push(area)
+        } else {
+            page.bulges[n - 1] = union_of(page.bulges[n - 1], area)
+        }
+    }
+}
+
+/// Most of the curves of one page whose bulges are kept apart: a drawing has more, but seldom with white words on it.
+const MOST_BULGES: u64 = 100_000
+/// Most of the areas of one page that are kept apart.
+const MOST_WASHES: u64 = 4_000
+
+/// Notes an area painted with what is not looked into; past a number of them they are taken together.
+pub fn PageContent.wash(mut page: PageContent, area: Box4) {
+    let n = page.washes.len()
+    if n < MOST_WASHES {
+        page.washes.push(area)
+    } else {
+        page.washes[n - 1] = union_of(page.washes[n - 1], area)
+    }
+}
+
+/// `sh`: paints all that clipping leaves.
+priv fn Interpreter.shade(it: Interpreter, mut page: PageContent) {
+    if it.is_off() || it.state.paint & PAINT_FILL_CLEAR != 0 {
+        return
+    }
+    let clip = it.clips[it.state.clip.to_u64()]
+    if clip.x1 > clip.x0 && clip.y1 > clip.y0 {
+        page.wash(page.geometry.output(clip.x0, clip.y0, clip.x1, clip.y1))
+    }
+}
+
+/// Narrows the clip to the box around the path in hand. The path's own outline is not kept: what is
+/// clipped to a circle or to letters is taken to fill the box around them.
+priv fn Interpreter.narrow_clip(mut it: Interpreter) {
+    it.clip_next = false
+    if it.path_broken || it.path.len() == 0 || it.clips.len() >= MAX_CLIPS {
+        return
+    }
+    let m = it.state.ctm
+    let old = it.clips[it.state.clip.to_u64()]
+    let x0 = 1000000000.0f64
+    let y0 = 1000000000.0f64
+    let x1 = -1000000000.0f64
+    let y1 = -1000000000.0f64
+    for s in it.path {
+        if s.op == 'h' {
+            continue
+        }
+        let x = m.a * s.x + m.c * s.y + m.e
+        let y = m.b * s.x + m.d * s.y + m.f
+        x0 = std.f64.min(x0, x)
+        x1 = std.f64.max(x1, x)
+        y0 = std.f64.min(y0, y)
+        y1 = std.f64.max(y1, y)
+    }
+    for b in it.bends {
+        let x = m.a * b.1.x + m.c * b.1.y + m.e
+        let y = m.b * b.1.x + m.d * b.1.y + m.f
+        x0 = std.f64.min(x0, x)
+        x1 = std.f64.max(x1, x)
+        y0 = std.f64.min(y0, y)
+        y1 = std.f64.max(y1, y)
+    }
+    let box = Box4 { x0: std.f64.max(x0, old.x0), y0: std.f64.max(y0, old.y0), x1: std.f64.min(x1, old.x1), y1: std.f64.min(y1, old.y1) }
+    it.state.clip = it.clips.len().to_u32()
+    it.clips.push(box)
+}
+
+/// Narrows the clip to the box around the letters shown to clip with.
+priv fn Interpreter.narrow_to_text(mut it: Interpreter, page: PageContent) {
+    it.text_clips = false
+    if it.text_from >= page.chars.len() || it.clips.len() >= MAX_CLIPS {
+        return
+    }
+    let g = page.geometry
+    let old = it.clips[it.state.clip.to_u64()]
+    let first = page.chars[it.text_from]
+    let box = Box4 { x0: first.x0, y0: first.top, x1: first.x1, y1: first.bottom }
+    for i in it.text_from + 1..page.chars.len() {
+        let c = page.chars[i]
+        box = Box4 { x0: std.f64.min(box.x0, c.x0), y0: std.f64.min(box.y0, c.top), x1: std.f64.max(box.x1, c.x1), y1: std.f64.max(box.y1, c.bottom) }
+    }
+    // back from output coordinates, which go down the page
+    let up = g.height + g.y_shift
+    it.state.clip = it.clips.len().to_u32()
+    it.clips.push(Box4 {
+        x0: std.f64.max(old.x0, box.x0 - g.x_shift),
+        y0: std.f64.max(old.y0, up - box.y1),
+        x1: std.f64.min(old.x1, box.x1 - g.x_shift),
+        y1: std.f64.min(old.y1, up - box.y0),
+    })
+}
+
+pub fn Interpreter.clear_path(mut it: Interpreter) {
+    if it.clip_next {
+        it.narrow_clip()
+    }
+    it.path.clear()
+    it.bends.clear()
+    it.path_broken = false
+    it.segments = 0
+}
+
+priv fn Interpreter.subpath(it: Interpreter, from: u64, to: u64, m: Matrix, paint: u8, mut page: PageContent) {
+    let g = page.geometry
+    // `h` returns to the subpath's first point
+    let first = it.path[from]
+    let count = to - from
+    let last_close = it.path[to - 1].op == 'h'
+    // drop a final `l` that already returned to the start before `h`
+    let skip: u64 = to
+    if count > 3 && last_close && it.path[to - 2].op == 'l' && it.path[to - 2].x == first.x && it.path[to - 2].y == first.y {
+        skip = to - 2
+    }
+    let points: Vec<Point> = Vec.with_capacity(count)
+    let shape_ops: Vec<u8> = Vec.with_capacity(count)
+    for i in from..to {
+        if i == skip {
+            continue
+        }
+        let s = it.path[i]
+        let x = if s.op == 'h' { first.x } else { s.x }
+        let y = if s.op == 'h' { first.y } else { s.y }
+        let X = m.a * x + m.c * y + m.e
+        let Y = m.b * x + m.d * y + m.f
+        points.push(Point { x: X + g.x_shift, y: (g.height - Y) + g.y_shift })
+        shape_ops.push(s.op)
+    }
+    let n = points.len()
+    let kind: u8 = SHAPE_CURVE
+    let box_points = n
+    if shape_ops.len() >= 2 && shape_ops[1] == 'l' && (n == 2 || (n == 3 && shape_ops[2] == 'h')) {
+        kind = SHAPE_LINE
+        box_points = 2
+    } else if n == 5 && shape_ops[1] == 'l' && shape_ops[2] == 'l' && shape_ops[3] == 'l' && (shape_ops[4] == 'h' || shape_ops[4] == 'l') {
+        let p = points
+        let closed = p[0].x == p[4].x && p[0].y == p[4].y
+        let across = p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y
+        let along = p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x
+        if closed && (across || along) {
+            kind = SHAPE_RECT
+        }
+    }
+    let x0 = points[0].x
+    let x1 = points[0].x
+    let top = points[0].y
+    let bottom = points[0].y
+    for i in 1..box_points {
+        let p = points[i]
+        if p.x < x0 {
+            x0 = p.x
+        }
+        if p.x > x1 {
+            x1 = p.x
+        }
+        if p.y < top {
+            top = p.y
+        }
+        if p.y > bottom {
+            bottom = p.y
+        }
+    }
+    let at = page.points.len()
+    let kept: u64 = 0
+    if kind == SHAPE_CURVE && at + n <= it.limits.segments {
+        for p in points {
+            page.points.push(p)
+        }
+        kept = n
+    }
+    // device y grows upwards: the top of the box is its highest point
+    let height = (g.height + g.y_shift - top) - (g.height + g.y_shift - bottom)
+    if kind == SHAPE_RECT || kind == SHAPE_LINE {
+        let low = 1000000000000.0f64
+        let high = -1000000000000.0f64
+        for i in from..from + box_points {
+            let s = it.path[i]
+            let x = if s.op == 'h' { first.x } else { s.x }
+            let y = if s.op == 'h' { first.y } else { s.y }
+            let v = m.b * x + m.d * y + m.f
+            low = std.f64.min(low, v)
+            high = std.f64.max(high, v)
+        }
+        height = high - low
+    }
+    let width = (it.state.line_width * std.f64.sqrt(std.f64.abs(m.a * m.d - m.b * m.c))).to_f32()
+    page.shapes.push(Shape { kind, paint, falls: kind == SHAPE_LINE && (points[1].x - points[0].x) * (points[1].y - points[0].y) > 0.0, width, x0, top, x1, bottom, height, first: at.to_u32(), count: kept.to_u32() })
+}
+
+/// The box an image placed by the CTM covers: the unit square.
+priv fn Interpreter.image(it: Interpreter, kind: u8, object: u32, sheer: bool, mut page: PageContent, most: u64) {
+    if it.is_off() {
+        return
+    }
+    if page.images.len() >= most {
+        page.limit = true
+        return
+    }
+    let m = it.state.ctm
+    let g = page.geometry
+    let x_low = min4(m.e, m.e + m.a, m.e + m.c, m.e + m.a + m.c)
+    let x_high = max4(m.e, m.e + m.a, m.e + m.c, m.e + m.a + m.c)
+    let y_low = min4(m.f, m.f + m.b, m.f + m.d, m.f + m.b + m.d)
+    let y_high = max4(m.f, m.f + m.b, m.f + m.d, m.f + m.b + m.d)
+    let clip = it.clips[it.state.clip.to_u64()]
+    let left = std.f64.max(x_low, clip.x0)
+    let right = std.f64.max(left, std.f64.min(x_high, clip.x1))
+    let low = std.f64.max(y_low, clip.y0)
+    let high = std.f64.max(low, std.f64.min(y_high, clip.y1))
+    page.images.push(Picture { area: g.output(x_low, y_low, x_high, y_high), seen: g.output(left, low, right, high), kind, object, matrix: m, white: it.state.paint & PAINT_FILL_WHITE != 0, darken: it.state.paint & PAINT_DARKEN != 0, sheer, after: page.chars.len().to_u32(), over: page.shapes.len().to_u32() })
+}
+
+// ---- Colour ----
+
+/// Components of a colour space: 1 gray, 3 RGB, 4 CMYK, 0 for anything whose numbers cannot say
+/// whether a colour is white.
+priv fn space_kind(mut doc: Document, resources: u32, name: [u8]) -> u8 {
+    if same_bytes(name, "DeviceGray") || same_bytes(name, "CalGray") || same_bytes(name, "G") {
+        return 1
+    }
+    if same_bytes(name, "DeviceRGB") || same_bytes(name, "CalRGB") || same_bytes(name, "RGB") {
+        return 3
+    }
+    if same_bytes(name, "DeviceCMYK") || same_bytes(name, "CMYK") {
+        return 4
+    }
+    let entry = resource(mut doc, resources, "ColorSpace", name)
+    let space = doc.resolve(entry)
+    if doc.objs.kind(space) != .Array {
+        return 0
+    }
+    let family = doc.item(space, 0)
+    if doc.objs.is_name(family, "CalGray") {
+        1
+    } else if doc.objs.is_name(family, "CalRGB") {
+        3
+    } else if doc.objs.is_name(family, "ICCBased") {
+        let profile = doc.item(space, 1)
+        let n = doc.get_int(profile, "N") ?? 0
+        if n == 1 || n == 3 || n == 4 { n.to_u64().to_u8() } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Takes the colour whose numbers are on the stack; `kind` is that of its space.
+priv fn Interpreter.set_colour(mut it: Interpreter, stroke: bool, kind: u8) {
+    let bit = if stroke { PAINT_STROKE_WHITE } else { PAINT_FILL_WHITE }
+    it.state.paint &= ~bit
+    if it.white(kind) {
+        it.state.paint |= bit
+    }
+    if !stroke {
+        it.state.tinted = it.is_tinted(kind)
+        let n = it.operands.len()
+        it.state.patterned = n > 0 && it.operands[n - 1].kind == OPERAND_NAME
+    }
+}
+
+/// Whether the numbers on the stack name a colour in a space of `kind`, and no shade of grey: a
+/// fifth of the scale between its strongest and weakest part shows on screen and in print.
+priv fn Interpreter.is_tinted(it: Interpreter, kind: u8) -> bool {
+    let n = kind.to_u64()
+    if n < 3 || it.operands.len() < n {
+        return false
+    }
+    let high: f64 = 0.0
+    let low: f64 = 1.0
+    for k in 0u64..3 {
+        let v = it.operands[it.operands.len() - n + k]
+        if v.kind != OPERAND_NUMBER {
+            return false
+        }
+        high = std.f64.max(high, v.value)
+        low = std.f64.min(low, v.value)
+    }
+    let black = if n == 4 { it.operands[it.operands.len() - 1].value } else { 0.0 }
+    (high - low) * (1.0 - black) > 0.2
+}
+
+/// Whether the numbers on the stack name white in a space of `kind`.
+priv fn Interpreter.white(it: Interpreter, kind: u8) -> bool {
+    let n = kind.to_u64()
+    if n == 0 || it.operands.len() < n {
+        return false
+    }
+    for k in 0..n {
+        let v = it.operands[it.operands.len() - 1 - k]
+        if v.kind != OPERAND_NUMBER {
+            return false
+        }
+        if kind == 4 {
+            if v.value > 0.02 {
+                return false
+            }
+        } else if v.value < 0.98 {
+            return false
+        }
+    }
+    true
+}
+
+// ---- Operands ----
+
+priv fn Interpreter.push(mut it: Interpreter, operand: Operand) {
+    if it.operands.len() >= it.limits.segments {
+        it.crowded = true
+        return
+    }
+    it.fresh += 1
+    it.operands.push(operand)
+}
+
+/// Drops the operand buffers once nothing on the stack points into them.
+priv fn Interpreter.release(mut it: Interpreter) {
+    if it.operands.len() == 0 {
+        it.bytes.clear()
+        it.items.clear()
+    }
+}
+
+priv fn Interpreter.drop_operands(mut it: Interpreter, n: u64, floor: u64) {
+    let keep = if it.operands.len() > n + floor { it.operands.len() - n } else { floor }
+    it.operands.truncate(keep)
+    it.release()
+}
+
+pub fn Interpreter.clear_stack(mut it: Interpreter, floor: u64) {
+    it.operands.truncate(floor)
+    it.release()
+}
+
+/// Reads the top `n` operands as numbers into `out`; false if one is not a number.
+priv fn Interpreter.numbers(mut it: Interpreter, n: u64, mut out: [f64; 6]) -> bool {
+    let base = it.operands.len() - n
+    for k in 0..n {
+        let v = it.operands[base + k]
+        if v.kind != OPERAND_NUMBER {
+            it.garbled = true
+            return false
+        }
+        out[k] = v.value
+    }
+    true
+}
+
+/// Skips a `<< ... >>` or `{ ... }` operand starting after its opener.
+priv fn skip_balanced(d: [u8], from: u64, in_dictionary: bool, mut odd: bool) -> u64 {
+    let depth: u64 = 1
+    let scratch: Vec<u8> = []
+    let i = from
+    while i < d.len() && depth > 0 {
+        let c = d[i]
+        if c == '(' {
+            let end = read_literal(d, i + 1, StringRules { keep_escaped: true, normalise_eol: false }, mut scratch)
+            scratch.clear()
+            i = end.end
+            continue
+        }
+        if c == '%' {
+            i = line_end(d, i)
+            continue
+        }
+        if c == '<' && at(d, i + 1) == '<' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if c == '>' && at(d, i + 1) == '>' {
+            depth -= 1
+            i += 2
+            continue
+        }
+        // a hex string: its `>` closes it, not the dictionary
+        if c == '<' {
+            while i < d.len() && d[i] != '>' {
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        // only numbers, names and three words come between the brackets of a dictionary
+        if in_dictionary && is_letter(c) {
+            let end = keyword_end(d, i)
+            let word: [u8] = d[i..end]
+            if d[i - 1] != '/' && !(same_bytes(word, "true") || same_bytes(word, "false") || same_bytes(word, "null") || same_bytes(word, "R")) {
+                odd = true
+            }
+            i = end
+            continue
+        }
+        if c == '/' {
+            i += 1
+            while i < d.len() && !is_space(d[i]) && !is_delimiter(d[i]) {
+                i += 1
+            }
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+/// Where an inline image ends: after `ID` comes one byte, then data up to `EI` (or `~>` for
+/// ASCII85) followed by white space.
+priv fn skip_inline_data(d: [u8], from: u64, ascii85: bool) -> u64 {
+    let i = from + 1
+    if ascii85 {
+        while i + 1 < d.len() {
+            if d[i] == '~' && d[i + 1] == '>' && (i + 2 >= d.len() || is_content_space(d[i + 2])) {
+                return i + 2
+            }
+            i += 1
+        }
+        return d.len()
+    }
+    while i + 1 < d.len() {
+        if d[i] == 'E' && d[i + 1] == 'I' && (i + 2 >= d.len() || is_content_space(d[i + 2])) {
+            return i + 2
+        }
+        i += 1
+    }
+    d.len()
+}
+
+priv fn is_ascii85(name: [u8]) -> bool {
+    same_bytes(name, "A85") || same_bytes(name, "ASCII85Decode")
+}
+
+/// Whether the inline image dictionary on the stack names ASCII85 as its (first) filter.
+priv fn Interpreter.inline_is_ascii85(it: Interpreter, from: u64) -> bool {
+    loop (i: u64 = from) {
+        if i + 1 >= it.operands.len() {
+            break false
+        }
+        let key = it.operands[i]
+        if key.kind == OPERAND_NAME {
+            let name: [u8] = it.bytes.view_of()[key.at.to_u64()..key.at.to_u64() + key.len.to_u64()]
+            if same_bytes(name, "F") || same_bytes(name, "Filter") {
+                let value = it.operands[i + 1]
+                if value.kind == OPERAND_ARRAY && value.len > 0 {
+                    value = it.items[value.at.to_u64()]
+                }
+                if value.kind == OPERAND_NAME {
+                    break is_ascii85(it.bytes.view_of()[value.at.to_u64()..value.at.to_u64() + value.len.to_u64()])
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+/// One operand at `pos`, if what is there is one: `(operand, end)`.
+priv fn Interpreter.operand(mut it: Interpreter, d: [u8], pos: u64, rules: Rules) -> (Option<Operand>, u64) {
+    let c = d[pos]
+    if is_digit(c) || c == '+' || c == '-' || c == '.' {
+        let n = read_number(d, pos)
+        if !n.ok {
+            return (.None, pos + 1)
+        }
+        // a second dot: two numbers ran into each other
+        if n.real && at(d, n.end) == '.' {
+            it.garbled = true
+        }
+        return (.Some(Operand { kind: OPERAND_NUMBER, at: 0, len: 0, value: n.value_of() }), n.end)
+    }
+    if c == '/' {
+        let at = it.bytes.len()
+        let end = read_name(d, pos + 1, mut it.bytes)
+        return (.Some(Operand { kind: OPERAND_NAME, at: at.to_u32(), len: (it.bytes.len() - at).to_u32(), value: 0.0 }), end)
+    }
+    if c == '(' {
+        let at = it.bytes.len()
+        let found = read_literal(d, pos + 1, StringRules { keep_escaped: rules.has(RULE_STRING_ESCAPES), normalise_eol: false }, mut it.bytes)
+        if !found.closed {
+            // an unterminated string ends the stream
+            it.garbled = true
+            return (.None, d.len())
+        }
+        return (.Some(Operand { kind: OPERAND_STRING, at: at.to_u32(), len: (it.bytes.len() - at).to_u32(), value: 0.0 }), found.end)
+    }
+    if c == '<' {
+        if at(d, pos + 1) == '<' {
+            return (.Some(Operand { kind: OPERAND_OTHER, at: 0, len: 0, value: 0.0 }), skip_balanced(d, pos + 2, true, mut it.garbled))
+        }
+        let at = it.bytes.len()
+        let found = read_hex(d, pos + 1, rules.has(RULE_ODD_HEX), mut it.bytes)
+        if found.odd || !found.closed {
+            it.garbled = true
+        }
+        return (.Some(Operand { kind: OPERAND_STRING, at: at.to_u32(), len: (it.bytes.len() - at).to_u32(), value: 0.0 }), found.end)
+    }
+    if c == '{' {
+        return (.Some(Operand { kind: OPERAND_OTHER, at: 0, len: 0, value: 0.0 }), skip_balanced(d, pos + 1, false, mut it.garbled))
+    }
+    (.None, pos)
+}
+
+pub fn Number.value_of(n: Number) -> f64 {
+    if n.real { n.value } else { n.int.to_f64() }
+}
+
+/// The items of an array after its `[`. Nested arrays are kept as opaque operands.
+priv fn Interpreter.array(mut it: Interpreter, d: [u8], from: u64, rules: Rules) -> (Operand, u64) {
+    let first = it.items.len()
+    let pos = from
+    let depth: u64 = 0
+    while pos < d.len() {
+        let c = d[pos]
+        if is_content_space(c) {
+            if c == 0 && (zero_run(d, pos) || splits(d, pos)) {
+                it.garbled = true
+            }
+            pos += 1
+            continue
+        }
+        if c == '%' {
+            pos = line_end(d, pos)
+            continue
+        }
+        if c == ']' {
+            pos += 1
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            continue
+        }
+        if c == '[' {
+            pos += 1
+            depth += 1
+            continue
+        }
+        let found = it.operand(d, pos, rules)
+        let item: Option<Operand> = found.0
+        let end = found.1
+        if item is .Some(o) {
+            if depth == 0 {
+                if it.items.len() < it.limits.segments && it.bytes.len() < it.limits.content {
+                    it.items.push(o)
+                } else {
+                    it.crowded = true
+                }
+            }
+        } else if end == pos {
+            // `true`, `false` and other words; anything else is one byte
+            if is_letter(c) {
+                end = keyword_end(d, pos)
+                let word: [u8] = d[pos..end]
+                // an operator here means the array lost its closing bracket
+                if it.compatibility == 0 && !same_bytes(word, "true") && !same_bytes(word, "false") && !same_bytes(word, "null") {
+                    it.garbled = true
+                }
+                if depth == 0 && (same_bytes(word, "true") || same_bytes(word, "false")) && it.items.len() < it.limits.segments {
+                    it.items.push(Operand { kind: OPERAND_NUMBER, at: 0, len: 0, value: if c == 't' { 1.0 } else { 0.0 } })
+                }
+            } else {
+                if it.compatibility == 0 {
+                    it.garbled = true
+                }
+                end = pos + 1
+            }
+        }
+        pos = end
+    }
+    (Operand { kind: OPERAND_ARRAY, at: first.to_u32(), len: (it.items.len() - first).to_u32(), value: 0.0 }, pos)
+}
+
+// ---- Running ----
+
+/// Decodes a content stream into the interpreter's stream list.
+priv fn Interpreter.decode(mut it: Interpreter, mut doc: Document, h: u32, mut into: Vec<u8>, mut page: PageContent) -> bool {
+    let key = h.to_u64()
+    if doc.kept.get_view(key) is .Some(data) {
+        it.decoded += data.len()
+        into.append_copy(data)
+        doc.checked = doc.kept_checked.contains(key)
+        return true
+    }
+    let most = doc.limits.content
+    let room = if it.decoded > most { 0 } else { most - it.decoded }
+    let decoded = doc.decode_stream(h, if room > doc.limits.stream { doc.limits.stream } else { room })
+    if decoded.status & DECODE_UNSUPPORTED != 0 {
+        page.failed = .Some(PdfError.new(.UnsupportedFeature, "a stream uses a filter that is not supported"))
+        return false
+    }
+    if decoded.status & DECODE_LIMIT != 0 {
+        page.limit = true
+    }
+    if decoded.status & DECODE_DAMAGED != 0 {
+        page.damaged = true
+        if decoded.data.len() == 0 && doc.rules.has(RULE_BROKEN_FLATE) {
+            decoded.data = doc.before_break(h, if room > doc.limits.stream { doc.limits.stream } else { room })
+        }
+    }
+    it.decoded += decoded.data.len()
+    if decoded.status != 0 && into.len() == 0 {
+        into = std.mem.replace(mut decoded.data, [])
+        return true
+    }
+    into.reserve(decoded.data.len())
+    into.append_copy(decoded.data)
+    if decoded.status == 0 {
+        // a stream asked for a second time is likely shared by many pages
+        let times = (doc.asked.lookup(key) ?? 0) + 1
+        doc.asked.insert(key, times)
+        if times > 1 && decoded.data.len() <= doc.room() / 2 {
+            doc.kept_bytes += decoded.data.len()
+            let _ = doc.room()
+            if doc.checked {
+                doc.kept_checked.insert(key, true)
+            }
+            doc.kept.insert(key, std.mem.replace(mut decoded.data, []))
+        }
+    }
+    true
+}
+
+priv fn out_of_work() -> PdfError {
+    PdfError.new(.LimitExceeded, "not read: the content of this file unpacks to far more than its size, and the work limit is used up")
+}
+
+/// The page's content streams, joined with a new line.
+priv fn Interpreter.page_stream(mut it: Interpreter, mut doc: Document, page_dict: u32, mut active: Vec<u32>, mut page: PageContent) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let raw = doc.objs.lookup(page_dict, "Contents")
+    if raw == 0 {
+        return out
+    }
+    let contents = doc.resolve(raw)
+    if doc.objs.kind(contents) == .Stream {
+        active.push(contents)
+        let _ = it.decode(mut doc, contents, mut out, mut page)
+        it.as_written = doc.checked
+        return out
+    }
+    if doc.objs.kind(contents) != .Array {
+        page.damaged = true
+        return out
+    }
+    let n = doc.objs.array_len(contents)
+    let whole = n > 0
+    for i in 0..(if n > 100_000 { 100_000 } else { n }) {
+        let part = doc.item(contents, i)
+        if doc.objs.kind(part) != .Stream {
+            page.damaged = true
+            continue
+        }
+        // only a form can be drawn inside itself, and a long list would be searched at every `Do`
+        if doc.objs.lookup(part, "Subtype") != 0 && active.len() < MAX_FORM_DEPTH {
+            active.push(part)
+        }
+        if !it.decode(mut doc, part, mut out, mut page) {
+            break
+        }
+        whole = whole && doc.checked
+        out.push('\n')
+    }
+    it.as_written = whole
+    out
+}
+
+/// The matrix of a `[a b c d e f]` array.
+pub fn Document.matrix(mut doc: Document, h: u32) -> Option<Matrix> {
+    if doc.objs.array_len(h) != 6 {
+        return .None
+    }
+    let v: [f64; 6] = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 0u64..6 {
+        let item = doc.item(h, k)
+        let .Some(n) = doc.objs.number(item) else { return .None }
+        v[k] = n
+    }
+    .Some(Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+}
+
+/// Whether an image is black and white only, grey or in colour.
+priv fn image_kind(mut doc: Document, image: u32) -> u8 {
+    let mask = doc.get(image, "ImageMask")
+    if doc.objs.kind(mask) == .Bool && doc.objs.node(mask).a != 0 {
+        return IMAGE_BILEVEL
+    }
+    if doc.get_int(image, "BitsPerComponent") is .Some(1) {
+        return IMAGE_BILEVEL
+    }
+    let filter = doc.get(image, "Filter")
+    let last = if doc.objs.kind(filter) == .Array && doc.objs.array_len(filter) > 0 { doc.item(filter, doc.objs.array_len(filter) - 1) } else { filter }
+    if doc.objs.is_name(last, "CCITTFaxDecode") || doc.objs.is_name(last, "JBIG2Decode") {
+        return IMAGE_BILEVEL
+    }
+    let space = doc.get(image, "ColorSpace")
+    let family = if doc.objs.kind(space) == .Array { doc.item(space, 0) } else { space }
+    if doc.objs.is_name(family, "DeviceGray") || doc.objs.is_name(family, "CalGray") {
+        return IMAGE_GRAY
+    }
+    if doc.objs.is_name(family, "ICCBased") {
+        let profile = doc.item(space, 1)
+        if doc.get_int(profile, "N") is .Some(1) {
+            return IMAGE_GRAY
+        }
+    }
+    IMAGE_COLOUR
+}
+
+/// `Do`: draws an image (its box is noted) or enters a form.
+priv fn Interpreter.draw(mut it: Interpreter, mut doc: Document, mut frames: Vec<Frame>, mut active: Vec<u32>, mut page: PageContent) {
+    if doc.work_left == 0 {
+        page.failed = .Some(out_of_work())
+        it.stop = true
+        return
+    }
+    let resources = frames[frames.len() - 1].resources
+    let entry = resource(mut doc, resources, "XObject", it.name.view_of())
+    let object = doc.resolve(entry)
+    if doc.objs.kind(object) != .Stream {
+        // whatever it would have drawn is missing from the page
+        page.damaged = true
+        return
+    }
+    let subtype = doc.get(object, "Subtype")
+    if doc.objs.is_name(subtype, "Image") {
+        let layer = doc.objs.lookup(object, "OC")
+        if layer != 0 && !doc.shows(layer) {
+            return
+        }
+        let broken = doc.broken_hits
+        let kind = image_kind(mut doc, object)
+        let sheer = doc.objs.lookup(object, "SMask") != 0 || doc.objs.lookup(object, "Mask") != 0 || (doc.objs.boolean(doc.get(object, "ImageMask")) ?? false)
+        // only says what kind of picture it is: nothing is lost without it
+        doc.broken_hits = broken
+        it.image(kind, object, sheer, mut page, doc.limits.shapes)
+        return
+    }
+    if !doc.objs.is_name(subtype, "Form") {
+        // an XObject says what it is; PostScript ones draw nothing here
+        if !doc.objs.is_name(subtype, "PS") {
+            page.damaged = true
+        }
+        return
+    }
+    let box = doc.get(object, "BBox")
+    if doc.objs.array_len(box) != 4 {
+        page.damaged = true
+        return
+    }
+    it.enter(mut doc, object, resources, mut frames, mut active, mut page)
+}
+
+/// Starts on a form's own stream; `resources` serve one that has none.
+pub fn Interpreter.enter(mut it: Interpreter, mut doc: Document, object: u32, resources: u32, mut frames: Vec<Frame>, mut active: Vec<u32>, mut page: PageContent) {
+    if active.contains(object) {
+        return
+    }
+    if frames.len() > MAX_FORM_DEPTH || it.forms >= MAX_FORMS {
+        page.limit = true
+        return
+    }
+    it.forms += 1
+    let data: u64 = 0
+    let cached = it.stream_of.lookup(object.to_u64())
+    if cached is .Some(i) {
+        data = i
+    } else {
+        let bytes: Vec<u8> = []
+        if !it.decode(mut doc, object, mut bytes, mut page) {
+            return
+        }
+        data = it.streams.len()
+        it.streams.push(move bytes)
+        it.checked.push(doc.checked)
+        it.stream_of.insert(object.to_u64(), data)
+    }
+    // drawing a form again costs its length again
+    if !doc.spend(it.streams[data].len()) {
+        page.failed = .Some(out_of_work())
+        it.stop = true
+        return
+    }
+    doc.check_keys(object)
+    let own = doc.get(object, "Resources")
+    let inner = if doc.objs.dict_len(own) > 0 { own } else { resources }
+    let matrix_handle = doc.get(object, "Matrix")
+    let matrix = doc.matrix(matrix_handle) ?? Matrix.identity()
+    let saved = it.state
+    if !doc.rules.has(RULE_FORM_STATE) {
+        it.state = initial_state(saved.ctm)
+    }
+    it.state.ctm = matrix.then(saved.ctm)
+    frames.push(Frame { data, pos: 0, resources: inner, saved, states: it.states.len(), operands: it.operands.len(), form: object, marks: it.marks, off_marks: it.off_marks.len(), off_forms: it.off_forms })
+    let layer = doc.objs.lookup(object, "OC")
+    if layer != 0 && !doc.shows(layer) {
+        it.off_forms += 1
+    }
+    active.push(object)
+}
+
+/// Reads a page: its characters, painted paths and images.
+/// Takes the page's words and shapes from what the file may have arranged.
+pub fn weigh_page(mut doc: Document, mut page: PageContent) {
+    // a word starts after a blank, or away from the character before it
+    let words: u64 = 0
+    let last = Box4 { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    for c in page.chars {
+        if c.len == 1 && page.text[c.at.to_u64()] == ' ' || !(std.f64.abs(c.x0 - last.x1) < 0.3 * c.size && std.f64.abs(c.top - last.y0) < c.size) {
+            words += 1
+        }
+        last = Box4 { x0: c.x0, y0: c.top, x1: c.x1, y1: c.bottom }
+    }
+    let weight = words + page.shapes.len()
+    page.unordered = weight > doc.order_left
+    doc.order_left -= std.num.min(weight, doc.order_left)
+}
+
+pub fn read_page(mut doc: Document, mut store: FontStore, info: PageRef) -> PageContent {
+    let rules = doc.rules
+    let geometry = page_geometry(info.media, info.rotate, rules)
+    let page = PageContent.empty(geometry)
+    let broken = doc.broken_hits
+    let limited = doc.limit_hits
+    let it = new_interpreter(geometry.matrix, doc.limits)
+    let active: Vec<u32> = []
+    let main: Vec<u8> = []
+    if doc.work_left == 0 {
+        page.failed = .Some(out_of_work())
+    } else {
+        main = it.page_stream(mut doc, info.dict, mut active, mut page)
+        if page.failed is .None && !doc.spend(main.len()) {
+            page.failed = .Some(out_of_work())
+        }
+    }
+    if page.failed is .None {
+        it.streams.push(move main)
+        it.checked.push(it.as_written)
+        let frames: Vec<Frame> = []
+        frames.push(Frame { data: 0, pos: 0, resources: info.resources, saved: it.state, states: 0, operands: 0, form: 0, marks: 0, off_marks: 0, off_forms: 0 })
+        it.run(mut doc, mut store, mut frames, mut active, mut page)
+        // every text object is closed, unless the content was cut short
+        if it.garbled || (it.in_text && !it.stop) {
+            page.damaged = true
+        }
+        if rules.has(RULE_ANNOTATIONS) && page.failed is .None && !it.stop {
+            it.annotations(mut doc, mut store, info, mut active, mut page)
+        }
+        if it.crowded {
+            page.limit = true
+        }
+        let _ = doc.spend(CHAR_WORK * (page.chars.len() + page.shapes.len()))
+    }
+    if doc.broken_hits != broken || info.damaged {
+        page.damaged = true
+    }
+    if doc.limit_hits != limited {
+        page.limit = true
+    } else if page.limit {
+        doc.limit_hits += 1
+    }
+    if info.has_crop && rules.has(RULE_CROP_BOX) {
+        count_outside_crop(mut page, info)
+    }
+    page
+}
+
+/// Marks and counts the characters that the CropBox hides. Text and words leave them out, and say so;
+/// a box that hides everything is taken for a mistake.
+priv fn count_outside_crop(mut page: PageContent, info: PageRef) {
+    let g = page.geometry
+    let m = g.matrix
+    let x0 = std.f64.min(info.crop.x0, info.crop.x1)
+    let x1 = std.f64.max(info.crop.x0, info.crop.x1)
+    let y0 = std.f64.min(info.crop.y0, info.crop.y1)
+    let y1 = std.f64.max(info.crop.y0, info.crop.y1)
+    let ax = m.a * x0 + m.c * y0 + m.e
+    let ay = m.b * x0 + m.d * y0 + m.f
+    let bx = m.a * x1 + m.c * y1 + m.e
+    let by = m.b * x1 + m.d * y1 + m.f
+    let visible = g.output(std.f64.min(ax, bx), std.f64.min(ay, by), std.f64.max(ax, bx), std.f64.max(ay, by))
+    page.visible = .Some(visible)
+    // a string that begins or ends on the page is kept whole: cutting it would cut words
+    let from: u64 = 0
+    let n = page.chars.len()
+    while from < n {
+        let to = from
+        let inside = false
+        while to < n {
+            let c = page.chars[to]
+            if to > from {
+                let p = page.chars[to - 1]
+                let near = std.f64.max(c.x0 - p.x1, p.x0 - c.x1) < 2.0 * c.size && std.f64.max(c.top - p.bottom, p.top - c.bottom) < 0.0
+                if std.f64.abs(c.base - p.base) > 0.5 || !near {
+                    break
+                }
+            }
+            if !(c.x1 < visible.x0 || c.x0 > visible.x1 || c.bottom < visible.y0 || c.top > visible.y1) {
+                inside = true
+            }
+            to += 1
+        }
+        if !inside {
+            page.outside_crop += to - from
+            for i in from..to {
+                page.chars[i].shade = page.chars[i].shade | CHAR_CROPPED
+            }
+        }
+        from = to
+    }
+    if page.outside_crop == page.chars.len() {
+        for i in 0..page.chars.len() {
+            page.chars[i].shade = page.chars[i].shade & ~CHAR_CROPPED
+        }
+    }
+}
+
+pub fn Interpreter.run(mut it: Interpreter, mut doc: Document, mut store: FontStore, mut frames: Vec<Frame>, mut active: Vec<u32>, mut page: PageContent) {
+    while frames.len() > 0 && !it.stop {
+        let top = frames.len() - 1
+        let index = frames[top].data
+        // The stream is moved out while it runs, so the interpreter stays free to change.
+        let data = std.mem.replace(mut it.streams[index], [])
+        it.as_written = it.checked[index]
+        let pos = it.execute(data.view_of(), frames[top].pos, frames[top].operands, frames[top].states, mut doc, mut store, frames[top].resources, mut page)
+        let finished = pos.1 || pos.0 >= data.len()
+        std.mem.replace(mut it.streams[index], move data)
+        frames[top].pos = pos.0
+        if it.stop {
+            break
+        }
+        if pos.1 {
+            // a `Do` is pending: its name is in `it.name`
+            it.draw(mut doc, mut frames, mut active, mut page)
+        } else if finished {
+            let .Some(frame) = (try frames.pop()).ok() else { break }
+            if frame.form != 0 {
+                it.state = frame.saved
+                it.states.truncate(frame.states)
+                it.operands.truncate(frame.operands)
+                it.marks = frame.marks
+                it.off_marks.truncate(frame.off_marks)
+                it.off_forms = frame.off_forms
+                it.release()
+                it.clear_path()
+                let k = active.len()
+                while k > 0 {
+                    k -= 1
+                    if active[k] == frame.form {
+                        active[k] = active[active.len() - 1]
+                        active.truncate(active.len() - 1)
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether `word` is an operator of ISO 32000 (or an operand keyword). The word is compared as one
+/// number, its bytes in order.
+priv fn is_operator(word: [u8]) -> bool {
+    let n = word.len()
+    if n == 0 || n > 5 {
+        return false
+    }
+    let key: u64 = 0
+    for c in word {
+        key = (key << 8) | c.to_u64()
+    }
+    match key {
+        0x62 | 0x42 | 0x622a | 0x422a | 0x424443 | 0x4249 | 0x424d43 | 0x4254 | 0x4258 | 0x63 | 0x636d |
+        0x4353 | 0x6373 | 0x64 | 0x6430 | 0x6431 | 0x446f | 0x4450 | 0x4549 | 0x454d43 | 0x4554 | 0x4558 |
+        0x66 | 0x46 | 0x662a | 0x47 | 0x67 | 0x6773 | 0x68 | 0x69 | 0x4944 | 0x6a | 0x4a | 0x4b | 0x6b |
+        0x6c | 0x6d | 0x4d | 0x4d50 | 0x6e | 0x71 | 0x51 | 0x7265 | 0x5247 | 0x7267 | 0x7269 | 0x73 | 0x53 |
+        0x5343 | 0x7363 | 0x53434e | 0x73636e | 0x7368 | 0x542a | 0x5463 | 0x5464 | 0x5444 | 0x5466 | 0x546a
+        | 0x544a | 0x544c | 0x546d | 0x5472 | 0x5473 | 0x5477 | 0x547a | 0x76 | 0x77 | 0x57 | 0x572a | 0x79
+        | 0x6e756c6c | 0x74727565 | 0x66616c7365 | 0x27 | 0x22 => true
+        _ => false
+    }
+}
+
+/// How many operands the operators of text and position take; any number for the others.
+priv fn most_operands(word: [u8]) -> u64 {
+    let key: u64 = 0
+    for i in 0..std.num.min(word.len(), 4) {
+        key = (key << 8) | word[i].to_u64()
+    }
+    match key {
+        // q Q BT ET T*
+        0x71 | 0x51 | 0x4254 | 0x4554 | 0x542a => 0
+        // Tj TJ Tc Tw Tz TL Ts Tr Do
+        0x546a | 0x544a | 0x5463 | 0x5477 | 0x547a | 0x544c | 0x5473 | 0x5472 | 0x446f => 1
+        // Td TD Tf
+        0x5464 | 0x5444 | 0x5466 => 2
+        // Tm cm
+        0x546d | 0x636d => 6
+        _ => 0xffffffff
+    }
+}
+
+/// Whether a run of NUL bytes starts at `pos` and more content follows it: a sign of a block that
+/// was overwritten. Padding at the end of a stream is not.
+priv fn zero_run(d: [u8], pos: u64) -> bool {
+    // some writers separate operators with one
+    if at(d, pos + 1) != 0 || (pos > 0 && d[pos - 1] == 0) {
+        return false
+    }
+    let i = pos + 2
+    while i < d.len() {
+        if !is_content_space(d[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether the NUL at `pos` stands inside a token: between two bytes that are neither white space nor brackets.
+priv fn splits(d: [u8], pos: u64) -> bool {
+    if pos == 0 || pos + 1 >= d.len() {
+        return false
+    }
+    let before = d[pos - 1]
+    let after = d[pos + 1]
+    !is_content_space(before) && !is_delimiter(before) && !is_content_space(after) && !is_delimiter(after)
+}
+
+/// Runs operators from `from`. Returns where it stopped and whether a `Do` is waiting.
+priv fn Interpreter.execute(mut it: Interpreter, d: [u8], from: u64, floor: u64, states: u64, mut doc: Document, mut store: FontStore, resources: u32, mut page: PageContent) -> (u64, bool) {
+    let rules = doc.rules
+    let pos = from
+    let inline_mark: u64 = floor
+    while pos < d.len() {
+        let c = d[pos]
+        if c == 32 || c == 10 || c == 13 || c == 9 || c == 0 || c == 12 || c == 11 {
+            // scanners pad with zeros between the parts of a page; inside a text object, or between an operand and its
+            // operator, they stand over something
+            if c == 0 && (splits(d, pos) || (it.in_text || it.operands.len() > floor) && zero_run(d, pos)) {
+                it.garbled = true
+            }
+            pos += 1
+            continue
+        }
+        if c == '%' {
+            pos = line_end(d, pos)
+            continue
+        }
+        it.tokens += 1
+        if it.tokens > MAX_TOKENS || it.bytes.len() > it.limits.content {
+            page.limit = true
+            it.stop = true
+            break
+        }
+        if c == '[' {
+            let found = it.array(d, pos + 1, rules)
+            it.push(found.0)
+            pos = found.1
+            continue
+        }
+        if !is_letter(c) {
+            let found = it.operand(d, pos, rules)
+            if found.0 is .Some(operand) {
+                it.push(operand)
+                pos = found.1
+                continue
+            }
+            if found.1 != pos {
+                pos = found.1
+                continue
+            }
+            // `>>` closes a dictionary written among the operands (`BDC`)
+            if c == '>' && at(d, pos + 1) == '>' {
+                pos += 2
+                continue
+            }
+            if c != '\'' && c != '"' {
+                // any other byte is an unknown operator of its own
+                if it.compatibility == 0 {
+                    page.damaged = true
+                }
+                pos += 1
+                continue
+            }
+        }
+        let end = if c == '\'' || c == '"' { pos + 1 } else { keyword_end(d, pos) }
+        let n = end - pos
+        // outside `BX`..`EX` a word that is no operator means the bytes are not what was written
+        if it.compatibility == 0 && !is_operator(d[pos..end]) {
+            page.damaged = true
+        }
+        if n == 2 && c == 'B' && at(d, pos + 1) == 'X' {
+            it.compatibility += 1
+        } else if n == 2 && c == 'E' && at(d, pos + 1) == 'X' && it.compatibility > 0 {
+            it.compatibility -= 1
+        }
+        if it.compatibility == 0 && !it.as_written && it.fresh > most_operands(d[pos..end]) {
+            // the operator of the first ones was lost
+            it.garbled = true
+        }
+        it.fresh = 0
+        let second = at(d, pos + 1)
+        let third = at(d, pos + 2)
+        let have = it.operands.len() - floor
+        let v: [f64; 6] = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0]
+        pos = end
+        if n == 1 {
+            if c == 'm' || c == 'l' {
+                if have < 2 {
+                    it.garbled = true
+                    it.clear_stack(floor)
+                    continue
+                }
+                if it.numbers(2, mut v) {
+                    it.segment(c, v[0], v[1])
+                }
+                it.drop_operands(2, floor)
+            } else if c == 'c' {
+                if have < 6 {
+                    it.garbled = true
+                    it.clear_stack(floor)
+                    continue
+                }
+                if it.numbers(6, mut v) {
+                    it.bend(v[0], v[1], v[4], v[5])
+                    it.bend(v[2], v[3], v[4], v[5])
+                    it.segment('c', v[4], v[5])
+                }
+                it.drop_operands(6, floor)
+            } else if c == 'v' || c == 'y' {
+                if have < 4 {
+                    it.garbled = true
+                    it.clear_stack(floor)
+                    continue
+                }
+                if it.numbers(4, mut v) {
+                    it.bend(v[0], v[1], v[2], v[3])
+                    it.segment('c', v[2], v[3])
+                }
+                it.drop_operands(4, floor)
+            } else if c == 'h' {
+                if it.path.len() > 0 {
+                    it.segment('h', 0.0, 0.0)
+                }
+            } else if c == 'S' {
+                it.paint(PAINT_STROKE, mut page, doc.limits.shapes)
+            } else if c == 'f' || (c == 'F' && rules.has(RULE_FILL_F)) {
+                it.paint(PAINT_FILL, mut page, doc.limits.shapes)
+            } else if c == 'B' {
+                it.paint(PAINT_FILL | PAINT_STROKE, mut page, doc.limits.shapes)
+            } else if c == 's' {
+                if it.path.len() > 0 {
+                    it.segment('h', 0.0, 0.0)
+                }
+                it.paint(PAINT_STROKE, mut page, doc.limits.shapes)
+            } else if c == 'b' {
+                if it.path.len() > 0 {
+                    it.segment('h', 0.0, 0.0)
+                }
+                it.paint(PAINT_FILL | PAINT_STROKE, mut page, doc.limits.shapes)
+            } else if c == 'n' {
+                it.clear_path()
+            } else if c == 'W' {
+                it.clip_next = true
+            } else if c == 'q' {
+                if it.states.len() >= MAX_SAVED_STATES {
+                    page.limit = true
+                } else {
+                    it.states.push(it.state)
+                }
+            } else if c == 'Q' {
+                if it.states.len() > states {
+                    if (try it.states.pop()).ok() is .Some(saved) {
+                        it.state = saved
+                    }
+                }
+            } else if c == '\'' || c == '"' {
+                let need: u64 = if c == '"' { 3 } else { 1 }
+                if have < need {
+                    continue
+                }
+                let text = it.operands[it.operands.len() - 1]
+                let good = text.kind == OPERAND_STRING
+                if c == '"' {
+                    let word = it.operands[it.operands.len() - 3]
+                    let spacing = it.operands[it.operands.len() - 2]
+                    if word.kind != OPERAND_NUMBER || spacing.kind != OPERAND_NUMBER {
+                        good = false
+                    } else if good {
+                        it.state.word_spacing = word.value
+                        it.state.spacing = spacing.value
+                    }
+                }
+                if good {
+                    // pdfplumber shows the string of `"` without moving to the next line
+                    if c == '\'' || rules.has(RULE_QUOTE_LINE) {
+                        it.next_line(0.0, 0.0 - it.state.leading)
+                    }
+                    it.show(store, text, mut page, rules, doc.limits)
+                }
+                it.drop_operands(need, floor)
+            } else if c == 'g' || c == 'G' {
+                let stroke = c == 'G'
+                if have >= 1 {
+                    if stroke {
+                        it.state.stroke_space = 1
+                    } else {
+                        it.state.fill_space = 1
+                    }
+                    it.set_colour(stroke, 1)
+                    it.drop_operands(1, floor)
+                }
+            } else if c == 'k' || c == 'K' {
+                let stroke = c == 'K'
+                if have >= 4 {
+                    if stroke {
+                        it.state.stroke_space = 4
+                    } else {
+                        it.state.fill_space = 4
+                    }
+                    it.set_colour(stroke, 4)
+                    it.drop_operands(4, floor)
+                }
+            } else if c == 'w' && have >= 1 && it.operands[it.operands.len() - 1].kind == OPERAND_NUMBER {
+                it.state.line_width = std.f64.abs(it.operands[it.operands.len() - 1].value)
+                it.drop_operands(1, floor)
+            } else if c == 'w' || c == 'J' || c == 'j' || c == 'M' || c == 'i' {
+                if have >= 1 && it.operands[it.operands.len() - 1].kind != OPERAND_NUMBER {
+                    it.garbled = true
+                }
+                it.drop_operands(1, floor)
+            }
+            // `F` in compat mode, `W` and unknown letters leave the stack alone
+            continue
+        }
+        if n == 2 {
+            if c == 'T' {
+                if second == 'j' || second == 'J' {
+                    if have < 1 {
+                        continue
+                    }
+                    let text = it.operands[it.operands.len() - 1]
+                    let wanted = if second == 'j' { OPERAND_STRING } else { OPERAND_ARRAY }
+                    if text.kind == wanted {
+                        it.show(store, text, mut page, rules, doc.limits)
+                    } else {
+                        it.garbled = true
+                    }
+                    it.drop_operands(1, floor)
+                } else if second == 'd' || second == 'D' {
+                    if have < 2 {
+                        it.garbled = true
+                        it.clear_stack(floor)
+                        continue
+                    }
+                    if it.numbers(2, mut v) {
+                        if second == 'D' {
+                            it.state.leading = 0.0 - v[1]
+                        }
+                        it.next_line(v[0], v[1])
+                    }
+                    it.drop_operands(2, floor)
+                } else if second == 'm' {
+                    if have < 6 {
+                        it.garbled = true
+                        it.clear_stack(floor)
+                        continue
+                    }
+                    if it.numbers(6, mut v) {
+                        it.state.line = Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+                        it.state.lx = 0.0
+                        it.state.ly = 0.0
+                    }
+                    it.drop_operands(6, floor)
+                } else if second == '*' {
+                    it.next_line(0.0, 0.0 - it.state.leading)
+                } else if second == 'f' {
+                    if have < 2 {
+                        it.garbled = true
+                        it.clear_stack(floor)
+                        continue
+                    }
+                    let name = it.operands[it.operands.len() - 2]
+                    let size = it.operands[it.operands.len() - 1]
+                    if name.kind == OPERAND_NAME && size.kind == OPERAND_NUMBER {
+                        it.name.clear()
+                        for i in name.at.to_u64()..name.at.to_u64() + name.len.to_u64() {
+                            it.name.push(it.bytes[i])
+                        }
+                        it.state.size = size.value
+                        it.select_font(mut doc, mut store, resources, mut page)
+                    } else {
+                        it.garbled = true
+                    }
+                    it.drop_operands(2, floor)
+                } else if second == 'c' || second == 'w' || second == 'z' || second == 'L' || second == 's' || second == 'r' {
+                    if have < 1 {
+                        it.garbled = true
+                        it.clear_stack(floor)
+                        continue
+                    }
+                    if it.numbers(1, mut v) {
+                        if second == 'c' {
+                            it.state.spacing = v[0]
+                        } else if second == 'w' {
+                            it.state.word_spacing = v[0]
+                        } else if second == 'z' {
+                            it.state.scale = v[0]
+                        } else if second == 'L' {
+                            it.state.leading = v[0]
+                        } else if second == 's' {
+                            it.state.rise = v[0]
+                        } else if second == 'r' {
+                            it.state.render = if v[0] >= 0.0 && v[0] < 8.0 { v[0].to_u64().to_u8() } else { 0 }
+                        }
+                    }
+                    it.drop_operands(1, floor)
+                }
+            } else if c == 'c' && second == 'm' {
+                if have < 6 {
+                    it.garbled = true
+                    it.clear_stack(floor)
+                    continue
+                }
+                if it.numbers(6, mut v) {
+                    let m = Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+                    it.state.ctm = m.then(it.state.ctm)
+                }
+                it.drop_operands(6, floor)
+            } else if c == 'r' && second == 'e' {
+                if have < 4 {
+                    it.garbled = true
+                    it.clear_stack(floor)
+                    continue
+                }
+                if it.numbers(4, mut v) {
+                    let x = v[0]
+                    let y = v[1]
+                    let w = v[2]
+                    let h = v[3]
+                    it.segment('m', x, y)
+                    it.segment('l', x + w, y)
+                    it.segment('l', x + w, y + h)
+                    it.segment('l', x, y + h)
+                    it.segment('h', 0.0, 0.0)
+                }
+                it.drop_operands(4, floor)
+            } else if c == 'f' && second == '*' {
+                it.paint(PAINT_FILL, mut page, doc.limits.shapes)
+            } else if c == 'B' && second == '*' {
+                it.paint(PAINT_FILL | PAINT_STROKE, mut page, doc.limits.shapes)
+            } else if c == 'b' && second == '*' {
+                if it.path.len() > 0 {
+                    it.segment('h', 0.0, 0.0)
+                }
+                it.paint(PAINT_FILL | PAINT_STROKE, mut page, doc.limits.shapes)
+            } else if c == 'W' && second == '*' {
+                it.clip_next = true
+            } else if c == 'E' && second == 'T' {
+                it.in_text = false
+                if it.text_clips {
+                    it.narrow_to_text(page)
+                }
+            } else if c == 'B' && second == 'T' {
+                it.in_text = true
+                it.text_clips = false
+                it.text_from = page.chars.len()
+                it.state.line = Matrix.identity()
+                it.state.lx = 0.0
+                it.state.ly = 0.0
+            } else if c == 'B' && second == 'I' {
+                inline_mark = it.operands.len()
+            } else if c == 'I' && second == 'D' {
+                let mark = if inline_mark > it.operands.len() { it.operands.len() } else { inline_mark }
+                let known = rules.has(RULE_INLINE_IMAGES)
+                let ascii85 = !known && it.inline_is_ascii85(mark)
+                let image = if known { it.inline_entries(mark, mut doc, resources) } else { InlineImage {} }
+                it.clear_stack(mark)
+                inline_mark = floor
+                it.image(IMAGE_UNKNOWN, 0, false, mut page, doc.limits.shapes)
+                if known {
+                    let found = inline_end(mut doc, d, end, image)
+                    pos = found.0
+                    if !found.1 {
+                        // the end is a guess: what looks odd after it proves nothing
+                        it.compatibility += 1
+                    }
+                } else {
+                    pos = skip_inline_data(d, end, ascii85)
+                    it.compatibility += 1
+                }
+            } else if c == 'D' && second == 'o' {
+                if have < 1 {
+                    continue
+                }
+                let name = it.operands[it.operands.len() - 1]
+                if name.kind == OPERAND_NAME {
+                    it.name.clear()
+                    for i in name.at.to_u64()..name.at.to_u64() + name.len.to_u64() {
+                        it.name.push(it.bytes[i])
+                    }
+                    it.drop_operands(1, floor)
+                    return (pos, true)
+                }
+                it.drop_operands(1, floor)
+            } else if (c == 'r' && second == 'g') || (c == 'R' && second == 'G') {
+                let stroke = c == 'R'
+                if have >= 3 {
+                    if stroke {
+                        it.state.stroke_space = 3
+                    } else {
+                        it.state.fill_space = 3
+                    }
+                    it.set_colour(stroke, 3)
+                    it.drop_operands(3, floor)
+                }
+            } else if (c == 'c' && second == 's') || (c == 'C' && second == 'S') {
+                let stroke = c == 'C'
+                if have >= 1 {
+                    let name = it.operands[it.operands.len() - 1]
+                    let kind: u8 = 0
+                    if name.kind == OPERAND_NAME {
+                        let bytes = it.bytes.view_of()[name.at.to_u64()..name.at.to_u64() + name.len.to_u64()].to_vec()
+                        // only says what is painted white: nothing is lost without it
+                        let broken = doc.broken_hits
+                        kind = space_kind(mut doc, resources, bytes.view_of())
+                        doc.broken_hits = broken
+                    }
+                    if stroke {
+                        it.state.stroke_space = kind
+                    } else {
+                        it.state.fill_space = kind
+                    }
+                    // the initial colour of the device spaces is black
+                    it.set_colour(stroke, 0)
+                    if !stroke {
+                        it.state.patterned = false
+                    }
+                    it.drop_operands(1, floor)
+                }
+            } else if (c == 's' && second == 'c') || (c == 'S' && second == 'C') {
+                let stroke = c == 'S'
+                let kind = if stroke { it.state.stroke_space } else { it.state.fill_space }
+                it.set_colour(stroke, kind)
+                it.clear_stack(floor)
+            } else if c == 'g' && second == 's' {
+                if have >= 1 {
+                    let name = it.operands[it.operands.len() - 1]
+                    if name.kind == OPERAND_NAME {
+                        let bytes = it.bytes.view_of()[name.at.to_u64()..name.at.to_u64() + name.len.to_u64()].to_vec()
+                        let broken = doc.broken_hits
+                        it.graphics_state(mut doc, resources, bytes.view_of())
+                        doc.broken_hits = broken
+                        if rules.has(RULE_STATE_FONT) {
+                            it.state_font(mut doc, mut store, resources, bytes.view_of(), mut page)
+                        }
+                    }
+                    it.drop_operands(1, floor)
+                }
+            } else if (c == 'r' && second == 'i') || (c == 's' && second == 'h') || (c == 'M' && second == 'P') {
+                if c == 's' {
+                    it.shade(mut page)
+                }
+                it.drop_operands(1, floor)
+            } else if c == 'D' && second == 'P' {
+                it.drop_operands(2, floor)
+            } else if c == 'd' && second == '0' {
+                it.drop_operands(2, floor)
+            } else if c == 'd' && second == '1' {
+                it.drop_operands(6, floor)
+            }
+            // `ET`, `W*`, `EI`, `BX`, `EX` have no effect
+            continue
+        }
+        if n == 3 {
+            if (c == 's' && second == 'c' && third == 'n') || (c == 'S' && second == 'C' && third == 'N') {
+                let stroke = c == 'S'
+                let kind = if stroke { it.state.stroke_space } else { it.state.fill_space }
+                it.set_colour(stroke, kind)
+                it.clear_stack(floor)
+            } else if c == 'B' && (second == 'M' || second == 'D') && third == 'C' {
+                it.open_mark(second == 'D', floor, mut doc, resources)
+            } else if c == 'E' && second == 'M' && third == 'C' {
+                it.close_mark()
+            }
+            continue
+        }
+        if n == 4 && same_bytes(d[end - 4..end], "true") {
+            it.push(Operand { kind: OPERAND_NUMBER, at: 0, len: 0, value: 1.0 })
+        } else if n == 5 && same_bytes(d[end - 5..end], "false") {
+            it.push(Operand { kind: OPERAND_NUMBER, at: 0, len: 0, value: 0.0 })
+        }
+    }
+    (d.len(), false)
+}
+
+/// The `/Font` entry of an `/ExtGState`: a font and its size.
+priv fn Interpreter.state_font(mut it: Interpreter, mut doc: Document, mut store: FontStore, resources: u32, name: [u8], mut page: PageContent) {
+    let broken = doc.broken_hits
+    let entry = resource(mut doc, resources, "ExtGState", name)
+    let dict = doc.resolve(entry)
+    let pair = doc.get(dict, "Font")
+    let size = doc.item(pair, 1)
+    doc.broken_hits = broken
+    if doc.objs.array_len(pair) != 2 {
+        return
+    }
+    let font = doc.objs.item(pair, 0)
+    let key: Vec<u8> = [0xffu8]
+    for k in 0u64..4 {
+        key.push(((font >> (8 * k).to_u32()) & 255).to_u8())
+    }
+    it.name = name.to_vec()
+    it.take_font(mut doc, mut store, resources, font, key, mut page)
+    it.state.size = doc.objs.number(size) ?? it.state.size
+}
+
+/// `BMC` and `BDC`. What else lies on the stack is no operand of a lost operator: some writers name the tag twice.
+priv fn Interpreter.open_mark(mut it: Interpreter, listed: bool, floor: u64, mut doc: Document, resources: u32) {
+    let n = it.operands.len()
+    it.marks += 1
+    if listed && n >= floor + 2 && doc.rules.has(RULE_LAYERS) {
+        let tag = it.operands[n - 2]
+        let value = it.operands[n - 1]
+        if tag.kind == OPERAND_NAME && value.kind == OPERAND_NAME && same_bytes(it.name_at(tag), "OC") {
+            let name = it.name_at(value).to_vec()
+            let broken = doc.broken_hits
+            // the name is looked for among all of them
+            let list = doc.get(resources, "Properties")
+            if !doc.spend(doc.objs.dict_len(list)) {
+                doc.limit_hits += 1
+            }
+            let group = if doc.work_left == 0 { 0 } else { resource(mut doc, resources, "Properties", name.view_of()) }
+            doc.broken_hits = broken
+            if group != 0 && !doc.shows(group) && it.off_marks.len() < MAX_SAVED_STATES {
+                it.off_marks.push(it.marks)
+            }
+        }
+    }
+    it.clear_stack(floor)
+}
+
+/// `EMC`.
+priv fn Interpreter.close_mark(mut it: Interpreter) {
+    let n = it.off_marks.len()
+    if n > 0 && it.off_marks[n - 1] == it.marks {
+        it.off_marks.truncate(n - 1)
+    }
+    if it.marks > 0 {
+        it.marks -= 1
+    }
+}
+
+/// Whether what is drawn now is on a layer that is off.
+@inline
+pub fn Interpreter.is_off(it: Interpreter) -> bool {
+    it.off_marks.len() > 0 || it.off_forms > 0
+}
+
+/// The opacity entries of an `/ExtGState`.
+priv fn Interpreter.graphics_state(mut it: Interpreter, mut doc: Document, resources: u32, name: [u8]) {
+    let entry = resource(mut doc, resources, "ExtGState", name)
+    let dict = doc.resolve(entry)
+    if doc.get_number(dict, "LW") is .Some(width) {
+        it.state.line_width = std.f64.abs(width)
+    }
+    let blend = doc.get(dict, "BM")
+    if doc.objs.kind(blend) == .Array {
+        blend = doc.item(blend, 0)
+    }
+    if !doc.objs.is_null(blend) {
+        it.state.inverts = doc.objs.is_name(blend, "Difference") || doc.objs.is_name(blend, "Exclusion")
+    }
+    // how inks mix matters only where the pictures are looked at
+    if doc.looking {
+        let over = doc.get(dict, "op")
+        if doc.objs.is_null(over) {
+            over = doc.get(dict, "OP")
+        }
+        let multiplied = doc.objs.is_name(blend, "Multiply") || doc.objs.is_name(blend, "Darken") || doc.objs.is_name(blend, "ColorBurn")
+        if multiplied || (doc.objs.boolean(over) ?? false) {
+            it.state.paint |= PAINT_DARKEN
+        } else if !doc.objs.is_null(blend) || !doc.objs.is_null(over) {
+            it.state.paint &= ~PAINT_DARKEN
+        }
+    }
+    if doc.get_number(dict, "ca") is .Some(fill) {
+        if fill <= 0.0 {
+            it.state.paint |= PAINT_FILL_CLEAR
+        } else {
+            it.state.paint &= ~PAINT_FILL_CLEAR
+        }
+    }
+    if doc.get_number(dict, "CA") is .Some(stroke) {
+        if stroke <= 0.0 {
+            it.state.paint |= PAINT_STROKE_CLEAR
+        } else {
+            it.state.paint &= ~PAINT_STROKE_CLEAR
+        }
+    }
+}

@@ -1,0 +1,927 @@
+// Colour spaces (ISO 32000 §8.6) and the functions they are told by (§7.10), taken out of a document so that samples can be
+// turned into sRGB without it.
+namespace pdfblood
+
+pub const SPACE_GREY: u8 = 0
+pub const SPACE_RGB: u8 = 1
+pub const SPACE_CMYK: u8 = 2
+pub const SPACE_LAB: u8 = 3
+/// Numbers of colours in a table.
+pub const SPACE_TABLE: u8 = 4
+/// Amounts of inks, told by a function in terms of another space.
+pub const SPACE_INKS: u8 = 5
+/// The amount of one ink that is black, or stands for all of them.
+pub const SPACE_BLACK: u8 = 6
+/// Grey or RGB told by exponents and a matrix (`CalGray`, `CalRGB`), where that is not about what sRGB is.
+pub const SPACE_TUNED: u8 = 7
+
+/// Spaces may be told in terms of others: an ink of an ink of a table does not exist.
+const MAX_SPACE_DEPTH: u64 = 4
+/// Parts of a pixel; DeviceN allows 32.
+pub const MAX_PARTS: u64 = 32
+/// Profiles for grey or RGB seen in documents have up to 1 MB.
+const MAX_PROFILE: u64 = 4_194_304
+
+pub struct Space {
+    family: u8
+    parts: u64
+    /// Lowest and highest value of each part, for what a full range of samples means; empty for 0 to 1.
+    ranges: Vec<f64> = []
+    /// Of a table: three bytes for each colour.
+    table: Vec<u8> = []
+    /// Of a tuned space: the exponent of each part, and what a full part gives of red, green and blue light.
+    tune: Vec<f64> = []
+    /// Of inks: the function, and the space of what it gives.
+    ink: Vec<Function> = []
+    other: Vec<Space> = []
+    /// The ICC profile of the colours that come out, where it is not close to sRGB.
+    profile: Vec<u8> = []
+    /// The colours that come out are near those meant, and no more.
+    approximate: bool = false
+}
+
+pub fn Space.plain(family: u8) -> Space {
+    Space { family, parts: if family == SPACE_RGB || family == SPACE_LAB { 3 } else if family == SPACE_CMYK { 4 } else { 1 }, approximate: family == SPACE_CMYK }
+}
+
+/// The space that `h` tells: a name, or an array. Names that are not standard ones are looked up in `resources`.
+pub fn read_space(mut doc: Document, h: u32, resources: u32, depth: u64) -> Option<Space> {
+    if depth > MAX_SPACE_DEPTH {
+        return .None
+    }
+    let given = doc.resolve(h)
+    let family = if doc.objs.kind(given) == .Array { doc.item(given, 0) } else { given }
+    let name = doc.objs.bytes(family).to_vec()
+    let n: [u8] = name.view_of()
+    if same_bytes(n, "DeviceGray") || same_bytes(n, "G") {
+        return .Some(Space.plain(SPACE_GREY))
+    }
+    if same_bytes(n, "DeviceRGB") || same_bytes(n, "RGB") {
+        return .Some(Space.plain(SPACE_RGB))
+    }
+    if same_bytes(n, "DeviceCMYK") || same_bytes(n, "CMYK") || same_bytes(n, "CalCMYK") {
+        return .Some(Space.plain(SPACE_CMYK))
+    }
+    if doc.objs.kind(given) == .Name {
+        let entry = resource(mut doc, resources, "ColorSpace", n)
+        return if entry == 0 { .None } else { read_space(mut doc, entry, 0, depth + 1) }
+    }
+    if same_bytes(n, "CalGray") || same_bytes(n, "CalRGB") {
+        return .Some(tuned_space(mut doc, doc.item(given, 1), n.len() == 6))
+    }
+    if same_bytes(n, "Lab") {
+        let s = Space.plain(SPACE_LAB)
+        let range = numbers_of(mut doc, doc.get(doc.item(given, 1), "Range"), 4)
+        s.ranges = [0.0, 100.0, -100.0, 100.0, -100.0, 100.0]
+        for k in 0..range.len() {
+            s.ranges[2 + k] = range[k]
+        }
+        return .Some(s)
+    }
+    if same_bytes(n, "ICCBased") {
+        return icc_space(mut doc, doc.item(given, 1), resources, depth)
+    }
+    if same_bytes(n, "Indexed") || same_bytes(n, "I") {
+        return table_space(mut doc, given, resources, depth)
+    }
+    if same_bytes(n, "Separation") || same_bytes(n, "DeviceN") {
+        let names = doc.item(given, 1)
+        let list = doc.objs.kind(names) == .Array
+        let parts = if list { doc.objs.array_len(names) } else { 1 }
+        if parts == 0 || parts > MAX_PARTS {
+            return .None
+        }
+        let only = if list && parts == 1 { doc.item(names, 0) } else { names }
+        if parts == 1 && (doc.objs.is_name(only, "Black") || doc.objs.is_name(only, "All")) {
+            return .Some(Space.plain(SPACE_BLACK))
+        }
+        let .Some(other) = read_space(mut doc, doc.objs.item(given, 2), resources, depth + 1) else { return .None }
+        let .Some(ink) = read_function(mut doc, doc.item(given, 3), 0) else { return .None }
+        if ink.inputs != parts || ink.outputs < other.parts || other.family == SPACE_TABLE {
+            return .None
+        }
+        let profile = other.profile.clone()
+        return .Some(Space { family: SPACE_INKS, parts, ink: [ink], other: [other], profile, approximate: true })
+    }
+    // the colours under a pattern
+    if same_bytes(n, "Pattern") && doc.objs.array_len(given) > 1 {
+        return read_space(mut doc, doc.objs.item(given, 1), resources, depth + 1)
+    }
+    .None
+}
+
+/// Numbers of an array, when it has `count` of them.
+priv fn numbers_of(mut doc: Document, h: u32, count: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if doc.objs.array_len(h) != count {
+        return out
+    }
+    for i in 0..count {
+        let item = doc.item(h, i)
+        let .Some(v) = doc.objs.number(item) else { return [] }
+        out.push(v)
+    }
+    out
+}
+
+/// The white of screens, and how much red, green and blue light of sRGB is in X, Y and Z.
+const SCREEN_WHITE: [f64; 3] = [0.9505f64, 1.0, 1.089]
+const LIGHTS: [f64; 9] = [3.2404542f64, -1.5371385, -0.4985314, -0.969266, 1.8760108, 0.041556, 0.0556434, -0.2040259, 1.0572252]
+
+/// `CalGray` or `CalRGB` (ISO 32000 §8.6.5.2 and §8.6.5.3); a plain space when it says about the same as sRGB.
+priv fn tuned_space(mut doc: Document, dict: u32, colours: bool) -> Space {
+    let plain = Space.plain(if colours { SPACE_RGB } else { SPACE_GREY })
+    let parts = plain.parts
+    let s = Space { family: SPACE_TUNED, parts }
+    let powers = doc.get(dict, "Gamma")
+    let each = numbers_of(mut doc, powers, 3)
+    // half of full is 0.214 in sRGB
+    let usual = true
+    for k in 0..parts {
+        let power = std.f64.clamp(if !colours { doc.objs.number(powers) ?? 1.0 } else if each.len() == 3 { each[k] } else { 1.0 }, 0.01, 100.0)
+        usual = usual && power > 2.12 && power < 2.29
+        s.tune.push(power)
+    }
+    if colours {
+        let white = numbers_of(mut doc, doc.get(dict, "WhitePoint"), 3)
+        let matrix = numbers_of(mut doc, doc.get(dict, "Matrix"), 9)
+        if matrix.len() == 0 {
+            matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        }
+        for part in 0u64..3 {
+            for light in 0u64..3 {
+                let v = 0.0
+                for k in 0u64..3 {
+                    // the white of the file is to be that of the screen
+                    let fit = if white.len() == 3 && white[k] > 0.01 { SCREEN_WHITE[k] / white[k] } else { 1.0 }
+                    v += LIGHTS[3 * light + k] * fit * matrix[3 * part + k]
+                }
+                usual = usual && std.f64.abs(v - (if part == light { 1.0 } else { 0.0 })) < 0.03
+                s.tune.push(v)
+            }
+        }
+    }
+    if usual { plain } else { s }
+}
+
+priv fn icc_space(mut doc: Document, stream: u32, resources: u32, depth: u64) -> Option<Space> {
+    let parts = doc.get_int(stream, "N") ?? 0
+    let profile = doc.decode_stream(stream, MAX_PROFILE).data
+    let p: [u8] = profile.view_of()
+    if parts != 1 && parts != 3 && parts != 4 {
+        // the profile itself says it too
+        parts = if p.len() < 128 { 0 } else if same_bytes(p[16..20], "GRAY") { 1 } else if same_bytes(p[16..20], "RGB ") || same_bytes(p[16..20], "Lab ") { 3 } else if same_bytes(p[16..20], "CMYK") { 4 } else { 0 }
+    }
+    if parts == 4 {
+        return .Some(Space.plain(SPACE_CMYK))
+    }
+    if parts != 1 && parts != 3 {
+        let other = doc.objs.lookup(stream, "Alternate")
+        return if other == 0 { .None } else { read_space(mut doc, other, resources, depth + 1) }
+    }
+    if parts == 3 && p.len() >= 128 && same_bytes(p[16..20], "Lab ") {
+        let s = Space.plain(SPACE_LAB)
+        s.ranges = [0.0, 100.0, -128.0, 127.0, -128.0, 127.0]
+        return .Some(s)
+    }
+    let s = Space.plain(if parts == 1 { SPACE_GREY } else { SPACE_RGB })
+    let fits = p.len() >= 132 && same_bytes(p[36..40], "acsp") && same_bytes(p[16..20], if parts == 1 { "GRAY" } else { "RGB " }) && be(p, 0, 4) <= p.len()
+    if fits && !is_usual_profile(p, parts == 1) {
+        s.profile = p[0..be(p, 0, 4)].to_vec()
+    }
+    .Some(s)
+}
+
+/// The place and length of a tag in an ICC profile (ICC.1:2010, 7.3).
+priv fn icc_tag(p: [u8], name: str) -> Option<[u8]> from { p } {
+    let count = be(p, 128, 4)
+    for i in 0..std.num.min(count, 200) {
+        let at = 132 + 12 * i
+        if at + 12 > p.len() {
+            break
+        }
+        if same_bytes(p[at..at + 4], name) {
+            let from = be(p, at + 4, 4)
+            let size = be(p, at + 8, 4)
+            return if from <= p.len() && size <= p.len() - from { .Some(p[from..from + size]) } else { .None }
+        }
+    }
+    .None
+}
+
+/// What a tone curve gives for one half.
+priv fn curve_middle(t: [u8]) -> Option<f64> {
+    if t.len() < 12 {
+        return .None
+    }
+    if same_bytes(t[0..4], "curv") {
+        let n = be(t, 8, 4)
+        if n == 0 {
+            return .Some(0.5)
+        }
+        if n == 1 {
+            return .Some(std.f64.pow(0.5, be(t, 12, 2).to_f64() / 256.0))
+        }
+        return if t.len() < 12 + 2 * n { .None } else { .Some(be(t, 12 + 2 * (n / 2), 2).to_f64() / 65535.0) }
+    }
+    if same_bytes(t[0..4], "para") {
+        let kind = be(t, 8, 2)
+        let v: [f64; 5] = [0.0f64; 5]
+        for k in 0u64..5 {
+            v[k] = be(t, 12 + 4 * k, 4).to_u32().to_i32().to_f64() / 65536.0
+        }
+        if kind == 0 {
+            return .Some(std.f64.pow(0.5, v[0]))
+        }
+        return if kind == 3 { .Some(std.f64.pow(std.f64.max(v[1] * 0.5 + v[2], 0.0), v[0])) } else { .None }
+    }
+    .None
+}
+
+/// Whether a profile says about what a picture without one is taken for: sRGB, or grey with the same tones. Half of full
+/// is 0.214 in sRGB and 0.218 with an exponent of 2.2.
+priv fn is_usual_profile(p: [u8], grey: bool) -> bool {
+    let .Some(curve) = icc_tag(p, if grey { "kTRC" } else { "rTRC" }) else { return false }
+    let middle = curve_middle(curve) ?? 0.0
+    if middle < 0.205 || middle > 0.227 {
+        return false
+    }
+    if grey {
+        return true
+    }
+    // the colorants of sRGB, seen in the light of ICC profiles (D50)
+    let wanted: [f64; 9] = [0.4361f64, 0.2225, 0.0139, 0.3851, 0.7169, 0.0971, 0.1431, 0.0606, 0.7141]
+    let names: [str; 3] = ["rXYZ", "gXYZ", "bXYZ"]
+    for k in 0u64..3 {
+        let .Some(t) = icc_tag(p, names[k]) else { return false }
+        if t.len() < 20 {
+            return false
+        }
+        for i in 0u64..3 {
+            let v = be(t, 8 + 4 * i, 4).to_u32().to_i32().to_f64() / 65536.0
+            if std.f64.abs(v - wanted[3 * k + i]) > 0.004 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn table_space(mut doc: Document, given: u32, resources: u32, depth: u64) -> Option<Space> {
+    let .Some(base) = read_space(mut doc, doc.objs.item(given, 1), resources, depth + 1) else { return .None }
+    if base.family == SPACE_TABLE {
+        return .None
+    }
+    let last = std.num.clamp(doc.get_int_item(given, 2) ?? 255, 0, 255).to_u64()
+    let held = doc.item(given, 3)
+    let bytes = if doc.objs.kind(held) == .Stream { doc.decode_stream(held, 1_048_576).data } else { doc.objs.bytes(held).to_vec() }
+    let s = Space { family: SPACE_TABLE, parts: 1, profile: base.profile.clone(), approximate: base.approximate }
+    let v: [f64; 32] = [0.0f64; 32]
+    for i in 0..last + 1 {
+        for k in 0..base.parts {
+            let at = i * base.parts + k
+            // a table that is too short is taken to go on with zeros
+            let share = (if at < bytes.len() { bytes[at] } else { 0 }).to_f64() / 255.0
+            v[k] = if base.ranges.len() > 0 { base.ranges[2 * k] + share * (base.ranges[2 * k + 1] - base.ranges[2 * k]) } else { share }
+        }
+        s.table.push_bytes(base.rgb(v[0..base.parts]))
+    }
+    .Some(s)
+}
+
+priv fn Document.get_int_item(mut doc: Document, array: u32, i: u64) -> Option<i64> {
+    let h = doc.item(array, i)
+    doc.objs.int(h)
+}
+
+priv fn to_byte(v: f64) -> u8 {
+    std.f64.round(std.f64.clamp(v, 0.0, 1.0) * 255.0).to_u64().to_u8()
+}
+
+/// A colour of the space, its parts in their own ranges, as RGB.
+pub fn Space.rgb(s: Space, v: [f64]) -> [u8; 3] {
+    if s.family == SPACE_GREY || s.family == SPACE_BLACK {
+        let g = to_byte(if s.family == SPACE_BLACK { 1.0 - v[0] } else { v[0] })
+        return [g, g, g]
+    }
+    if s.family == SPACE_RGB {
+        return [to_byte(v[0]), to_byte(v[1]), to_byte(v[2])]
+    }
+    if s.family == SPACE_CMYK {
+        return inks_to_rgb(to_byte(v[0]), to_byte(v[1]), to_byte(v[2]), to_byte(v[3]))
+    }
+    if s.family == SPACE_TUNED {
+        let light: [f64; 3] = [0.0f64; 3]
+        for k in 0..s.parts {
+            let own = std.f64.pow(std.f64.clamp(v[k], 0.0, 1.0), s.tune[k])
+            for i in 0u64..3 {
+                light[i] += if s.parts == 1 { own } else { own * s.tune[3 + 3 * k + i] }
+            }
+        }
+        return [to_byte(shown_light(light[0])), to_byte(shown_light(light[1])), to_byte(shown_light(light[2]))]
+    }
+    if s.family == SPACE_LAB {
+        return lab_to_rgb(v[0], v[1], v[2])
+    }
+    if s.family == SPACE_TABLE {
+        let at = std.f64.clamp(v[0], 0.0, 255.0).to_u64() * 3
+        return if at + 3 <= s.table.len() { [s.table[at], s.table[at + 1], s.table[at + 2]] } else { [0u8, 0, 0] }
+    }
+    let made: [f64; 32] = [0.0f64; 32]
+    s.ink[0].run(v, mut made)
+    s.other[0].rgb(made[0..s.other[0].parts])
+}
+
+/// What the solid inks of a common offset press look like on white paper, alone and over each other, in sRGB: paper, cyan,
+/// magenta, blue (both), yellow, green, red, all three.
+const PRINTED: [i32; 24] = [255i32, 255, 255, 0, 174, 239, 236, 0, 140, 46, 49, 146, 255, 242, 0, 0, 166, 81, 237, 28, 36, 54, 53, 52]
+/// And black ink.
+const PRINTED_BLACK: [i32; 3] = [35i32, 31, 32]
+
+/// Amounts of ink as RGB, between the solid colours in proportion to the paper that each covers.
+@overflow(wrap)
+pub fn inks_to_rgb(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
+    let out: [u8; 3] = [0u8, 0, 0]
+    let a = c.to_i32()
+    let b = m.to_i32()
+    let d = y.to_i32()
+    let e = k.to_i32()
+    for i in 0u64..3 {
+        let p0 = PRINTED[i] * (255 - a) + PRINTED[3 + i] * a
+        let p1 = PRINTED[6 + i] * (255 - a) + PRINTED[9 + i] * a
+        let p2 = PRINTED[12 + i] * (255 - a) + PRINTED[15 + i] * a
+        let p3 = PRINTED[18 + i] * (255 - a) + PRINTED[21 + i] * a
+        // sixteen times the shade from here on
+        let q0 = (p0 * (255 - b) + p1 * b) / 4064
+        let q1 = (p2 * (255 - b) + p3 * b) / 4064
+        let light = (q0 * (255 - d) + q1 * d) / 255
+        // black takes light away in proportion
+        out[i] = clamp_sample((light * (255 * 255 - e * (255 - PRINTED_BLACK[i])) / (255 * 255) + 8) >> 4)
+    }
+    out
+}
+
+/// CIE L*a*b*, seen in its own white, as sRGB (IEC 61966-2-1, with the white of ICC profiles brought to that of screens).
+priv fn lab_to_rgb(l: f64, a: f64, b: f64) -> [u8; 3] {
+    let m = (l + 16.0) / 116.0
+    let x = 0.9642 * lab_step(m + a / 500.0)
+    let y = lab_step(m)
+    let z = 0.8249 * lab_step(m - b / 200.0)
+    [
+        to_byte(shown_light(3.1338561 * x - 1.6168667 * y - 0.4906146 * z)),
+        to_byte(shown_light(-0.9787684 * x + 1.9161415 * y + 0.033454 * z)),
+        to_byte(shown_light(0.0719453 * x - 0.2289914 * y + 1.4052427 * z)),
+    ]
+}
+
+priv fn lab_step(t: f64) -> f64 {
+    if t > 6.0 / 29.0 { t * t * t } else { 108.0 / 841.0 * (t - 4.0 / 29.0) }
+}
+
+priv fn shown_light(v: f64) -> f64 {
+    if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+// ---- Functions ----
+
+const FUNCTION_SAMPLED: u8 = 0
+const FUNCTION_POWER: u8 = 2
+const FUNCTION_JOINED: u8 = 3
+const FUNCTION_PROGRAM: u8 = 4
+
+const MAX_FUNCTION_DEPTH: u64 = 4
+/// Values of a sampled function that are kept.
+const MAX_FUNCTION_SAMPLES: u64 = 4_000_000
+/// Inputs a sampled function can have: every value is told from two to that power of its samples.
+const MAX_SAMPLED_INPUTS: u64 = 8
+const MAX_PROGRAM: u64 = 10_000
+const PROGRAM_STACK: u64 = 100
+
+pub struct Function {
+    kind: u8
+    inputs: u64
+    outputs: u64
+    domain: Vec<f64> = []
+    range: Vec<f64> = []
+    // sampled
+    sizes: Vec<u64> = []
+    encode: Vec<f64> = []
+    values: Vec<f32> = []
+    // power
+    from: Vec<f64> = []
+    to: Vec<f64> = []
+    power: f64 = 1.0
+    // joined
+    parts: Vec<Function> = []
+    bounds: Vec<f64> = []
+    // program
+    code: Vec<Instruction> = []
+}
+
+@derive(Copy)
+priv struct Instruction {
+    op: u8
+    /// A number to push, or how many instructions to pass over.
+    v: f64
+}
+
+const OP_PUSH: u8 = 0
+const OP_SKIP: u8 = 1
+const OP_SKIP_UNLESS: u8 = 2
+/// The operators of §7.10.5.2; their numbers start at 10.
+const PROGRAM_WORDS: str = "abs add atan ceiling cos cvi cvr div exp floor idiv ln log mod mul neg round sin sqrt sub truncate and bitshift eq false ge gt le lt ne not or true xor copy dup exch index pop roll"
+
+priv fn read_function(mut doc: Document, h: u32, depth: u64) -> Option<Function> {
+    let kind = doc.get_int(h, "FunctionType") ?? -1
+    let domain = pairs_of(mut doc, doc.get(h, "Domain"))
+    let range = pairs_of(mut doc, doc.get(h, "Range"))
+    let inputs = domain.len() / 2
+    if inputs == 0 || inputs > MAX_PARTS || range.len() / 2 > MAX_PARTS || depth > MAX_FUNCTION_DEPTH {
+        return .None
+    }
+    let f = Function { kind: FUNCTION_POWER, inputs, outputs: range.len() / 2, domain, range }
+    if kind == 0 {
+        f.kind = FUNCTION_SAMPLED
+        return read_samples(mut doc, h, f)
+    }
+    if kind == 2 && inputs == 1 {
+        let low = doc.get(h, "C0")
+        let high = doc.get(h, "C1")
+        f.from = if doc.objs.is_null(low) { [0.0] } else { numbers_of(mut doc, low, doc.objs.array_len(low)) }
+        f.to = if doc.objs.is_null(high) { [1.0] } else { numbers_of(mut doc, high, doc.objs.array_len(high)) }
+        f.power = doc.get_number(h, "N") ?? 1.0
+        f.outputs = f.from.len()
+        return if f.outputs == 0 || f.outputs > MAX_PARTS || f.to.len() != f.outputs { .None } else { .Some(f) }
+    }
+    if kind == 3 && inputs == 1 {
+        f.kind = FUNCTION_JOINED
+        let list = doc.get(h, "Functions")
+        let n = doc.objs.array_len(list)
+        if n == 0 || n > 1000 {
+            return .None
+        }
+        for i in 0..n {
+            let .Some(part) = read_function(mut doc, doc.item(list, i), depth + 1) else { return .None }
+            if part.inputs != 1 || (i > 0 && part.outputs != f.parts[0].outputs) {
+                return .None
+            }
+            f.parts.push(part)
+        }
+        f.outputs = f.parts[0].outputs
+        f.bounds = numbers_of(mut doc, doc.get(h, "Bounds"), n - 1)
+        f.encode = numbers_of(mut doc, doc.get(h, "Encode"), 2 * n)
+        return if f.bounds.len() + 1 != n || f.encode.len() != 2 * n { .None } else { .Some(f) }
+    }
+    if kind == 4 && f.outputs > 0 {
+        f.kind = FUNCTION_PROGRAM
+        let text = doc.decode_stream(h, 100_000).data
+        let at = skip_space(text.view_of(), 0)
+        if at >= text.len() || text[at] != '{' {
+            return .None
+        }
+        return if read_program(text.view_of(), at + 1, 0, mut f.code) is .Some(_) { .Some(f) } else { .None }
+    }
+    .None
+}
+
+/// The numbers of an array of pairs, 64 at most.
+priv fn pairs_of(mut doc: Document, h: u32) -> Vec<f64> {
+    let n = doc.objs.array_len(h)
+    if n % 2 != 0 || n > 4 * MAX_PARTS { [] } else { numbers_of(mut doc, h, n) }
+}
+
+priv fn read_samples(mut doc: Document, h: u32, move f: Function) -> Option<Function> {
+    let bits = doc.get_int(h, "BitsPerSample") ?? 0
+    let sizes = doc.get(h, "Size")
+    if f.outputs == 0 || f.inputs > MAX_SAMPLED_INPUTS || doc.objs.array_len(sizes) != f.inputs || !(bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 12 || bits == 16 || bits == 24 || bits == 32) {
+        return .None
+    }
+    let count = f.outputs
+    for i in 0..f.inputs {
+        let n = doc.get_int_item(sizes, i) ?? 0
+        if n < 1 || n.to_u64() > MAX_FUNCTION_SAMPLES / count {
+            return .None
+        }
+        f.sizes.push(n.to_u64())
+        count *= n.to_u64()
+    }
+    let encode = pairs_of(mut doc, doc.get(h, "Encode"))
+    let decode = pairs_of(mut doc, doc.get(h, "Decode"))
+    let range = if decode.len() == 2 * f.outputs { decode } else { f.range.clone() }
+    if encode.len() == 2 * f.inputs {
+        f.encode = encode
+    } else {
+        for n in f.sizes {
+            f.encode.push(0.0)
+            f.encode.push((n - 1).to_f64())
+        }
+    }
+    let data = doc.decode_stream(h, count * 4 + 64).data
+    let d: [u8] = data.view_of()
+    let wide = bits.to_u64()
+    if d.len() * 8 < count * wide {
+        return .None
+    }
+    let most = ((1u64 << wide) - 1).to_f64()
+    for i in 0..count {
+        let v: u64 = 0
+        if wide >= 8 && wide != 12 {
+            v = be(d, i * wide / 8, wide / 8)
+        } else {
+            for b in i * wide..(i + 1) * wide {
+                v = (v << 1) | (d[b / 8].to_u64() >> (7 - b % 8) & 1)
+            }
+        }
+        let k = i % f.outputs
+        f.values.push((range[2 * k] + v.to_f64() / most * (range[2 * k + 1] - range[2 * k])).to_f32())
+    }
+    .Some(f)
+}
+
+/// Reads a program up to its closing brace; returns the place after it.
+priv fn read_program(d: [u8], from: u64, depth: u64, mut code: Vec<Instruction>) -> Option<u64> {
+    let i = from
+    // where the blocks before `if` and `ifelse` start and end
+    let blocks: Vec<(u64, u64)> = []
+    while true {
+        i = skip_space(d, i)
+        if i >= d.len() || code.len() > MAX_PROGRAM || depth > 32 {
+            return .None
+        }
+        let c = d[i]
+        if c == '}' {
+            return .Some(i + 1)
+        }
+        if c == '{' {
+            // room for the jump that `if` will need
+            code.push(Instruction { op: OP_SKIP, v: 0.0 })
+            let start = code.len()
+            let .Some(next) = read_program(d, i + 1, depth + 1, mut code) else { return .None }
+            blocks.push((start, code.len()))
+            i = next
+            continue
+        }
+        if is_digit(c) || c == '-' || c == '+' || c == '.' {
+            let n = read_number(d, i)
+            if !n.ok || n.end <= i {
+                return .None
+            }
+            code.push(Instruction { op: OP_PUSH, v: n.value_of() })
+            i = n.end
+            continue
+        }
+        let end = i
+        while end < d.len() && is_letter(d[end]) {
+            end += 1
+        }
+        if end == i {
+            return .None
+        }
+        let word: [u8] = d[i..end]
+        i = end
+        let n = blocks.len()
+        if same_bytes(word, "if") {
+            if n < 1 || blocks[n - 1].1 != code.len() {
+                return .None
+            }
+            code[blocks[n - 1].0 - 1] = Instruction { op: OP_SKIP_UNLESS, v: (blocks[n - 1].1 - blocks[n - 1].0).to_f64() }
+            blocks.truncate(n - 1)
+            continue
+        }
+        if same_bytes(word, "ifelse") {
+            if n < 2 || blocks[n - 1].1 != code.len() || blocks[n - 2].1 + 1 != blocks[n - 1].0 {
+                return .None
+            }
+            // the place before the second block jumps over it from the end of the first
+            code[blocks[n - 2].0 - 1] = Instruction { op: OP_SKIP_UNLESS, v: (blocks[n - 1].0 - blocks[n - 2].0).to_f64() }
+            code[blocks[n - 1].0 - 1] = Instruction { op: OP_SKIP, v: (blocks[n - 1].1 - blocks[n - 1].0).to_f64() }
+            blocks.truncate(n - 2)
+            continue
+        }
+        let op: u8 = 10
+        let known = false
+        for w in PROGRAM_WORDS.split(" ") {
+            if same_bytes(word, w) {
+                known = true
+                break
+            }
+            op += 1
+        }
+        if !known {
+            return .None
+        }
+        code.push(Instruction { op, v: 0.0 })
+    }
+    .None
+}
+
+/// The function's values for `v`, into `out`.
+pub fn Function.run(f: Function, v: [f64], mut out: [f64; 32]) {
+    let x: [f64; 32] = [0.0f64; 32]
+    for i in 0..f.inputs {
+        let low = f.domain[2 * i]
+        x[i] = std.f64.min(std.f64.max(if i < v.len() { v[i] } else { 0.0 }, low), std.f64.max(low, f.domain[2 * i + 1]))
+    }
+    if f.kind == FUNCTION_SAMPLED {
+        f.between(x, mut out)
+    } else if f.kind == FUNCTION_POWER {
+        let share = if f.power == 1.0 { x[0] } else { std.f64.pow(x[0], f.power) }
+        for k in 0..f.outputs {
+            out[k] = f.from[k] + share * (f.to[k] - f.from[k])
+        }
+    } else if f.kind == FUNCTION_JOINED {
+        let k: u64 = 0
+        while k < f.bounds.len() && x[0] >= f.bounds[k] {
+            k += 1
+        }
+        let low = if k == 0 { f.domain[0] } else { f.bounds[k - 1] }
+        let high = if k == f.bounds.len() { f.domain[1] } else { f.bounds[k] }
+        let share = if high > low { (x[0] - low) / (high - low) } else { 0.0 }
+        f.parts[k].run([f.encode[2 * k] + share * (f.encode[2 * k + 1] - f.encode[2 * k])], mut out)
+    } else {
+        f.calculate(x, mut out)
+    }
+    for k in 0..std.num.min(f.outputs, f.range.len() / 2) {
+        out[k] = if std.f64.is_finite(out[k]) { std.f64.min(std.f64.max(out[k], f.range[2 * k]), f.range[2 * k + 1]) } else { f.range[2 * k] }
+    }
+}
+
+/// The value between the samples around a place, in proportion to how near each of them is.
+priv fn Function.between(f: Function, x: [f64; 32], mut out: [f64; 32]) {
+    let below: [u64; 8] = [0u64; 8]
+    let share: [f64; 8] = [0.0f64; 8]
+    for i in 0..f.inputs {
+        let width = f.domain[2 * i + 1] - f.domain[2 * i]
+        let at = f.encode[2 * i] + (if width > 0.0 { (x[i] - f.domain[2 * i]) / width } else { 0.0 }) * (f.encode[2 * i + 1] - f.encode[2 * i])
+        let last = f.sizes[i] - 1
+        at = std.f64.clamp(at, 0.0, last.to_f64())
+        below[i] = std.num.min(at.to_u64(), if last > 0 { last - 1 } else { 0 })
+        share[i] = at - below[i].to_f64()
+    }
+    for k in 0..f.outputs {
+        out[k] = 0.0
+    }
+    for corner in 0..1u64 << f.inputs {
+        let weight = 1.0
+        let place: u64 = 0
+        let step: u64 = 1
+        for i in 0..f.inputs {
+            let upper = corner >> i & 1 != 0
+            weight *= if upper { share[i] } else { 1.0 - share[i] }
+            place += step * std.num.min(below[i] + (if upper { 1 } else { 0 }), f.sizes[i] - 1)
+            step *= f.sizes[i]
+        }
+        if weight == 0.0 {
+            continue
+        }
+        for k in 0..f.outputs {
+            out[k] += weight * f.values[place * f.outputs + k].to_f64()
+        }
+    }
+}
+
+/// Runs a program. What it does wrong gives zeros.
+priv fn Function.calculate(f: Function, x: [f64; 32], mut out: [f64; 32]) {
+    let s: Vec<f64> = []
+    for i in 0..f.inputs {
+        s.push(x[i])
+    }
+    // whether a value is a truth, for `not` means something else for those
+    let truth = false
+    let i: u64 = 0
+    while i < f.code.len() {
+        let c = f.code[i]
+        i += 1
+        if c.op == OP_PUSH {
+            if s.len() >= PROGRAM_STACK {
+                break
+            }
+            s.push(c.v)
+            continue
+        }
+        if c.op == OP_SKIP {
+            i += c.v.to_u64()
+            continue
+        }
+        if c.op == OP_SKIP_UNLESS {
+            if (s.try_pop() ?? 0.0) == 0.0 {
+                i += c.v.to_u64()
+            }
+            continue
+        }
+        if !one_step(c.op - 10, mut s, mut truth) {
+            break
+        }
+    }
+    for k in 0..f.outputs {
+        // the last of the stack are the values
+        out[k] = if s.len() >= f.outputs { s[s.len() - f.outputs + k] } else { 0.0 }
+    }
+}
+
+priv fn whole(v: f64) -> i64 {
+    std.f64.clamp(v, -2147483648.0, 2147483647.0).to_i64()
+}
+
+/// One operator, by its place in `PROGRAM_WORDS`. False when the stack does not have what it takes.
+priv fn one_step(op: u8, mut s: Vec<f64>, mut truth: bool) -> bool {
+    let n = s.len()
+    // true and false
+    if op == 24 || op == 32 {
+        if n >= PROGRAM_STACK {
+            return false
+        }
+        s.push(if op == 32 { 1.0 } else { 0.0 })
+        truth = true
+        return true
+    }
+    if n == 0 {
+        return false
+    }
+    let a = s[n - 1]
+    let radian = 0.017453292519943295
+    // abs ceiling cos cvi cvr floor ln log neg round sin sqrt truncate not
+    let one: Option<f64> = if op == 0 {
+        .Some(std.f64.abs(a))
+    } else if op == 3 {
+        .Some(std.f64.ceil(a))
+    } else if op == 4 {
+        .Some(std.f64.cos(a * radian))
+    } else if op == 5 || op == 20 {
+        .Some(std.f64.trunc(a))
+    } else if op == 6 {
+        .Some(a)
+    } else if op == 9 {
+        .Some(std.f64.floor(a))
+    } else if op == 11 {
+        .Some(std.f64.ln(a))
+    } else if op == 12 {
+        .Some(std.f64.ln(a) / 2.302585092994046)
+    } else if op == 15 {
+        .Some(0.0 - a)
+    } else if op == 16 {
+        .Some(std.f64.floor(a + 0.5))
+    } else if op == 17 {
+        .Some(std.f64.sin(a * radian))
+    } else if op == 18 {
+        .Some(std.f64.sqrt(std.f64.max(a, 0.0)))
+    } else if op == 30 {
+        .Some(if truth { if a == 0.0 { 1.0 } else { 0.0 } } else { (-1 - whole(a)).to_f64() })
+    } else {
+        .None
+    }
+    if one is .Some(v) {
+        s[n - 1] = v
+        return true
+    }
+    if op == 38 {
+        s.truncate(n - 1)
+        return true
+    }
+    if op == 35 {
+        if n >= PROGRAM_STACK {
+            return false
+        }
+        s.push(a)
+        return true
+    }
+    if op == 34 {
+        // copy
+        let count = whole(a)
+        if count < 0 || count.to_u64() > n - 1 || n - 1 + count.to_u64() > PROGRAM_STACK {
+            return false
+        }
+        s.truncate(n - 1)
+        for k in 0..count.to_u64() {
+            s.push(s[n - 1 - count.to_u64() + k])
+        }
+        return true
+    }
+    if op == 37 {
+        // index
+        let back = whole(a)
+        if back < 0 || back.to_u64() + 2 > n {
+            return false
+        }
+        s[n - 1] = s[n - 2 - back.to_u64()]
+        return true
+    }
+    if n < 2 {
+        return false
+    }
+    let b = a
+    let l = s[n - 2]
+    if op == 36 {
+        s[n - 1] = l
+        s[n - 2] = b
+        return true
+    }
+    if op == 39 {
+        // roll
+        let count = whole(l)
+        if count < 0 || count.to_u64() > n - 2 {
+            return false
+        }
+        s.truncate(n - 2)
+        if count > 0 {
+            let first = n - 2 - count.to_u64()
+            let by = ((whole(b) % count + count) % count).to_u64()
+            let old = s.slice(first, n - 2)
+            for k in 0..count.to_u64() {
+                s[first + (k + by) % count.to_u64()] = old[k]
+            }
+        }
+        return true
+    }
+    truth = op >= 23 && op <= 29 || truth && (op == 21 || op == 31 || op == 33)
+    let v = if op == 1 {
+        l + b
+    } else if op == 2 {
+        let angle = std.f64.atan2(l, b) / radian
+        if angle < 0.0 { angle + 360.0 } else { angle }
+    } else if op == 7 {
+        if b == 0.0 { 0.0 } else { l / b }
+    } else if op == 8 {
+        std.f64.pow(l, b)
+    } else if op == 10 {
+        if whole(b) == 0 { 0.0 } else { (whole(l) / whole(b)).to_f64() }
+    } else if op == 13 {
+        if whole(b) == 0 { 0.0 } else { (whole(l) % whole(b)).to_f64() }
+    } else if op == 14 {
+        l * b
+    } else if op == 19 {
+        l - b
+    } else if op == 21 {
+        (whole(l) & whole(b)).to_f64()
+    } else if op == 22 {
+        let by = std.num.clamp(whole(b), -31, 31)
+        if by >= 0 { (whole(l) << by).to_u64().to_u32().to_i32().to_f64() } else { (whole(l) >> (0 - by)).to_f64() }
+    } else if op == 23 {
+        if l == b { 1.0 } else { 0.0 }
+    } else if op == 25 {
+        if l >= b { 1.0 } else { 0.0 }
+    } else if op == 26 {
+        if l > b { 1.0 } else { 0.0 }
+    } else if op == 27 {
+        if l <= b { 1.0 } else { 0.0 }
+    } else if op == 28 {
+        if l < b { 1.0 } else { 0.0 }
+    } else if op == 29 {
+        if l != b { 1.0 } else { 0.0 }
+    } else if op == 31 {
+        (whole(l) | whole(b)).to_f64()
+    } else if op == 33 {
+        (whole(l) ^ whole(b)).to_f64()
+    } else {
+        return false
+    }
+    s.truncate(n - 1)
+    s[n - 2] = v
+    true
+}
+
+priv fn program_value(text: str, v: [f64]) -> f64 {
+    let code: Vec<Instruction> = []
+    let bytes = std.bytes.of_str(text)
+    if !(read_program(bytes.view_of(), 1, 0, mut code) is .Some(_)) {
+        return -999.0
+    }
+    let domain: Vec<f64> = []
+    for _ in v {
+        domain.push(-1000.0)
+        domain.push(1000.0)
+    }
+    let f = Function { kind: FUNCTION_PROGRAM, inputs: v.len(), outputs: 1, domain, range: [-1000.0, 1000.0], code }
+    let out: [f64; 32] = [0.0f64; 32]
+    f.run(v, mut out)
+    out[0]
+}
+
+test "programs of functions are calculated" {
+    assert program_value("{ 2 mul 1 add }", [3.0]) == 7.0
+    assert program_value("{ dup 0.5 gt { pop 1 } { pop 0 } ifelse }", [0.7]) == 1.0
+    assert program_value("{ dup 0.5 gt { pop 1 } { pop 0 } ifelse }", [0.2]) == 0.0
+    assert program_value("{ dup 0 lt { neg } if }", [-4.0]) == 4.0
+    assert program_value("{ 3 1 roll pop pop }", [1.0, 2.0, 3.0]) == 3.0
+    assert program_value("{ 1 index sub exch pop }", [1.0, 5.0]) == 4.0
+    assert program_value("{ 7 3 idiv add }", [1.0]) == 3.0
+    assert program_value("{ true not { 5 } { 6 } ifelse exch pop }", [1.0]) == 6.0
+    assert program_value("{ 90 sin add }", [1.0]) == 2.0
+    assert program_value("{ pop pop pop pop }", [1.0]) == 0.0
+    assert program_value("{ foo }", [1.0]) == -999.0
+}
+
+test "inks give the colours of print" {
+    assert inks_to_rgb(0, 0, 0, 0) == [255u8, 255, 255]
+    assert inks_to_rgb(255, 0, 0, 0) == [0u8, 174, 239]
+    assert inks_to_rgb(0, 255, 255, 0) == [237u8, 28, 36]
+    assert inks_to_rgb(0, 0, 0, 255) == [35u8, 31, 32]
+}
+
+test "Lab gives the usual colours" {
+    assert lab_to_rgb(100.0, 0.0, 0.0) == [255u8, 255, 255]
+    assert lab_to_rgb(0.0, 0.0, 0.0) == [0u8, 0, 0]
+    // sRGB red is L 54.29, a 80.81, b 69.89 in the light of ICC profiles
+    let red = lab_to_rgb(54.29, 80.81, 69.89)
+    assert red[0] >= 254 && red[1] <= 3 && red[2] <= 3
+}

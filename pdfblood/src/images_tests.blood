@@ -1,0 +1,87 @@
+// The pictures of tests/pictures as they are written out, against the samples they must give (tools/gen_decoder_cases.py
+// says where the answers come from). Those answers are for a reader of brightness: of colour they hold one plane, and of
+// a progressive JPEG only the first passes. Such pictures are left out here.
+namespace pdfblood
+
+/// Makes every picture of a file that carries an answer of its own size. Says which are off, and how many were compared.
+priv fn wrong_files(name: str) -> str needs { std.sys.Fs } {
+    let path: str = "tests/pictures/$name.pdf"
+    let data = std.sys.Fs.read(path) catch { _ => return "no such file" }
+    let doc = Document.empty()
+    let _ = open_document(move data, .None, Rules.better(), mut doc) catch { _ => return "not a document" }
+    let out: str = ""
+    let seen: u64 = 0
+    for num in 0..doc.xref.len() {
+        let object = doc.load(num)
+        let answer = doc.get(object, "Known")
+        if doc.objs.kind(answer) != .Stream || doc.objs.lookup(object, "KnownWidth") == 0 {
+            continue
+        }
+        let title = text_up_to(doc.objs.bytes(doc.get(object, "Title")), 100)
+        if title.contains("colour") || title.contains("progressive") || title.starts_with("RGB") || title.starts_with("CMYK") || title.starts_with("YCCK") {
+            continue
+        }
+        let known = doc.decode_stream(answer, 10_000_000).data
+        let width = std.num.max(doc.get_int(object, "KnownWidth") ?? 0, 1).to_u64()
+        let left: u64 = 1_000_000_000
+        let made: Option<Raster> = .None
+        try {
+            let r = read_recipe(mut doc, Gallery {}, Found { dict: object, inline: 0, resources: 0, paint: [0u8; 3], guessed: false })?
+            let s = samples_of(r, mut left)?
+            let keyed: Vec<u8> = []
+            let about = Made {}
+            made = .Some(colours_of(r, move s, mut about, mut keyed)?)
+        } catch {
+            PdfError { message, .. } => out.push("$title: $message\n")
+        }
+        let .Some(raster) = made else { continue }
+        if raster.width != width || raster.width * raster.height != known.len() {
+            // the answer is for a smaller size
+            continue
+        }
+        seen += 1
+        let sum: u64 = 0
+        let most: i64 = 0
+        let stride = raster.stride()
+        for i in 0..known.len() {
+            let row: [u8] = raster.data.view_of()[(i / width) * stride..(i / width + 1) * stride]
+            let x = i % width
+            let v: i64 = 0
+            if raster.kind == PNG_RGB {
+                let wide = raster.bits / 8
+                v = light_of(row[3 * x * wide], row[(3 * x + 1) * wide], row[(3 * x + 2) * wide]).to_i64()
+            } else {
+                let n = if raster.bits == 16 { row[2 * x].to_u64() } else { sample_at(row, x, raster.bits) }
+                v = if raster.kind == PNG_PALETTE { light_of(raster.palette[3 * n], raster.palette[3 * n + 1], raster.palette[3 * n + 2]).to_i64() } else { (n * 255 / ((1u64 << std.num.min(raster.bits, 8)) - 1)).to_i64() }
+            }
+            let off = std.i64.abs(v - known[i].to_i64())
+            sum += off.to_u64()
+            most = if off > most { off } else { most }
+        }
+        let mean = sum * 100 / known.len()
+        if mean > (doc.get_int(object, "Mean") ?? 0).to_u64() || most > (doc.get_int(object, "Most") ?? 0) {
+            out.push("$title: off by $mean hundredths, at most $most\n")
+        }
+    }
+    "$out$seen compared"
+}
+
+test "fax pictures are written as they are" {
+    let said = provide { std.sys.Host } { wrong_files("fax") }
+    assert said == "15 compared"
+}
+
+test "JBIG2 pictures are written as they are" {
+    let said = provide { std.sys.Host } { wrong_files("jbig2") }
+    assert said == "42 compared"
+}
+
+test "JPEG pictures are written as they are" {
+    let said = provide { std.sys.Host } { wrong_files("jpeg") }
+    assert said == "6 compared"
+}
+
+test "JPEG 2000 pictures are written as they are" {
+    let said = provide { std.sys.Host } { wrong_files("jpeg2000") }
+    assert said == "21 compared"
+}

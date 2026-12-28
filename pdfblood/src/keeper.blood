@@ -1,0 +1,476 @@
+// What keeps one PDF from costing anything but itself.
+//
+// The files are read by a second process, a copy of the first made before anything else is done (`system.blood`). It hands its output to the
+// first through a pipe, and only the first writes, so that it knows to the byte what is out. When the second ends in a way it
+// should not, by a fault that nobody has found yet or because it used too much memory, the first closes the output of the file
+// being written with an error, and has the files left read by a new process. When several files were being read, none of them
+// can be told to be the one, so the first of them is tried again alone before it is given up. All of this costs some
+// 100 microseconds for a whole run, and a copy of the output from one process to the other.
+//
+// Half a page of text is still text, but half a page of JSON breaks the record it is in. So in the JSON forms the first
+// process writes a page only once it has the whole of it. It never holds more than that one page, however many files are read
+// at a time, and while it is on its way it counts towards the ceiling as well.
+//
+// The ceiling on memory: the limits on what a file may hold are there to keep far below it; this is for the mistake in them
+// that nobody has found yet, so that one PDF never costs anybody the machine. A watch looks at the memory in use some
+// hundred times a second and ends the second process above the ceiling.
+namespace pdfblood
+
+/// The least that is allowed without `--max-memory`: several times what the worst known file takes, and what all
+/// workers together take.
+const USUAL_CEILING: u64 = 2_147_483_648
+/// The smallest ceiling that can be asked for.
+pub const LEAST_CEILING: u64 = 67_108_864
+
+// ---- The reading process ----
+
+/// Where the reading process puts its output, and how much memory it may use.
+pub struct Keeper {
+    /// Bytes the user allows; 0 for no ceiling at all.
+    asked: Option<u64>
+    /// Bytes of the machine's memory, or 0 where that is not known.
+    machine: u64
+    /// Bytes of the file being read, once it has the whole of the memory.
+    size: std.sync.Atomic<u64>
+    /// The pipe to the first process and its number; none when the system gave no second process.
+    first: Option<(i32, i32)>
+    /// The first process holds each page until it is whole; and the bytes of the one that is on its way to it.
+    whole_pages: bool
+    held: std.sync.Atomic<u64>
+    /// A file that is being written, if the command writes any: it goes when this process ends too early.
+    temporary: std.path.OsPath
+    /// All that it makes goes to standard output.
+    speaks: bool
+}
+
+pub fn Keeper.new(o: Options, machine: u64, first: Option<(i32, i32)>, temporary: std.path.OsPath) -> Keeper {
+    Keeper { temporary: temporary.clone(), speaks: o.command != COMMAND_IMAGES, asked: o.max_memory, machine, size: std.sync.Atomic<u64>.new(0), first, whole_pages: holds_pages(o), held: std.sync.Atomic<u64>.new(0) }
+}
+
+/// Whether a page that is written in part spoils the output.
+priv fn holds_pages(o: Options) -> bool {
+    o.format == FORMAT_JSON || o.format == FORMAT_JSONL
+}
+
+/// How much memory may be in use while a file of `size` bytes is read. It has to fit with what is made of it: the objects of
+/// the largest files seen take less than three times their size.
+pub fn ceiling(asked: Option<u64>, machine: u64, size: u64) -> u64 {
+    if asked is .Some(n) {
+        return n
+    }
+    let room = std.num.max(USUAL_CEILING, 1_073_741_824 + 3 * size)
+    if machine > 0 { std.num.min(room, machine / 4 * 3) } else { room }
+}
+
+// What goes through the pipe: a header of eight bytes, its kind, two numbers and a length in four bytes, and then as many
+// bytes. One thread writes all of it.
+const HEADER: u64 = 8
+const TO_OUTPUT: u8 = 1
+const TO_ERRORS: u8 = 2
+/// A chunk is out. The first number is 1 when it opened the list of the file's pages, the second when it was the last.
+const CHUNK_ENDS: u8 = 3
+/// A file is done, with its status and whether any page was written.
+const FILE_ENDS: u8 = 4
+/// From here on several files are read at a time, or one again when the first number is 0.
+const TOGETHER: u8 = 5
+/// The reading process is done and ends with a status of its own.
+const ALL_ENDS: u8 = 6
+
+/// Sends one message; false once nobody reads.
+priv fn Keeper.send(k: Keeper, kind: u8, a: u8, b: u8, data: [u8]) -> bool needs { Processes } {
+    let .Some(first) = k.first else { return true }
+    let from: u64 = 0
+    loop (i: u64 = 0) {
+        // the length has four bytes
+        let n = std.num.min(data.len() - from, 1_073_741_824)
+        let header: [u8; 8] = [kind, a, b, 0, (n & 255).to_u8(), (n >> 8 & 255).to_u8(), (n >> 16 & 255).to_u8(), (n >> 24 & 255).to_u8()]
+        if !push_through(first.0, header) || !push_through(first.0, data[from..from + n]) {
+            break false
+        }
+        from += n
+        if from == data.len() {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+/// Puts out the next chunk of the file being written, without its first `skipped` bytes.
+pub fn Keeper.write(k: Keeper, chunk: Chunk, skipped: u64) -> u8 needs { std.sys.Stdio, Processes } {
+    let out: [u8] = chunk.out.view_of()
+    let rest = out[std.num.min(skipped, out.len())..]
+    if k.first is .None {
+        let state = write_bytes(rest)
+        write_messages(chunk)
+        return state
+    }
+    if k.whole_pages {
+        k.held.store(size_of(chunk), .SeqCst)
+    }
+    let gone = k.send(TO_OUTPUT, 0, 0, rest) && k.send(TO_ERRORS, 0, 0, chunk.err.view_of()) && k.send(CHUNK_ENDS, if chunk.head { 1 } else { 0 }, if chunk.last { 1 } else { 0 }, [])
+    // it is written now, unless the reader of the output takes its time
+    k.held.store(0, .SeqCst)
+    if gone { WRITE_OK } else { WRITE_CLOSED }
+}
+
+pub fn Keeper.finish(k: Keeper, r: FileResult) needs { Processes } {
+    let _ = k.send(FILE_ENDS, r.status, if r.produced { 1 } else { 0 }, [])
+}
+
+pub fn Keeper.together(k: Keeper, several: bool) needs { Processes } {
+    let _ = k.send(TOGETHER, if several { 1 } else { 0 }, 0, [])
+}
+
+/// Says that this process ends as it should, where its status alone does not tell. `pipe` is the one to the first process.
+pub fn end_in_order(pipe: Option<i32>) needs { Processes } {
+    if std.os.target() is .Windows && pipe is .Some(p) {
+        let _ = push_through(p, [ALL_ENDS, 0, 0, 0, 0, 0, 0, 0])
+    }
+}
+
+/// Looks at the memory until `done` is closed, and ends the process at the ceiling, or when the first process is gone, for
+/// then nobody waits for the work.
+pub fn Keeper.watch(k: Keeper, done: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, Processes } {
+    let requests = if k.clears_up() { heed_requests() } else { Option<std.sys.SignalWatcher>.None }
+    loop (i: u64 = 0) {
+        let got = done.recv_timeout(5_000_000)
+        if !(got is .Err(e) && e is .Timeout) {
+            break
+        }
+        if told_to_end(requests) is .Some(status) {
+            sweep_file(k.temporary)
+            leave(status)
+        }
+        if k.speaks && is_unheard() {
+            leave(if k.first is .None { 0 } else { UNHEARD })
+        }
+        if k.first is .Some(first) && left_alone(first.1) {
+            sweep_file(k.temporary)
+            leave(1)
+        }
+        let room = ceiling(k.asked, k.machine, k.size.load(.SeqCst))
+        if room > 0 && (memory_used() ?? 0) + k.held.load(.SeqCst) > room {
+            sweep_file(k.temporary)
+            if k.first is .None {
+                std.sys.Stdio.eprintln("pdfblood: error[limit_exceeded]: more than ${size_text(room)} of memory in use; the rest was not read (--max-memory allows more)")
+                leave(6)
+            }
+            leave(AT_CEILING)
+        }
+        continue(i + 1)
+    }
+    heed_no_more(move requests)
+}
+
+/// Whether there is a file that must not stay when this process ends too early, and a first process that it need not end with.
+pub fn Keeper.clears_up(k: Keeper) -> bool {
+    k.first is .Some(_) && k.temporary.len() > 0
+}
+
+/// `512 MB`, `2 GB`.
+priv fn size_text(n: u64) -> str {
+    let mb = n / 1_048_576
+    if mb >= 1024 && mb % 1024 == 0 { "${mb / 1024} GB" } else { "$mb MB" }
+}
+
+// ---- The first process ----
+
+/// How far the output has come, for the next process to go on.
+@derive(Copy)
+pub struct Place {
+    file: u64 = 0
+    /// Chunks of that file that are out, and bytes of the one after them.
+    chunks: u64 = 0
+    bytes: u64 = 0
+    /// What opens the list of its pages is out; all of it is.
+    begun: bool = false
+    whole: bool = false
+    /// That file is read by itself; and it is to be, for it was being written when a process ended.
+    alone: bool = true
+    again: bool = false
+    summary: Summary = Summary {}
+    /// The reading process has said that it is done, and is not to be asked for more.
+    ended: bool = false
+}
+
+/// What the process that comes back from `keep` is.
+pub enum Role {
+    /// The one that reads, from `place` on, with the pipe to the first process and its number.
+    Reader { place: Place, first: Option<(i32, i32)> },
+    /// The first one, once all is done, with the exit status of the program.
+    Keeper { status: u8 },
+}
+
+/// What a second process that is no copy of the first is handed, so that both go by the same words and the same files.
+@derive(bind.Pack)
+priv struct Handover {
+    words: Vec<Vec<u8>>
+    paths: Vec<Vec<u8>>
+    names: Vec<str>
+    listed: Vec<bool>
+    stdin: Vec<bool>
+    problems: Vec<str>
+    named: bool
+    /// File, chunks, bytes, and the counts of the summary; what is yes or no in the order of `Place`, and the first failure.
+    counts: Vec<u64>
+    states: Vec<bool>
+    failure: u8
+    /// For the commands that make a file, and else empty: for each path the word that named it, and where the output goes.
+    origins: Vec<u64>
+    target: Vec<u8>
+    temporary: Vec<u8>
+    mode: u32
+    output: Vec<bool>
+}
+
+priv fn Handover.new(words: Vec<std.bytes.Bytes>, inputs: Inputs, p: Place) -> Handover {
+    let s = p.summary
+    let h = Handover {
+        words: []
+        paths: []
+        names: []
+        listed: []
+        stdin: []
+        problems: []
+        named: inputs.named
+        counts: [p.file, p.chunks, p.bytes, s.files, s.failed, s.partial, s.produced]
+        states: [p.begun, p.whole, p.alone, p.again, s.fault]
+        failure: s.first_failure
+        origins: []
+        target: []
+        temporary: inputs.temporary.view_of().to_vec()
+        mode: 0
+        output: []
+    }
+    for w in words {
+        h.words.push(w.view_of().to_vec())
+    }
+    for input in inputs.list {
+        h.paths.push(std.path.OsPath.view_of(input.path).to_vec())
+        h.names.push(input.name.clone())
+        h.listed.push(input.listed)
+        h.stdin.push(input.stdin)
+        h.problems.push(input.problem.clone())
+    }
+    h
+}
+
+/// The same for a command that makes a file.
+pub fn hand_plan(words: Vec<std.bytes.Bytes>, inputs: Inputs, origins: Vec<u64>, d: Destination) -> Vec<u8> {
+    let h = Handover.new(words, inputs, Place {})
+    h.origins = origins.clone()
+    h.target = d.target.view_of().to_vec()
+    h.temporary = d.temporary.view_of().to_vec()
+    h.mode = d.mode
+    h.output = [d.replace, d.direct, d.stdout, d.exact]
+    let out: Vec<u8> = []
+    h.pack(mut out.items)
+    out
+}
+
+/// What a process that was started for the first one has to go by.
+pub struct Taken {
+    words: Vec<std.bytes.Bytes>
+    inputs: Inputs
+    place: Place
+    first: (i32, i32)
+    origins: Vec<u64>
+    output: Option<Destination>
+}
+
+priv fn unpacked(bytes: [u8]) -> Handover fails { bind.TooLarge, std.Malformed } {
+    // a hundred thousand files with long names take more than what `bind` allows by itself
+    let r = bind.reader_with_limit(bytes, bytes.len())?
+    let h = bind.Pack.unpack<Handover>(bytes, mut r)?
+    bind.finished(bytes, r)?
+    h
+}
+
+/// Takes what the first process has handed to this one; none when this is the first, or a copy of it.
+pub fn take_over(words: Vec<std.bytes.Bytes>) -> Option<Taken> needs { std.sys.Stdio, Processes } {
+    let .Some(got) = handed_over(words) else { return .None }
+    let read: Option<Handover> = try unpacked(got.0.view_of())
+    let fits = read is .Some(h) && h.names.len() == h.paths.len() && h.listed.len() == h.paths.len() && h.problems.len() == h.paths.len() && h.stdin.len() == h.paths.len() && h.counts.len() == 7 && h.states.len() == 5
+        && (h.output.len() == 0 || (h.output.len() == 4 && h.origins.len() == h.paths.len()))
+    if !fits {
+        if left_alone(got.2) {
+            // the first process was ended before it could say all of it
+            leave(1)
+        }
+        // no file is to blame, so this ends all of it, in good order
+        std.sys.Stdio.eprintln("pdfblood: error[internal_error]: pdfblood itself failed before it read anything. Please report it")
+        end_in_order(.Some(got.1))
+        leave(exit_status(.Internal).to_i32())
+    }
+    let .Some(h) = read else { return .None }
+    let n = h.paths.len()
+    let t = Taken { words: [], inputs: Inputs { named: h.named }, place: Place {}, first: (got.1, got.2), origins: h.origins.clone(), output: .None }
+    t.inputs.temporary = std.path.OsPath.from_bytes(h.temporary.view_of())
+    if h.output.len() == 4 {
+        t.output = .Some(Destination { target: std.path.OsPath.from_bytes(h.target.view_of()), temporary: std.path.OsPath.from_bytes(h.temporary.view_of()), mode: h.mode, replace: h.output[0], direct: h.output[1], stdout: h.output[2], exact: h.output[3] })
+    }
+    for w in h.words {
+        t.words.push(std.bytes.Bytes.from_vec(w.clone()))
+    }
+    for i in 0..n {
+        let path = std.path.OsPath.from_owned_bytes(std.bytes.Bytes.from_vec(h.paths[i].clone()))
+        t.inputs.list.push(Input { path, stdin: h.stdin[i], name: h.names[i].clone(), listed: h.listed[i], problem: h.problems[i].clone() })
+    }
+    let summary = Summary { files: h.counts[3], failed: h.counts[4], partial: h.counts[5], produced: h.counts[6], first_failure: h.failure, fault: h.states[4] }
+    t.place = Place { file: h.counts[0], chunks: h.counts[1], bytes: h.counts[2], begun: h.states[0], whole: h.states[1], alone: h.states[2], again: h.states[3], summary }
+    .Some(move t)
+}
+
+/// Has the files read by a second process, and by another one what is left when that ends too early. Comes back in each of
+/// them to do the work, and in the first when all is done. To be called before there are threads: a process that has some
+/// cannot be copied. `words` are those of the command line.
+pub fn keep(words: Vec<std.bytes.Bytes>, inputs: Inputs, o: Options, machine: u64) -> Role needs { std.sys.Fs, std.sys.Stdio, Processes } {
+    let place = Place {}
+    loop (k: u64 = 0) {
+        let handed: Vec<u8> = []
+        if std.os.target() is .Windows {
+            Handover.new(words, inputs, place).pack(mut handed.items)
+        }
+        match split_off(handed, ceiling(o.max_memory, machine, MAX_FILE), inputs.temporary.len() > 0) {
+            .Copy { pipe, first } => break .Reader { place, first: .Some((pipe, first)) }
+            .First { second } => {
+                let state = pass_on(second.pipe, holds_pages(o), mut place)
+                close_pipe(second.pipe)
+                // nothing, unless the second ended in the middle of one
+                sweep_file(inputs.temporary)
+                if go_on(wait_for(second, place.ended), state, inputs, o, machine, mut place) is .Some(status) {
+                    break .Keeper { status }
+                }
+            }
+            .Alone => break .Reader { place, first: .None }
+        }
+        continue(k + 1)
+    }
+}
+
+/// Writes what comes through the pipe until that ends, and keeps count of it: as it comes, or with `whole_pages` each chunk
+/// once it is complete. What there is of one that never is goes nowhere.
+priv fn pass_on(pipe: i32, whole_pages: bool, mut place: Place) -> u8 needs { std.sys.Stdio, Processes } {
+    let buffer: Vec<u8> = Vec.filled(65_536, 0u8)
+    // the header in hand, and how many bytes of its message are still to come
+    let header: Vec<u8> = []
+    let left: u64 = 0
+    let held = Chunk.new()
+    let state = WRITE_OK
+    loop (k: u64 = 0) {
+        let n = take_from(pipe, mut buffer)
+        if n == 0 {
+            break
+        }
+        let at: u64 = 0
+        while at < n && state == WRITE_OK {
+            if header.len() < HEADER {
+                header.push(buffer[at])
+                at += 1
+                if header.len() < HEADER {
+                    continue
+                }
+                left = header[4].to_u64() | header[5].to_u64() << 8 | header[6].to_u64() << 16 | header[7].to_u64() << 24
+                // room for all of it at once: to grow bit by bit would take twice as much
+                if whole_pages && header[0] == TO_OUTPUT {
+                    held.out.reserve(left)
+                }
+            }
+            let take = std.num.min(left, n - at)
+            let part = buffer.view_of()[at..at + take]
+            if whole_pages && header[0] == TO_OUTPUT {
+                held.out.push_bytes(part)
+            } else if whole_pages && header[0] == TO_ERRORS {
+                held.err.push_bytes(part)
+            } else if header[0] == TO_OUTPUT {
+                state = write_bytes(part)
+                place.bytes += take
+            } else if header[0] == TO_ERRORS {
+                write_errors(part)
+            }
+            at += take
+            left -= take
+            if left == 0 {
+                if whole_pages && header[0] == CHUNK_ENDS {
+                    state = write_bytes(held.out.view_of())
+                    if state == WRITE_OK {
+                        write_messages(held)
+                    }
+                    held = Chunk.new()
+                }
+                place.count(header[0], header[1], header[2])
+                header.clear()
+            }
+        }
+        if state != WRITE_OK {
+            break
+        }
+        continue(k + 1)
+    }
+    state
+}
+
+/// Takes note of a message that is complete.
+priv fn Place.count(mut p: Place, kind: u8, a: u8, b: u8) {
+    if kind == CHUNK_ENDS {
+        p.chunks += 1
+        p.bytes = 0
+        p.begun = p.begun || a == 1
+        p.whole = p.whole || b == 1
+    } else if kind == FILE_ENDS {
+        p.summary.add(FileResult { status: a, produced: b == 1 })
+        p = Place { file: p.file + 1, alone: p.alone, summary: p.summary }
+    } else if kind == TOGETHER {
+        p.alone = a == 0
+    } else if kind == ALL_ENDS {
+        p.ended = true
+    }
+}
+
+/// Settles what comes after the second process has ended: the exit status of the program, or none when there is more to do.
+priv fn go_on(ended: Ending, state: u8, inputs: Inputs, o: Options, machine: u64, mut place: Place) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    if state == WRITE_CLOSED {
+        // the reader of the output has what it wanted
+        return .Some(0)
+    }
+    if state != WRITE_OK {
+        std.sys.Stdio.eprintln("pdfblood: error[io_error]: cannot write the output")
+        return .Some(1)
+    }
+    let fault = match ended {
+        .Unknown => return .Some(1)
+        // the reader of the output has what it wanted
+        .Unheard => return .Some(0)
+        .Status { code } => return .Some(code)
+        .Stopped { signal } => return .Some(128 + signal)
+        .AtCeiling => false
+        .Fault => true
+    }
+    let n = inputs.list.len()
+    if place.file < n && !place.alone && !place.whole && !inputs.list[place.file].stdin {
+        place.alone = true
+        place.again = true
+        return .None
+    }
+    if place.file < n {
+        let i = place.file
+        let rest: str = if place.whole { "its output is complete" } else if place.begun { "the rest of it was not read" } else { "it was not read" }
+        let e = if fault {
+            PdfError.new(.Internal, "pdfblood itself failed on this file; $rest. Please report it")
+        } else {
+            PdfError.new(.LimitExceeded, "reading this file takes more than ${size_text(ceiling(o.max_memory, machine, input_size(inputs.list[i])))} of memory; $rest (--max-memory allows more)")
+        }
+        let chunk = cut_short(Job { name: inputs.list[i].name.clone(), named: inputs.named, first: i == 0 }, o, place.begun, e)
+        if !place.whole {
+            let _ = write_bytes(chunk.out.view_of())
+        }
+        write_messages(chunk)
+        place.summary.add(FileResult { status: if fault { exit_status(.Internal) } else { 6 }, produced: place.begun })
+    }
+    place.summary.fault = place.summary.fault || fault
+    if place.file + 1 >= n || o.command == COMMAND_READ {
+        return .Some(place.summary.status())
+    }
+    place = Place { file: place.file + 1, summary: place.summary }
+    .None
+}

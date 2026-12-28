@@ -1,0 +1,27 @@
+// Table settings, under pdfplumber's names.
+namespace pdfblood
+
+pub const STRATEGY_LINES: u8 = 0
+pub const STRATEGY_LINES_STRICT: u8 = 1
+pub const STRATEGY_TEXT: u8 = 2
+pub const STRATEGY_EXPLICIT: u8 = 3
+/// Rules and text together; `lines` where the rule `auto-tables` is off.
+pub const STRATEGY_AUTO: u8 = 4
+
+pub struct TableSettings {
+    vertical_strategy: u8 = 4
+    horizontal_strategy: u8 = 4
+    explicit_vertical_lines: Vec<f64> = []
+    explicit_horizontal_lines: Vec<f64> = []
+    snap_x_tolerance: f64 = 3.0
+    snap_y_tolerance: f64 = 3.0
+    join_x_tolerance: f64 = 3.0
+    join_y_tolerance: f64 = 3.0
+    edge_min_length: f64 = 3.0
+    edge_min_length_prefilter: f64 = 1.0
+    min_words_vertical: u64 = 3
+    min_words_horizontal: u64 = 1
+    intersection_x_tolerance: f64 = 3.0
+    intersection_y_tolerance: f64 = 3.0
+    text: WordSettings = WordSettings {}
+}

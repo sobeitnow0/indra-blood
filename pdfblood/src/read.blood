@@ -1,0 +1,1098 @@
+// `read`: one file as Markdown for a reader with little room, such as a coding agent.
+//
+// Everything is built from the `markdown` and `inspect` modules. What is added here is what such a
+// reader needs around them: a limit on the output, an outline of a file that does not fit, the exact
+// command that goes on from there, and the pages whose text is only in pictures.
+//
+// What is ours stands in Markdown comments, made by `note`; no other `<` can be in the output (marks.blood).
+namespace pdfblood
+
+/// Coding agents cut what a command prints: the common limits are 30,000 characters and about 10,000
+/// tokens. The limit counts bytes because tokens follow them more closely than characters in scripts
+/// other than Latin.
+pub const DEFAULT_READ_BYTES: u64 = 25000
+/// Room for the notes and some text.
+pub const LEAST_READ_BYTES: u64 = 1000
+/// What is held in memory when no limit is asked for; the rest gets a command, as with a limit.
+const MOST_READ_BYTES: u64 = 67108864
+/// The outline takes at most this part of the output.
+const OUTLINE_PART: u64 = 4
+/// Fewer headings than one in this many pages do not tell where things are: the first words of the
+/// other pages are listed too.
+const PAGES_PER_HEADING: u64 = 10
+const TITLE_BYTES: u64 = 80
+const MAX_OUTLINE_ENTRIES: u64 = 50000
+/// A list of pages in a note is cut here, at a comma.
+const PAGE_LIST_BYTES: u64 = 200
+/// A match is shown with this much of its line on each side.
+const AROUND_MATCH: u64 = 120
+/// Words compared one by one when no phrase is found: enough for a sentence, and it bounds the work.
+const MAX_SEARCH_WORDS: u64 = 20
+
+/// A heading, or with level 7 the first words of a page that has none.
+priv struct OutlineEntry {
+    page: u64
+    level: u64
+    text: str
+    tables: u64
+}
+
+/// The bytes of one page's part of the output.
+priv struct PageBlock {
+    page: u64
+    text: Vec<u8>
+}
+
+/// What a page gives to `read`.
+priv struct ReadPage {
+    /// Markdown, safe to print.
+    text: Vec<u8> = []
+    needs_ocr: bool = false
+    /// It has pictures and no text, and nobody has looked into them.
+    pictures: bool = false
+    /// Text of the page that nobody can see on it, which is not in `text`.
+    left_out: Vec<u8> = []
+    notes: Vec<PageNote> = []
+    problem: Option<PdfError> = Option.None
+    changes: Changes = Changes {}
+}
+
+/// The run so far: what holds for the whole file.
+priv struct ReadRun {
+    /// The file as every shell takes it, or none when its name cannot be written safely.
+    file: Option<str>
+    /// How this program is started.
+    program: str
+    name: str
+    pages: Vec<u64> = []
+    count: u64 = 0
+    ocr: Vec<u64> = []
+    broken: Vec<u64> = []
+    /// Pages of nothing but pictures that were not looked into.
+    pictures: Vec<u64> = []
+    limit: u64
+    stdin: bool
+    notes: Vec<str> = []
+    /// What was left out of the text or written in another way, with the pages.
+    changed: Vec<str> = []
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The largest cut of `b` at or before `at` that leaves UTF-8 whole.
+priv fn whole_before(b: [u8], at: u64) -> u64 {
+    if at >= b.len() {
+        return b.len()
+    }
+    let k = at
+    while k > 0 && b[k] >= 0x80 && b[k] < 0xc0 {
+        k -= 1
+    }
+    k
+}
+
+priv fn push_text(mut out: Vec<u8>, s: str) {
+    push_all(mut out, std.bytes.of_str(s).view_of())
+}
+
+/// Pages (from 1) in the form `--pages` takes: `3,10-40`. In a `cut` list only the first ones.
+priv fn page_list(pages: [u64], cut: bool) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < pages.len() {
+        let j = i
+        while j + 1 < pages.len() && pages[j + 1] == pages[j] + 1 {
+            j += 1
+        }
+        if i > 0 {
+            out.push(",")
+        }
+        let first = pages[i]
+        let last = pages[j]
+        out.push(if first == last { "$first" } else { "$first-$last" })
+        i = j + 1
+        if cut && out.len() > PAGE_LIST_BYTES && i < pages.len() {
+            return out
+        }
+    }
+    out
+}
+
+/// The same for a sentence: `page 3`, `pages 3,10-40`, with a count when the list is cut.
+priv fn page_words(pages: [u64]) -> str {
+    let list = page_list(pages, true)
+    let n = pages.len()
+    if n == 1 {
+        return "page $list"
+    }
+    if list.len() > PAGE_LIST_BYTES {
+        return "$n pages, $list and more"
+    }
+    "pages $list"
+}
+
+priv fn verb(pages: [u64], one: str, many: str) -> str {
+    if pages.len() == 1 { one.clone() } else { many.clone() }
+}
+
+/// Reads one page: its Markdown, whether it needs OCR and what went wrong.
+priv fn read_one(mut doc: Document, mut store: FontStore, info: PageRef, index: u64, profile: Profile, o: Options, look: bool) -> ReadPage {
+    doc.looking = look
+    let page = read_page(mut doc, mut store, info)
+    weigh_page(mut doc, mut page)
+    let out = ReadPage {}
+    if page.failed is .None {
+        let found = inspect_page(mut doc, page, info.dict, look)
+        out.needs_ocr = found.areas.len() > 0
+        out.pictures = !look && !out.needs_ocr && found.kind == "scan"
+        take_unseen(mut page)
+        let content = std.bytes.Bytes.new()
+        let box = page.geometry.box
+        let outcome = try markdown_value(mut page, store, o, box, profile, index, FORMAT_PLAIN, mut content)
+        match outcome {
+            .Ok(_) => {
+                let bytes = content.view_of()
+                let from: u64 = 0
+                let end = bytes.len()
+                while from < end && bytes[from] == '\n' {
+                    from += 1
+                }
+                while end > from && bytes[end - 1] == '\n' {
+                    end -= 1
+                }
+                out.text = bytes[from..end].to_vec()
+                out.changes = page.changes
+                std.mem.swap(mut out.left_out, mut page.left_out)
+            }
+            .Err(e) => {
+                out.problem = .Some(PdfError.new(e.code, e.message))
+                return out
+            }
+        }
+    }
+    out.problem = page_problem(page, .None)
+    out.notes = page_notes(page)
+    out
+}
+
+/// The mark that opens a page, with what the reader must know about it.
+priv fn page_mark(number: u64, page: ReadPage) -> str {
+    let mark: str = "page $number"
+    if page.needs_ocr {
+        mark.push(": needs OCR, look at the page itself")
+    }
+    if page.problem is .Some(e) {
+        mark.push(if page.needs_ocr { "; " } else { ": " })
+        mark.push(e.message)
+    }
+    note(mark)
+}
+
+/// A page with its mark, as it is printed.
+priv fn push_page(mut out: Vec<u8>, number: u64, page: ReadPage) {
+    push_text(mut out, page_mark(number, page))
+    if page.text.len() > 0 {
+        out.push('\n')
+        push_all(mut out, page.text.view_of())
+        out.push('\n')
+    }
+}
+
+/// The level of a heading line, 0 when it is not one.
+priv fn hashes(line: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line[n] == '#' {
+        n += 1
+    }
+    if n > 0 && n <= 6 && n < line.len() && line[n] == ' ' { n } else { 0 }
+}
+
+priv fn starts(line: [u8], with: str) -> bool {
+    if line.len() < with.len() {
+        return false
+    }
+    for i in 0..with.len() {
+        if line[i] != with.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn short_title(text: [u8]) -> str {
+    let end = whole_before(text, TITLE_BYTES)
+    let title = std.text.from_utf8_lossy(text[0..end])
+    if end < text.len() {
+        title.push("…")
+    }
+    title
+}
+
+/// What the last pages had: running titles repeat, on every page or on every other one.
+priv struct Running {
+    /// Headings as they are, by page.
+    titles: Vec<Vec<str>> = [[], []]
+    /// The first lines of text without digits and punctuation, so that a page number does not count.
+    lines: Vec<Vec<str>> = [[], []]
+}
+
+/// Running titles stand in the first lines of a page.
+const RUNNING_LINES: u64 = 3
+
+/// A line without ASCII digits, spaces and punctuation, nor dashes: what a running title keeps from
+/// page to page.
+priv fn letters_of(line: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line[i]
+        // U+2010 to U+201F: dashes and quotes
+        if b == 0xe2 && i + 2 < line.len() && line[i + 1] == 0x80 && line[i + 2] >= 0x90 && line[i + 2] <= 0x9f {
+            i += 3
+            continue
+        }
+        if b >= 0x80 || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn seen_in(pages: Vec<Vec<str>>, what: str) -> bool {
+    for list in pages {
+        for s in list {
+            if s == what {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Adds a page's headings, or its first words, and its count of tables. Running titles are left out
+/// after their first page.
+priv fn outline_page(text: [u8], page: u64, mut entries: Vec<OutlineEntry>, mut running: Running) {
+    let titles: Vec<str> = []
+    let firsts: Vec<str> = []
+    let before = entries.len()
+    let words: str = ""
+    let tables: u64 = 0
+    let fenced = false
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i
+        while end < text.len() && text[end] != '\n' {
+            end += 1
+        }
+        let line = text[i..end]
+        i = end + 1
+        if starts(line, "```") {
+            fenced = !fenced
+            continue
+        }
+        if starts(line, "| ---") && !fenced {
+            tables += 1
+        }
+        let level = if fenced { 0u64 } else { hashes(line) }
+        if level > 0 {
+            let title = short_title(line[level + 1..])
+            if !seen_in(running.titles, title) && !titles.contains(title) {
+                entries.push(OutlineEntry { page, level, text: title.clone(), tables: 0 })
+            }
+            titles.push(title)
+        } else if (words.len() == 0 || firsts.len() < RUNNING_LINES) && line.len() > 0 && !starts(line, "|") {
+            let letters = letters_of(line)
+            if words.len() == 0 && letters.len() > 0 && !seen_in(running.lines, letters) {
+                words = short_title(line)
+            }
+            if firsts.len() < RUNNING_LINES {
+                firsts.push(letters)
+            }
+        }
+    }
+    running.titles = [running.titles[1].clone(), titles]
+    running.lines = [running.lines[1].clone(), firsts]
+    if entries.len() == before {
+        entries.push(OutlineEntry { page, level: 7, text: words, tables })
+    } else {
+        entries[before].tables = tables
+    }
+}
+
+/// The outline with headings down to `depth` and, with `words`, the first words of other pages; one
+/// line in `step`.
+priv fn outline_text(entries: Vec<OutlineEntry>, depth: u64, words: bool, step: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let lines: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let page = entries[i].page
+        let line: Vec<u8> = []
+        let tables: u64 = 0
+        while i < entries.len() && entries[i].page == page {
+            let e = entries[i]
+            tables += e.tables
+            if e.text.len() > 0 && (e.level <= depth || (words && e.level == 7)) {
+                push_text(mut line, if line.len() > 0 { "; " } else { " " })
+                push_text(mut line, e.text)
+            }
+            i += 1
+        }
+        if tables > 0 && depth > 1 {
+            push_text(mut line, if tables == 1 { " [1 table]" } else { " [$tables tables]" })
+        }
+        if line.len() == 0 {
+            continue
+        }
+        if lines % step == 0 {
+            push_text(mut out, "$page:")
+            push_all(mut out, line.view_of())
+            out.push('\n')
+        }
+        lines += 1
+    }
+    out
+}
+
+/// The most detailed outline that fits, and whether anything was left out.
+priv fn fitted_outline(entries: Vec<OutlineEntry>, pages: u64, room: u64) -> (Vec<u8>, bool) {
+    let headings: u64 = 0
+    for e in entries {
+        if e.level < 7 {
+            headings += 1
+        }
+    }
+    let words = headings * PAGES_PER_HEADING < pages
+    for depth in [6u64, 2u64, 1u64] {
+        let text = outline_text(entries, depth, words, 1)
+        if text.len() <= room && text.len() > 0 {
+            return (text, depth < 6)
+        }
+    }
+    let step: u64 = 2
+    while step < 1_000_000 {
+        let text = outline_text(entries, 1, words, step)
+        if text.len() <= room {
+            return (text, true)
+        }
+        step *= 2
+    }
+    ([], true)
+}
+
+/// The command that goes on with `rest`; for a name no shell can be given safely, only what to add to it.
+priv fn ReadRun.command(r: ReadRun, rest: str) -> str {
+    if r.file is .Some(file) {
+        return note("next: ${r.program} read $file $rest")
+    }
+    note("to go on, add $rest; $UNSAFE_NAME")
+}
+
+/// The same for another command, whose options go before the file.
+priv fn ReadRun.other_command(r: ReadRun, rest: str) -> str {
+    if r.file is .Some(file) {
+        return note("next: ${r.program} $rest $file")
+    }
+    note("the command is ${r.program} $rest FILE; $UNSAFE_NAME")
+}
+
+/// The option that repeats a limit other than the default.
+priv fn ReadRun.limit_option(r: ReadRun) -> str {
+    let n = r.limit
+    if n == DEFAULT_READ_BYTES || n == MOST_READ_BYTES { "" } else { " --max-bytes $n" }
+}
+
+/// How to see pages whose text cannot be read; nothing for a name that cannot be written safely.
+priv fn ReadRun.render_hint(r: ReadRun, page: u64) -> Option<str> {
+    let .Some(file) = r.file else { return .None }
+    if r.stdin {
+        return .None
+    }
+    .Some("pdftoppm -r 150 -png -f $page -l $page $file page")
+}
+
+/// The first lines: the file, what it has, and the pages that cannot be read as text.
+priv fn ReadRun.header(r: ReadRun, searched: bool) -> str {
+    let n = r.count
+    let pages: str = if n == 1 { "1 page" } else { "$n pages" }
+    let out = note("${short_name(r.name)}, $pages")
+    if r.ocr.len() > 0 {
+        let which = page_words(r.ocr.view_of())
+        let need = verb(r.ocr.view_of(), "needs", "need")
+        let what: str = if searched { "was not searched" } else { "is not below" }
+        // an agent often has a tool that shows PDF pages, and the machine often has no renderer
+        let said: str = "$which $need OCR: text in pictures, or in fonts that do not say which characters they draw, $what. "
+        said.push("Look at the page itself: open that page of the PDF with your own file viewing tool")
+        if r.render_hint(r.ocr[0]) is .Some(command) {
+            said.push(", or run: ")
+            said.push(command)
+        }
+        out.push(note(said))
+    }
+    if r.broken.len() > 0 {
+        out.push(note("part of ${page_words(r.broken.view_of())} could not be read"))
+    }
+    if r.pictures.len() > 0 {
+        let which = page_words(r.pictures.view_of())
+        let hold = verb(r.pictures.view_of(), "holds", "hold")
+        out.push(note("$which $hold pictures and no text. Words in pictures are not found here; this tells which pages have any:"))
+        out.push(r.other_command("inspect --look --pages ${page_list(r.pictures.view_of(), r.pictures.len() > 1000)}"))
+    }
+    for each in r.changed {
+        out.push(note(each))
+    }
+    for each in r.notes {
+        out.push(note(each))
+    }
+    out
+}
+
+/// The notes after the last page shown: what is left and how to get it.
+priv fn ReadRun.footer(r: ReadRun, rest: [u64]) -> str {
+    if rest.len() == 0 {
+        return ""
+    }
+    let which = page_words(rest)
+    let are = verb(rest, "is", "are")
+    let out: str = "\n"
+    out.push(note("$which $are not shown"))
+    let list = page_list(rest, rest.len() > 1000)
+    let limit = r.limit_option()
+    out.push(r.command("--pages $list$limit"))
+    if r.stdin {
+        out.push(note("give it the same input again, or save it to a file first"))
+    }
+    out.push(note(in_these_quotes("to search the file: the same command with --find 'WORDS'")))
+    out
+}
+
+/// Puts the answer together: header, outline, as many pages as fit, and what comes next.
+priv fn ReadRun.assemble(r: ReadRun, blocks: Vec<PageBlock>, entries: Vec<OutlineEntry>, complete: bool, mut out: Vec<u8>) {
+    push_text(mut out, r.header(false))
+    let total: u64 = out.len()
+    for b in blocks {
+        total += b.text.len()
+    }
+    if complete && total <= r.limit {
+        for b in blocks {
+            push_all(mut out, b.text.view_of())
+        }
+        return
+    }
+    if entries.len() > 0 {
+        let fitted = fitted_outline(entries, r.count, r.limit / OUTLINE_PART)
+        if fitted.0.len() > 0 {
+            push_text(mut out, note(if fitted.1 { "outline by page, shortened" } else { "outline by page" }))
+            push_all(mut out, fitted.0.view_of())
+        }
+    }
+    // how many pages fit, with the notes that then follow
+    let shown = blocks.len()
+    let size: u64 = 0
+    for b in blocks {
+        size += b.text.len()
+    }
+    let footer = r.footer(r.pages.view_of()[shown..])
+    while shown > 0 && out.len() + size + footer.len() > r.limit {
+        shown -= 1
+        size -= blocks[shown].text.len()
+        footer = r.footer(r.pages.view_of()[shown..])
+    }
+    for k in 0..shown {
+        push_all(mut out, blocks[k].text.view_of())
+    }
+    if shown > 0 || blocks.len() == 0 {
+        push_text(mut out, footer)
+        return
+    }
+    // not even one page fits: the start of it, cut at a line
+    let page = blocks[0].page
+    let text: [u8] = blocks[0].text.view_of()
+    let n = text.len()
+    // room for the header, whose length depends on the name
+    let needed = n + out.len() + 1000
+    let limit: str = if needed > MOST_READ_BYTES { "0" } else { "$needed" }
+    footer = r.footer(r.pages.view_of()[1..])
+    let cut_note: str = "\n"
+    cut_note.push(note("page $page is cut here: it has $n bytes. All of it:"))
+    cut_note.push(r.command("--pages $page --max-bytes $limit"))
+    let used = out.len() + footer.len() + cut_note.len()
+    let room = if used < r.limit { r.limit - used } else { 0 }
+    let end = whole_before(text, room)
+    let line_end = end
+    while line_end > 0 && text[line_end - 1] != '\n' {
+        line_end -= 1
+    }
+    // a single long line, such as a paragraph, is cut inside
+    if line_end * 2 >= end {
+        end = line_end
+    }
+    push_all(mut out, text[0..end])
+    push_text(mut out, cut_note)
+    push_text(mut out, footer)
+}
+
+/// Text for searching: lower case, without accents and compatibility forms, so that `Oran` finds
+/// `Orán`, `fi` finds the ligature and a radical finds its character.
+priv struct Folded {
+    text: Vec<u8> = []
+    /// For each byte, where its character starts in the source; one more for the end.
+    from: Vec<u32> = []
+}
+
+priv fn fold(source: [u8]) -> Folded {
+    let out = Folded {}
+    let l = layout()
+    let i: u64 = 0
+    while i < source.len() {
+        let b = source[i]
+        if b == '&' && starts(source[i..], "&lt;") {
+            out.text.push('<')
+            out.from.push(i.to_u32())
+            i += 4
+            continue
+        }
+        if b < 0x80 {
+            out.text.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            out.from.push(i.to_u32())
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < source.len() && source[end] >= 0x80 && source[end] < 0xc0 {
+            end += 1
+        }
+        let decomposed: Vec<u32> = []
+        for c in std.text.from_utf8_lossy(source[i..end]).chars() {
+            decompose(l, c, 0, mut decomposed)
+        }
+        let folded: Vec<u8> = []
+        for c in decomposed {
+            // combining accents
+            if c >= 0x300 && c < 0x370 {
+                continue
+            }
+            // typographic quotes and dashes are what people type as ' " -
+            let plain: u32 = if c == 0x2018 || c == 0x2019 { 0x27 } else if c == 0x201c || c == 0x201d { 0x22 } else if c >= 0x2010 && c <= 0x2015 { 0x2d } else { c }
+            push_utf8(mut folded, plain)
+        }
+        // scripts with capitals lie below U+2000, and full-width letters are plain ones by now
+        if b < 0xe2 || folded.len() < end - i {
+            folded = std.bytes.of_str(std.text.lower(std.text.from_utf8_lossy(folded.view_of())))
+        }
+        for c in folded {
+            out.text.push(c)
+            out.from.push(i.to_u32())
+        }
+        i = end
+    }
+    out.from.push(source.len().to_u32())
+    out
+}
+
+/// The matches of one page.
+priv struct PageMatches {
+    page: u64
+    count: u64
+    /// The lines to print; empty when there was no room to keep them.
+    lines: Vec<u8>
+}
+
+/// Matches of one kind: of a phrase, or of the most words.
+priv struct Matches {
+    pages: Vec<PageMatches> = []
+    kept: u64 = 0
+    /// The most phrases that one page has, and the pages with that many, as long as they all fit.
+    top: u64 = 0
+    full: Vec<PageBlock> = []
+    full_bytes: u64 = 0
+    too_many: bool = false
+}
+
+/// The pages that say most about the words are shown whole, up to this size: a reader asks for them
+/// next, and one more exchange costs an agent about as much as 2,000 tokens.
+const WHOLE_PAGES_BYTES: u64 = 8000
+
+/// Adds a page: its lines with matches, and the page itself if it is among the best.
+priv fn Matches.add(mut m: Matches, found: PageMatches, score: u64, whole: PageBlock, limit: u64) {
+    m.kept += found.lines.len()
+    m.pages.push(PageMatches { page: found.page, count: found.count, lines: if m.kept > 2 * limit + WHOLE_PAGES_BYTES { [] } else { found.lines.clone() } })
+    if score > m.top {
+        m.top = score
+        m.full.clear()
+        m.full_bytes = 0
+        m.too_many = false
+    }
+    if score == m.top && !m.too_many {
+        m.full_bytes += whole.text.len()
+        if m.full_bytes > std.num.min(WHOLE_PAGES_BYTES, limit / 2) {
+            // nothing says which of them are better
+            m.too_many = true
+            m.full.clear()
+        } else {
+            m.full.push(whole.clone())
+        }
+    }
+}
+
+/// What `--find` looks for, folded, and what it has found.
+priv struct Search {
+    /// The parts between `|`: a line with any of them is a match.
+    phrases: Vec<Vec<u8>> = []
+    /// Which of them the file has.
+    met: Vec<bool> = []
+    /// The words of all the parts, for a file that has none of them as they stand.
+    words: Vec<Vec<u8>> = []
+    exact: Matches = Matches {}
+    /// The lines with the most of the words, and how many that is.
+    loose: Matches = Matches {}
+    most: u64 = 0
+    limit: u64
+    /// How often the phrases stand in text that was left out because nobody can see it, and on which pages.
+    unseen: u64 = 0
+    unseen_pages: Vec<u64> = []
+}
+
+priv fn Search.new(find: str, limit: u64) -> Search {
+    let s = Search { limit }
+    let parts = find.split("|")
+    for part in parts {
+        if part.trim().len() == 0 {
+            continue
+        }
+        // spaces around a single phrase are part of it
+        let phrase = fold(std.bytes.of_str(if parts.len() == 1 { part.clone() } else { part.trim() }).view_of())
+        s.phrases.push(phrase.text.clone())
+        s.met.push(false)
+        for word in part.split(" ") {
+            let folded = fold(std.bytes.of_str(word).view_of())
+            let bytes: [u8] = folded.text.view_of()
+            let from: u64 = 0
+            let end = bytes.len()
+            while from < end && is_separator(bytes[from]) {
+                from += 1
+            }
+            while end > from && is_separator(bytes[end - 1]) {
+                end -= 1
+            }
+            // `of`, `in` and the like are on every line
+            if end - from >= 3 && s.words.len() < MAX_SEARCH_WORDS && !s.words.contains(bytes[from..end].to_vec()) {
+                s.words.push(bytes[from..end].to_vec())
+            }
+        }
+    }
+    s
+}
+
+priv fn is_separator(b: u8) -> bool {
+    b < 0x80 && !is_digit(b) && !(b >= 'a' && b <= 'z')
+}
+
+/// The first place of `what` in `text` from `from` on.
+priv fn place_of(text: [u8], what: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while what.len() > 0 && at + what.len() <= text.len() {
+        if text[at] == what[0] && same(text[at..at + what.len()], what) {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Appends a match with some of its line on each side, after a mark for the page; returns where the part shown ends.
+priv fn push_match(mut out: Vec<u8>, page: u64, line: [u8], first: u64, end: u64) -> u64 {
+    let from = if first > AROUND_MATCH { whole_before(line, first - AROUND_MATCH) } else { 0 }
+    let to = whole_before(line, end + AROUND_MATCH)
+    if out.len() == 0 {
+        push_text(mut out, note("page $page, lines with matches"))
+    }
+    push_text(mut out, if from > 0 { "…" } else { "" })
+    push_all(mut out, line[from..to])
+    push_text(mut out, if to < line.len() { "…\n" } else { "\n" })
+    to
+}
+
+/// Looks for the phrases in what was left out of a page.
+priv fn Search.left_out(mut s: Search, page: ReadPage, number: u64) {
+    if page.left_out.len() == 0 {
+        return
+    }
+    let folded = fold(page.left_out.view_of())
+    let count: u64 = 0
+    for phrase in s.phrases {
+        let at: u64 = 0
+        while place_of(folded.text.view_of(), phrase.view_of(), at) is .Some(k) {
+            count += 1
+            at = k + phrase.len()
+        }
+    }
+    if count > 0 {
+        s.unseen += count
+        s.unseen_pages.push(number)
+    }
+}
+
+/// Looks for the matches in one page.
+priv fn Search.page(mut s: Search, page: ReadPage, number: u64) {
+    s.left_out(page, number)
+    let text: [u8] = page.text.view_of()
+    let exact = PageMatches { page: number, count: 0, lines: [] }
+    let loose = PageMatches { page: number, count: 0, lines: [] }
+    let here: Vec<bool> = Vec.filled(s.phrases.len(), false)
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i
+        while end < text.len() && text[end] != '\n' {
+            end += 1
+        }
+        let line = text[i..end]
+        i = end + 1
+        let folded = fold(line)
+        let at: u64 = 0
+        // where each phrase comes next: looked for again only once that place has been passed, or a phrase that is
+        // not there would have a long line read to its end at every match of another
+        let nowhere = folded.text.len()
+        let next: Vec<u64> = Vec.filled(s.phrases.len(), 0u64)
+        let known = false
+        while at < nowhere {
+            // the nearest of the phrases
+            let first: Option<(u64, u64)> = .None
+            for n in 0..s.phrases.len() {
+                let phrase: [u8] = s.phrases[n].view_of()
+                if !known || next[n] < at {
+                    next[n] = place_of(folded.text.view_of(), phrase, at) ?? nowhere
+                }
+                let k = next[n]
+                if k < nowhere {
+                    here[n] = true
+                    if first is .Some(f) && f.0 <= k {
+                        continue
+                    }
+                    first = .Some((k, k + phrase.len()))
+                }
+            }
+            known = true
+            let .Some(found) = first else { break }
+            let shown = push_match(mut exact.lines, number, line, folded.from[found.0].to_u64(), folded.from[found.1].to_u64())
+            exact.count += 1
+            // other matches in what is shown for this one are not repeated
+            at = found.1
+            while at < folded.text.len() && folded.from[at].to_u64() < shown {
+                at += 1
+            }
+        }
+        // once there is a match, near misses are of no use
+        if s.exact.pages.len() > 0 || exact.count > 0 {
+            continue
+        }
+        let count: u64 = 0
+        let from = folded.text.len()
+        let to: u64 = 0
+        for word in s.words {
+            if place_of(folded.text.view_of(), word.view_of(), 0) is .Some(k) {
+                count += 1
+                from = std.num.min(from, k)
+                to = std.num.max(to, k + word.len())
+            }
+        }
+        if count == 0 || count < s.most {
+            continue
+        }
+        if count > s.most {
+            s.most = count
+            s.loose = Matches {}
+            loose = PageMatches { page: number, count: 0, lines: [] }
+        }
+        // words far apart in a long paragraph: its first part is shown
+        let last = std.num.min(to, from + 3 * AROUND_MATCH)
+        let _ = push_match(mut loose.lines, number, line, folded.from[from].to_u64(), folded.from[last].to_u64())
+        loose.count += 1
+    }
+    if exact.count == 0 && loose.count == 0 {
+        return
+    }
+    let whole = PageBlock { page: number, text: [] }
+    push_page(mut whole.text, number, page)
+    if exact.count > 0 {
+        let score: u64 = 0
+        for n in 0..here.len() {
+            if here[n] {
+                score += 1
+                s.met[n] = true
+            }
+        }
+        s.exact.add(exact, score, whole, s.limit)
+    } else {
+        s.loose.add(loose, 1, whole, s.limit)
+    }
+}
+
+/// The answer to `--find`: the lines with matches, and the best pages whole if they are short.
+priv fn ReadRun.found(r: ReadRun, find: str, s: Search, mut out: Vec<u8>) {
+    push_text(mut out, r.header(true))
+    if s.unseen > 0 {
+        let more: str = if s.unseen == 1 { "1 match is" } else { "${s.unseen} matches are" }
+        push_text(mut out, note("$more in text that cannot be seen on the page and is not below, on ${page_words(s.unseen_pages.view_of())}. To see that text:"))
+        push_text(mut out, r.other_command("text --pages ${page_list(s.unseen_pages.view_of(), s.unseen_pages.len() > 1000)}"))
+    }
+    let exact = s.exact.pages.len() > 0
+    let m: view Matches = if exact { s.exact } else { s.loose }
+    if m.pages.len() == 0 {
+        push_text(mut out, note("no match; try other words"))
+        return
+    }
+    if !exact {
+        let most = s.most
+        let all = s.words.len()
+        push_text(mut out, note("no line has these words together; the closest have $most of $all:"))
+    } else {
+        for n in 0..s.phrases.len() {
+            if !s.met[n] {
+                push_text(mut out, note("no match for '${std.text.from_utf8_lossy(s.phrases[n].view_of())}'"))
+            }
+        }
+    }
+    let whole: Vec<u64> = []
+    let whole_bytes: u64 = 0
+    for b in m.full {
+        whole.push(b.page)
+        whole_bytes += b.text.len()
+    }
+    // room for the notes that follow
+    let used = out.len() + whole_bytes + std.num.min(r.limit / 4, 1500)
+    let room = if used < r.limit { r.limit - used } else { 0 }
+    let lines: u64 = 0
+    let partly: Vec<u64> = []
+    let left: u64 = 0
+    let left_pages: Vec<u64> = []
+    for p in m.pages {
+        if whole.contains(p.page) {
+            continue
+        }
+        if left == 0 && p.lines.len() > 0 && lines + p.lines.len() <= room {
+            push_all(mut out, p.lines.view_of())
+            lines += p.lines.len()
+            partly.push(p.page)
+        } else {
+            left += p.count
+            left_pages.push(p.page)
+        }
+    }
+    for b in m.full {
+        out.push('\n')
+        push_all(mut out, b.text.view_of())
+    }
+    if left_pages.len() == 0 {
+        if partly.len() > 0 {
+            let list = page_list(partly.view_of(), true)
+            push_text(mut out, "\n")
+            push_text(mut out, r.command("--pages $list"))
+        }
+        return
+    }
+    let where = page_words(left_pages.view_of())
+    push_text(mut out, "\n")
+    push_text(mut out, note("$left more matches are not shown, on $where"))
+    let list = page_list(left_pages.view_of(), true)
+    if partly.len() == 0 {
+        // the first of these pages has more matches than fit: the same search would stop there again
+        push_text(mut out, r.command("--pages $list"))
+    } else {
+        let option = r.limit_option()
+        // `--find=` because the words may start with a dash
+        match shell_word(std.bytes.of_str(find).view_of()) {
+            .Some(word) => push_text(mut out, r.command("--find=$word --pages $list$option"))
+            .None => push_text(mut out, note("these words have characters that are not safe in a command, so none is given: search again with --pages $list$option"))
+        }
+    }
+}
+
+/// What to try after `read` could not open or use the file.
+priv fn step_after(e: PdfError, input: Input, program: str, count: u64) -> Step {
+    let raw: [u8] = std.path.OsPath.view_of(input.path)
+    if input.stdin {
+        return if e.code == .BadPageRange { Step.Next { args: "read - --pages 1-$count" } } else { Step.Next { args: "--help" } }
+    }
+    let .Some(file) = file_word(raw) else { return Step.Unsafe }
+    if std.os.target() is .Windows {
+        // what cmd, PowerShell and the bash of Git all have
+        match e.code {
+            .IoError => return Step.Try { command: "dir ${in_quotes(folder_of(raw) ?? ".")}" }
+            .Encrypted => return Step.Try { command: "set the environment variable PDFBLOOD_PASSWORD to the password, then run $program read $file" }
+            .BadPageRange | .LimitExceeded => ()
+            // PowerShell takes `[a]` for a pattern
+            _ => return Step.Try { command: "dir ${in_quotes(if file.contains("[") { folder_of(raw) ?? "." } else { file })}" }
+        }
+    }
+    match e.code {
+        .IoError => Step.Try { command: "ls -la ${folder_of(raw) ?? "."}" }
+        .Encrypted => Step.Try { command: "PDFBLOOD_PASSWORD='the password' $program read $file" }
+        .BadPageRange => Step.Next { args: "read $file --pages 1-$count" }
+        .LimitExceeded => Step.Try { command: "qpdf $file --pages . 1-100 -- part.pdf" }
+        _ => Step.Try { command: "file $file" }
+    }
+}
+
+/// A word of a command in double quotes: outside them `dir` of cmd takes what follows a `/` for an option.
+priv fn in_quotes(word: str) -> str {
+    if word.starts_with("\"") { word.clone() } else { "\"$word\"" }
+}
+
+priv fn folder_of(raw: [u8]) -> Option<str> {
+    let slash: Option<u64> = .None
+    for i in 0..raw.len() {
+        if parts_path(raw[i]) {
+            slash = .Some(i)
+        }
+    }
+    let .Some(at) = slash else { return .None }
+    // `C:` is not the root of that disk, `C:\` is
+    let root = at == 0 || (std.os.target() is .Windows && raw[at - 1] == ':')
+    file_word(if root { raw[0..at + 1] } else { raw[0..at] })
+}
+
+/// Runs `read` over one input. The answer is written at once, because its first lines depend on all
+/// the pages.
+pub fn run_read(input: Input, o: Options, password: Option<Vec<u8>>, program: str, mut state: u8) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let file: Option<str> = if input.stdin { .Some("-") } else { file_word(std.path.OsPath.view_of(input.path)) }
+    let job = Job { name: input.name.clone(), named: false, first: true }
+    let chunk = Chunk.new()
+    let data = std.bytes.Bytes.new()
+    let doc = Document.empty()
+    let failure = read_input(input, false, mut data)
+    if failure is .None {
+        let opened = try open_document(std.bytes.Bytes.into_vec(move data), password, o.rules, mut doc)
+        if opened is .Err(e) {
+            failure = .Some(PdfError.new(e.code, e.message))
+        }
+    }
+    let tree = PageTree { pages: [], lost: 0 }
+    let count: u64 = 0
+    let selected: Vec<u64> = []
+    if failure is .None {
+        tree = doc.page_tree()
+        count = tree.pages.len()
+        doc_warnings(mut doc, job, mut chunk.err)
+        if count == 0 {
+            failure = .Some(PdfError.new(.InvalidPdf, "no readable pages"))
+        } else {
+            let chosen = try select_pages(o.pages, count)
+            match chosen {
+                .Ok(list) => selected = list.clone()
+                .Err(e) => failure = .Some(PdfError.new(e.code, e.message))
+            }
+        }
+    }
+    if failure is .Some(e) {
+        error_line(mut chunk.err, job, e)
+        chunk.err.push_str(step_line(step_after(e, input, program, count), program))
+        state = write_chunk(chunk)
+        return exit_status(e.code)
+    }
+
+    let limit = if o.max_bytes == 0 { MOST_READ_BYTES } else { o.max_bytes }
+    let r = ReadRun { file: file.clone(), program: program.clone(), name: input.name.clone(), count, limit, stdin: input.stdin }
+    for p in selected {
+        r.pages.push(p + 1)
+    }
+    let status: u8 = 0
+    let store = FontStore.new()
+    let profile = survey_document(mut doc, mut store, tree.pages, o)
+    // pages are read again here, for more than their Markdown
+    profile.drafts = []
+    let searching = o.find.len() > 0
+    let search = Search.new(o.find, limit)
+    let whole_file = o.pages.len() == 0
+    let blocks: Vec<PageBlock> = []
+    let entries: Vec<OutlineEntry> = []
+    let running = Running {}
+    let held: u64 = 0
+    let complete = true
+    let said = Said {}
+    let changed = Said {}
+    for k in 0..selected.len() {
+        let number = selected[k] + 1
+        // the pictures of a page that is printed are looked into; for the rest of a long file, and for a search,
+        // their size and place have to do
+        let page = read_one(mut doc, mut store, tree.pages[selected[k]], selected[k], profile, o, complete && !searching)
+        doc_warnings(mut doc, job, mut chunk.err)
+        for note in page.notes {
+            said.add(number, note)
+        }
+        for note in change_notes(page.changes) {
+            changed.add(number, note)
+        }
+        if page.pictures {
+            r.pictures.push(number)
+        }
+        if page.needs_ocr {
+            r.ocr.push(number)
+        }
+        if page.problem is .Some(e) {
+            status = 6
+            r.broken.push(number)
+            said.add(number, PageNote.error(e))
+        }
+        if searching {
+            search.page(page, number)
+            continue
+        }
+        if whole_file && entries.len() < MAX_OUTLINE_ENTRIES {
+            outline_page(page.text.view_of(), number, mut entries, mut running)
+        }
+        if !complete {
+            continue
+        }
+        let block = PageBlock { page: number, text: [] }
+        if k > 0 {
+            block.text.push('\n')
+        }
+        push_page(mut block.text, number, page)
+        held += block.text.len()
+        if held > limit {
+            complete = false
+            // the first page is kept to show its start
+            if blocks.len() == 0 {
+                blocks.push(move block)
+            }
+            // chosen pages need no outline, so the others need not be read
+            if !whole_file {
+                break
+            }
+            continue
+        }
+        blocks.push(move block)
+    }
+    said.print(job, mut chunk.err)
+    r.changed = changed.texts(true)
+    for e in file_problems(doc, tree) {
+        status = 6
+        error_line(mut chunk.err, job, e)
+        r.notes.push(e.message.clone())
+    }
+    let out: Vec<u8> = []
+    if searching {
+        r.found(o.find, search, mut out)
+    } else {
+        r.assemble(blocks, entries, complete, mut out)
+    }
+    chunk.out.push_bytes(out.view_of())
+    if r.broken.len() > 0 {
+        let step: Step = if r.render_hint(r.broken[0]) is .Some(command) { Step.Try { command } } else if input.stdin { Step.Try { command: "pdftoppm -r 150 -png FILE page" } } else { Step.Unsafe }
+        chunk.err.push_str(step_line(step, program))
+    }
+    state = write_chunk(chunk)
+    status
+}

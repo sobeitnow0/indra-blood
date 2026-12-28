@@ -1,0 +1,727 @@
+// The parts of JBIG2 (ITU-T T.88) that scanners seldom use: refinement, symbols and text coded with Huffman tables, halftones.
+namespace pdfblood
+
+/// How a refined bitmap is told from another one (6.3): the places looked at, in the new one and in the old one.
+priv struct Refinement {
+    second: bool
+    /// Offsets of the context's samples: across, down, and whether of the old bitmap; the lowest bit first.
+    places: Vec<(i64, i64, bool)>
+    /// The context of the mark that says a row is as the old one: only the sample in the same place is set.
+    mark: u64
+}
+
+priv fn refinement(second: bool, free: [u8]) -> Refinement {
+    if second {
+        return Refinement { second, places: [(-1i64, 0i64, false), (1, -1, false), (0, -1, false), (-1, -1, false), (1, 1, true), (0, 1, true), (1, 0, true), (0, 0, true), (-1, 0, true), (0, -1, true)], mark: 0x80 }
+    }
+    let one = (signed_byte(free[0]), signed_byte(free[1]), false)
+    let two = (signed_byte(free[2]), signed_byte(free[3]), true)
+    Refinement { second, places: [(-1i64, 0i64, false), (1, -1, false), (0, -1, false), one, (1, 1, true), (0, 1, true), (-1, 1, true), (1, 0, true), (0, 0, true), (-1, 0, true), (1, -1, true), (0, -1, true), two], mark: 0x100 }
+}
+
+@inline
+priv fn Bitmap.sample(b: Bitmap, x: i64, y: i64) -> u8 {
+    if x >= 0 && y >= 0 && x < b.width.to_i64() && y < b.height.to_i64() { b.data[y.to_u64() * b.width + x.to_u64()] } else { 0 }
+}
+
+/// Decodes a bitmap that is told by its differences from `old`, which lies `dx`, `dy` away.
+priv fn refined_region(mut r: ArithmeticReader, d: [u8], mut contexts: Vec<u8>, t: Refinement, typical: bool, old: Bitmap, dx: i64, dy: i64, width: u64, height: u64) -> Bitmap {
+    let map = Bitmap { width, height, data: Vec.filled(width * height, 0u8) }
+    let same = false
+    for v in 0..height {
+        let y = v.to_i64()
+        if typical {
+            let bit = r.decode(d, contexts[t.mark])
+            contexts[t.mark] = bit & 127
+            same = same != (bit >> 7 != 0)
+        }
+        for u in 0..width {
+            let x = u.to_i64()
+            if same {
+                // where nine samples around are alike the new one is too
+                let first = old.sample(x - dx, y - dy)
+                let alike = true
+                for a in -1i64..2 {
+                    for b in -1i64..2 {
+                        alike = alike && old.sample(x - dx + a, y - dy + b) == first
+                    }
+                }
+                if alike {
+                    map.data[v * width + u] = first
+                    continue
+                }
+            }
+            let context: u64 = 0
+            for i in 0..t.places.len() {
+                let p = t.places[i]
+                let s = if p.2 { old.sample(x - dx + p.0, y - dy + p.1) } else { map.sample(x + p.0, y + p.1) }
+                context |= s.to_u64() << i
+            }
+            let bit = r.decode(d, contexts[context])
+            contexts[context] = bit & 127
+            map.data[v * width + u] = bit >> 7
+        }
+    }
+    map
+}
+
+/// Work of a sample that is told from thirteen others.
+const REFINED_WORK: u64 = 16
+
+/// The end of a region whose length is not said (7.2.7): after the mark that closes its data and the number of its rows.
+priv fn open_end(d: [u8], from: u64) -> u64 {
+    if from + 18 > d.len() {
+        return d.len()
+    }
+    let fax = d[from + 17] & 1 != 0
+    let i = from + 18
+    while i + 1 < d.len() {
+        if fax && d[i] == 0 && d[i + 1] == 0 || !fax && d[i] == 0xff && d[i + 1] == 0xac {
+            return std.num.min(i + 6, d.len())
+        }
+        i += 1
+    }
+    d.len()
+}
+
+/// One segment of any kind. False when it cannot be read.
+pub fn Jbig2.any_segment(mut j: Jbig2, kind: u8, number: u64, refers: Vec<u64>, body: [u8], open: bool) -> bool {
+    if kind == 0 {
+        return j.full_symbols(number, refers, body)
+    }
+    if kind == 16 {
+        return j.pattern_dictionary(number, body)
+    }
+    if kind == 53 {
+        let .Some(t) = read_table_segment(body) else { return false }
+        j.tables.push((number, move t))
+        return true
+    }
+    let of_region = kind == 4 || kind == 6 || kind == 7 || kind == 20 || kind == 22 || kind == 23 || kind == 36 || kind == 38 || kind == 39 || kind == 40 || kind == 42 || kind == 43
+    if !of_region {
+        // extensions say in their number whether they matter
+        return kind != 48
+    }
+    if body.len() < 18 || !j.started {
+        return false
+    }
+    let w = be(body, 0, 4)
+    let h = be(body, 4, 4)
+    if open && body.len() >= 22 {
+        h = std.num.min(h, be(body, body.len() - 4, 4))
+    }
+    let x = be(body, 8, 4).to_u32().to_i32().to_i64()
+    let y = be(body, 12, 4).to_u32().to_i32().to_i64()
+    if !j.spend(w, h) {
+        return false
+    }
+    let made: Option<Bitmap> = if kind < 16 {
+        j.full_text(refers, body, w, h)
+    } else if kind < 32 {
+        j.halftone(refers, body, w, h)
+    } else if kind < 40 {
+        j.plain_region(body, w, h)
+    } else {
+        j.refinement_region(refers, body, w, h, x, y)
+    }
+    let .Some(map) = move made else { return false }
+    // the first of each group only prepares a region for others
+    if kind == 4 || kind == 20 || kind == 36 || kind == 40 {
+        j.regions.push((number, move map))
+    } else {
+        j.page.join(map, x, y, body[16] & 7)
+    }
+    true
+}
+
+/// Fax Group 4 data as a bitmap; and the place after it.
+priv fn fax_bitmap(d: [u8], w: u64, h: u64, mut work: u64) -> (Bitmap, u64) {
+    let s = Shrink.new(w, 1)
+    let end = fax_rows(d, FaxOptions { k: -1, columns: w, rows: h, black_is_one: true, byte_align: false, marked: false }, mut work, mut s)
+    let map = Bitmap { width: w, height: h, data: Vec.filled(w * h, 0u8) }
+    for i in 0..std.num.min(s.data.len(), map.data.len()) {
+        map.data[i] = if s.data[i] != 0 { 1 } else { 0 }
+    }
+    (map, (end + 7) / 8)
+}
+
+priv fn Jbig2.plain_region(mut j: Jbig2, body: [u8], w: u64, h: u64) -> Option<Bitmap> {
+    let flags = body[17]
+    if w == 0 || h == 0 {
+        return .Some(Bitmap { width: w, height: h, data: [] })
+    }
+    if flags & 1 != 0 {
+        return .Some(fax_bitmap(body[18..], w, h, mut j.work).0)
+    }
+    let number = flags >> 1 & 3
+    let free = free_bytes(number)
+    // templates with twelve free places are of a later edition and not seen in PDF
+    if body.len() < 18 + free || flags & 16 != 0 {
+        return .None
+    }
+    let t = template_of(number, body[18..18 + free])
+    if !t.usual && !take_work(mut j.work, FREE_PLACES_WORK * w * h) {
+        return .None
+    }
+    let r = ArithmeticReader.new()
+    r.start(body, 18 + free, body.len())
+    let contexts: Vec<u8> = Vec.filled(65536, 0u8)
+    .Some(generic_region(mut r, body, mut contexts, t, flags & 8 != 0, w, h))
+}
+
+priv fn Jbig2.refinement_region(mut j: Jbig2, refers: Vec<u64>, body: [u8], w: u64, h: u64, x: i64, y: i64) -> Option<Bitmap> {
+    let second = body[17] & 1 != 0
+    let at: u64 = if second { 18 } else { 22 }
+    if body.len() < at || !take_work(mut j.work, REFINED_WORK * w * h) {
+        return .None
+    }
+    let old: Option<Bitmap> = .None
+    for n in refers {
+        for k in 0..j.regions.len() {
+            if j.regions[k].0 == n {
+                old = .Some(j.regions[k].1.clone())
+            }
+        }
+    }
+    let base = old ?? j.page.part(x, y, w, h)
+    let t = refinement(second, body[18..at])
+    let r = ArithmeticReader.new()
+    r.start(body, at, body.len())
+    let contexts: Vec<u8> = Vec.filled(8192, 0u8)
+    .Some(refined_region(mut r, body, mut contexts, t, body[17] & 2 != 0, base, 0, 0, w, h))
+}
+
+/// A part of a bitmap as one of its own.
+priv fn Bitmap.part(b: Bitmap, x: i64, y: i64, w: u64, h: u64) -> Bitmap {
+    let out = Bitmap { width: w, height: h, data: Vec.with_capacity(w * h) }
+    for v in 0..h {
+        for u in 0..w {
+            out.data.push(b.sample(x + u.to_i64(), y + v.to_i64()))
+        }
+    }
+    out
+}
+
+/// The tables that a segment refers to, one after another as it needs them.
+priv struct OwnTables {
+    refers: Vec<u64>
+    next: u64 = 0
+}
+
+priv fn OwnTables.take(mut o: OwnTables, j: Jbig2) -> Option<CodeTable> {
+    let seen: u64 = 0
+    for n in o.refers {
+        for t in j.tables {
+            if t.0 == n {
+                if seen == o.next {
+                    o.next += 1
+                    return .Some(t.1.clone())
+                }
+                seen += 1
+            }
+        }
+    }
+    .None
+}
+
+/// The table for `choice`: one of `standard` (0 for none there), or the next of the file's own.
+priv fn choose(j: Jbig2, mut own: OwnTables, choice: u64, standard: [u64; 3]) -> Option<CodeTable> {
+    if choice < 3 && standard[choice] != 0 { .Some(standard_table(standard[choice])) } else { own.take(j) }
+}
+
+/// Reads a symbol dictionary (6.5, 7.4.2).
+priv fn Jbig2.full_symbols(mut j: Jbig2, number: u64, refers: Vec<u64>, body: [u8]) -> bool {
+    if body.len() < 10 {
+        return false
+    }
+    let flags = be(body, 0, 2)
+    let huffman = flags & 1 != 0
+    let joined = flags & 2 != 0
+    let template = (flags >> 10 & 3).to_u8()
+    let second = flags >> 12 & 1 != 0
+    let at: u64 = 2
+    let free = if huffman { 0 } else { free_bytes(template) }
+    let free_refined: u64 = if joined && !second { 4 } else { 0 }
+    if body.len() < at + free + free_refined + 8 {
+        return false
+    }
+    let t = if huffman { Template { number: 0 } } else { template_of(template, body[at..at + free]) }
+    at += free
+    let finer = if joined { refinement(second, body[at..at + free_refined]) } else { refinement(true, []) }
+    at += free_refined
+    let exported = be(body, at, 4)
+    let fresh = be(body, at + 4, 4)
+    let all: Vec<Bitmap> = j.known(refers)
+    let old = all.len()
+    if fresh > MAX_SYMBOLS || old + fresh > MAX_SYMBOLS || exported > old + fresh {
+        return false
+    }
+    let c = NumberCoder.new(huffman, body, at + 8)
+    let sizes = CodeTable {}
+    if huffman {
+        let own = OwnTables { refers: refers.clone() }
+        let .Some(heights) = choose(j, mut own, flags >> 2 & 3, [4u64, 5, 0]) else { return false }
+        let .Some(widths) = choose(j, mut own, flags >> 4 & 3, [2u64, 3, 0]) else { return false }
+        let .Some(bytes) = choose(j, mut own, flags >> 6 & 1, [1u64, 0, 0]) else { return false }
+        let .Some(parts) = choose(j, mut own, flags >> 7 & 1, [1u64, 0, 0]) else { return false }
+        c.tables[OF_HEIGHT] = move heights
+        c.tables[OF_WIDTH] = move widths
+        c.tables[OF_PARTS] = move parts
+        c.tables[OF_SHOWN] = standard_table(1)
+        c.tables[OF_BYTES] = standard_table(1)
+        c.tables[OF_FIRST] = standard_table(6)
+        c.tables[OF_GAP] = standard_table(8)
+        c.tables[OF_STRIP] = standard_table(11)
+        for k in [OF_WIDER, OF_HIGHER, OF_RIGHT, OF_DOWN] {
+            c.tables[k] = standard_table(15)
+        }
+        sizes = move bytes
+    }
+    c.name_symbols(old + fresh)
+    let contexts: Vec<u8> = Vec.filled(if huffman { 0 } else { 65536 }, 0u8)
+    let finer_contexts: Vec<u8> = Vec.filled(if joined { 8192 } else { 0 }, 0u8)
+    if flags & 0x100 != 0 {
+        // it goes on with what the last dictionary it refers to has learnt
+        for n in refers {
+            for k in j.kept {
+                if k.0 == n {
+                    if k.1.len() == contexts.len() {
+                        contexts = k.1.clone()
+                    }
+                    if k.2.len() == finer_contexts.len() {
+                        finer_contexts = k.2.clone()
+                    }
+                }
+            }
+        }
+    }
+    let height: i64 = 0
+    while all.len() < old + fresh {
+        let .Number(more) = c.number(body, OF_HEIGHT) else { return false }
+        height += more
+        if height < 0 || height > 100_000 {
+            return false
+        }
+        let width: i64 = 0
+        let total: u64 = 0
+        let first = all.len()
+        let widths: Vec<u64> = []
+        while true {
+            let wider: i64 = 0
+            match c.number(body, OF_WIDTH) {
+                .Number(v) => wider = v
+                .End => break
+                .Broken => return false
+            }
+            width += wider
+            let w = std.num.max(width, 0).to_u64()
+            let h = height.to_u64()
+            if width < 0 || all.len() + widths.len() >= old + fresh || !j.spend(w + 1, h + 1) {
+                return false
+            }
+            if huffman && !joined {
+                widths.push(w)
+                total += w
+                continue
+            }
+            if !joined {
+                if !t.usual && !take_work(mut j.work, FREE_PLACES_WORK * w * h) {
+                    return false
+                }
+                all.push(generic_region(mut c.r, body, mut contexts, t, false, w, h))
+                continue
+            }
+            if !take_work(mut j.work, REFINED_WORK * w * h) {
+                return false
+            }
+            let .Number(parts) = c.number(body, OF_PARTS) else { return false }
+            if parts == 1 {
+                let name = c.symbol(body)
+                let .Number(dx) = c.number(body, OF_RIGHT) else { return false }
+                let .Number(dy) = c.number(body, OF_DOWN) else { return false }
+                if name >= all.len() {
+                    return false
+                }
+                let .Some(map) = c.refined(body, finer, mut finer_contexts, all[name], dx, dy, w, h) else { return false }
+                all.push(move map)
+            } else {
+                let rules = TextRules { instances: std.num.max(parts, 0).to_u64(), refined: true, corner: 1 }
+                let .Some(map) = j.place_symbols(mut c, body, rules, all, finer, mut finer_contexts, w, h) else { return false }
+                all.push(move map)
+            }
+        }
+        if huffman && !joined {
+            // the symbols of one height stand side by side in one bitmap
+            let .Number(size) = sizes.read(mut c.bits, body) else { return false }
+            c.bits.align()
+            let from = c.bits.at / 8
+            let h = height.to_u64()
+            let row = (total + 7) / 8
+            let length = if size == 0 { row * h } else { std.num.max(size, 0).to_u64() }
+            if from > body.len() || length > body.len() - from || !j.spend(total, h) {
+                return false
+            }
+            let sheet = Bitmap { width: total, height: h, data: [] }
+            if size != 0 {
+                sheet = fax_bitmap(body[from..from + length], total, h, mut j.work).0
+            } else {
+                for y in 0..h {
+                    for x in 0..total {
+                        sheet.data.push(body[from + y * row + x / 8] >> (7 - x % 8).to_u8() & 1)
+                    }
+                }
+            }
+            c.bits.at = 8 * (from + length)
+            let left: i64 = 0
+            for w in widths {
+                all.push(sheet.part(left, 0, w, h))
+                left += w.to_i64()
+            }
+        }
+        // a height without symbols, over and over, would never end
+        if all.len() == first && !take_work(mut j.work, 1000) {
+            return false
+        }
+    }
+    let out: Vec<Bitmap> = []
+    let i: u64 = 0
+    let shown = false
+    let turns: u64 = 0
+    while i < all.len() {
+        let .Number(run) = c.number(body, OF_SHOWN) else { return false }
+        turns += 1
+        if run < 0 || run.to_u64() > all.len() - i || turns > 2 * MAX_SYMBOLS {
+            return false
+        }
+        for k in i..i + run.to_u64() {
+            if shown {
+                out.push(all[k].clone())
+            }
+        }
+        i += run.to_u64()
+        shown = !shown
+    }
+    j.dictionaries.push((number, move out))
+    if flags & 0x200 != 0 {
+        j.kept.push((number, move contexts, move finer_contexts))
+    }
+    true
+}
+
+/// A symbol told by its differences from another. With Huffman tables its data stands apart, with its length before it.
+priv fn NumberCoder.refined(mut c: NumberCoder, d: [u8], t: Refinement, mut contexts: Vec<u8>, old: Bitmap, dx: i64, dy: i64, w: u64, h: u64) -> Option<Bitmap> {
+    if std.i64.abs(dx) > 1_000_000 || std.i64.abs(dy) > 1_000_000 {
+        return .None
+    }
+    if !c.huffman {
+        return .Some(refined_region(mut c.r, d, mut contexts, t, false, old, dx, dy, w, h))
+    }
+    let .Number(size) = c.number(d, OF_BYTES) else { return .None }
+    c.bits.align()
+    let from = c.bits.at / 8
+    if size < 0 || from > d.len() || size.to_u64() > d.len() - from {
+        return .None
+    }
+    let r = ArithmeticReader.new()
+    r.start(d, from, from + size.to_u64())
+    let map = refined_region(mut r, d, mut contexts, t, false, old, dx, dy, w, h)
+    c.bits.at = 8 * (from + size.to_u64())
+    .Some(map)
+}
+
+/// How the symbols of a text region are placed (6.4).
+@derive(Copy)
+priv struct TextRules {
+    instances: u64
+    /// Strips are this power of two high.
+    strips: u32 = 0
+    /// 0 bottom left, 1 top left, 2 bottom right, 3 top right.
+    corner: u64
+    transposed: bool = false
+    how: u8 = 0
+    ground: u8 = 0
+    offset: i64 = 0
+    refined: bool = false
+}
+
+priv fn Jbig2.place_symbols(mut j: Jbig2, mut c: NumberCoder, d: [u8], t: TextRules, symbols: Vec<Bitmap>, finer: Refinement, mut finer_contexts: Vec<u8>, w: u64, h: u64) -> Option<Bitmap> {
+    let map = Bitmap { width: w, height: h, data: Vec.filled(w * h, t.ground) }
+    let high = 1i64 << t.strips.to_i64()
+    let .Number(start) = c.number(d, OF_STRIP) else { return .None }
+    let strip = 0 - start * high
+    let first: i64 = 0
+    let done: u64 = 0
+    while done < t.instances {
+        let .Number(down) = c.number(d, OF_STRIP) else { return .None }
+        strip += down * high
+        let .Number(begin) = c.number(d, OF_FIRST) else { return .None }
+        first += begin
+        let along = first
+        let opening = true
+        while true {
+            if !opening {
+                match c.number(d, OF_GAP) {
+                    .Number(gap) => along += gap + t.offset
+                    .End => break
+                    .Broken => return .None
+                }
+            }
+            opening = false
+            let within: i64 = 0
+            if t.strips > 0 {
+                if c.huffman {
+                    within = c.bits.take(d, t.strips).to_i64()
+                } else {
+                    let .Number(v) = c.number(d, OF_TURN) else { return .None }
+                    within = v
+                }
+            }
+            let across = strip + within
+            let name = c.symbol(d)
+            if done >= t.instances || name >= symbols.len() || std.i64.abs(along) > 1_000_000 || std.i64.abs(across) > 1_000_000 {
+                return .None
+            }
+            let changed = false
+            if t.refined {
+                if c.huffman {
+                    changed = c.bits.next(d) != 0
+                } else {
+                    let .Number(v) = c.number(d, OF_REFINED) else { return .None }
+                    changed = v != 0
+                }
+            }
+            let own: Option<Bitmap> = .None
+            if changed {
+                let .Number(wider) = c.number(d, OF_WIDER) else { return .None }
+                let .Number(higher) = c.number(d, OF_HIGHER) else { return .None }
+                let .Number(right) = c.number(d, OF_RIGHT) else { return .None }
+                let .Number(lower) = c.number(d, OF_DOWN) else { return .None }
+                let nw = symbols[name].width.to_i64() + wider
+                let nh = symbols[name].height.to_i64() + higher
+                if nw < 0 || nh < 0 || nw > 100_000 || nh > 100_000 || !j.spend(nw.to_u64(), nh.to_u64()) || !take_work(mut j.work, REFINED_WORK * nw.to_u64() * nh.to_u64()) {
+                    return .None
+                }
+                let .Some(map) = c.refined(d, finer, mut finer_contexts, symbols[name], (wider >> 1) + right, (higher >> 1) + lower, nw.to_u64(), nh.to_u64()) else { return .None }
+                own = .Some(move map)
+            }
+            let sw = if own is .Some(o) { o.width.to_i64() } else { symbols[name].width.to_i64() }
+            let sh = if own is .Some(o) { o.height.to_i64() } else { symbols[name].height.to_i64() }
+            if !j.spend(sw.to_u64(), sh.to_u64()) {
+                return .None
+            }
+            let right = t.corner >= 2
+            let bottom = t.corner % 2 == 0
+            let long = if t.transposed { sh - 1 } else { sw - 1 }
+            let far = if t.transposed { bottom } else { right }
+            if far {
+                along += long
+            }
+            let x = (if t.transposed { across } else { along }) - (if right { sw - 1 } else { 0 })
+            let y = (if t.transposed { along } else { across }) - (if bottom { sh - 1 } else { 0 })
+            if own is .Some(o) {
+                map.join(o, x, y, t.how)
+            } else {
+                map.join(symbols[name], x, y, t.how)
+            }
+            if !far {
+                along += long
+            }
+            done += 1
+        }
+    }
+    .Some(map)
+}
+
+/// Reads a text region (7.4.3).
+priv fn Jbig2.full_text(mut j: Jbig2, refers: Vec<u64>, body: [u8], w: u64, h: u64) -> Option<Bitmap> {
+    if body.len() < 23 {
+        return .None
+    }
+    let flags = be(body, 17, 2)
+    let huffman = flags & 1 != 0
+    let second = flags >> 15 & 1 != 0
+    let offset = (flags >> 10 & 31).to_i64()
+    let t = TextRules {
+        instances: 0,
+        strips: (flags >> 2 & 3).to_u32(),
+        corner: flags >> 4 & 3,
+        transposed: flags & 64 != 0,
+        how: (flags >> 7 & 3).to_u8(),
+        ground: (flags >> 9 & 1).to_u8(),
+        offset: if offset > 15 { offset - 32 } else { offset },
+        refined: flags & 2 != 0,
+    }
+    let at: u64 = 19
+    let choices: u64 = 0
+    if huffman {
+        choices = be(body, 19, 2)
+        at = 21
+    }
+    let free: u64 = if t.refined && !second { 4 } else { 0 }
+    if body.len() < at + free + 4 {
+        return .None
+    }
+    let finer = refinement(!t.refined || second, body[at..at + free])
+    at += free
+    t.instances = be(body, at, 4)
+    at += 4
+    let symbols = j.known(refers)
+    let c = NumberCoder.new(huffman, body, at)
+    if huffman {
+        let own = OwnTables { refers: refers.clone() }
+        let kinds: [u64; 7] = [OF_FIRST, OF_GAP, OF_STRIP, OF_WIDER, OF_HIGHER, OF_RIGHT, OF_DOWN]
+        let standard: [[u64; 3]; 7] = [[6u64, 7, 0], [8u64, 9, 10], [11u64, 12, 13], [14u64, 15, 0], [14u64, 15, 0], [14u64, 15, 0], [14u64, 15, 0]]
+        for k in 0u64..7 {
+            let .Some(table) = choose(j, mut own, choices >> (2 * k) & 3, standard[k]) else { return .None }
+            c.tables[kinds[k]] = move table
+        }
+        let .Some(sizes) = choose(j, mut own, choices >> 14 & 1, [1u64, 0, 0]) else { return .None }
+        c.tables[OF_BYTES] = move sizes
+        let .Some(codes) = read_symbol_codes(mut c.bits, body, symbols.len()) else { return .None }
+        c.name_codes = move codes
+    } else {
+        c.name_symbols(symbols.len())
+    }
+    let contexts: Vec<u8> = Vec.filled(if t.refined { 8192 } else { 0 }, 0u8)
+    j.place_symbols(mut c, body, t, symbols, finer, mut contexts, w, h)
+}
+
+// ---- Halftones ----
+
+/// The usual free places of a template for patterns and grey values, but for the first.
+priv fn grey_template(number: u8, across: u8, down: u8) -> Template {
+    template_of(number, [across, down, 0xfd, 0xff, 2, 0xfe, 0xfe, 0xfe])
+}
+
+/// Reads a dictionary of patterns (6.7).
+priv fn Jbig2.pattern_dictionary(mut j: Jbig2, number: u64, body: [u8]) -> bool {
+    if body.len() < 7 {
+        return false
+    }
+    let w = body[1].to_u64()
+    let h = body[2].to_u64()
+    let count = be(body, 3, 4) + 1
+    if w == 0 || h == 0 || count > MAX_SYMBOLS || !j.spend(count * w, h) {
+        return false
+    }
+    let sheet = Bitmap { width: 0, height: 0, data: [] }
+    if body[0] & 1 != 0 {
+        sheet = fax_bitmap(body[7..], count * w, h, mut j.work).0
+    } else {
+        if !take_work(mut j.work, FREE_PLACES_WORK * count * w * h) {
+            return false
+        }
+        let t = grey_template(body[0] >> 1 & 3, (0 - body[1].to_i64()).to_u8(), 0)
+        let r = ArithmeticReader.new()
+        r.start(body, 7, body.len())
+        let contexts: Vec<u8> = Vec.filled(65536, 0u8)
+        sheet = generic_region(mut r, body, mut contexts, t, false, count * w, h)
+    }
+    let out: Vec<Bitmap> = []
+    for i in 0..count {
+        out.push(sheet.part((i * w).to_i64(), 0, w, h))
+    }
+    j.patterns.push((number, move out))
+    true
+}
+
+/// Reads a halftone region (6.6): a grid of grey values, each shown by a pattern.
+priv fn Jbig2.halftone(mut j: Jbig2, refers: Vec<u64>, body: [u8], w: u64, h: u64) -> Option<Bitmap> {
+    if body.len() < 38 {
+        return .None
+    }
+    let flags = body[17]
+    let across = be(body, 18, 4)
+    let down = be(body, 22, 4)
+    let gx = be(body, 26, 4).to_u32().to_i32().to_i64()
+    let gy = be(body, 30, 4).to_u32().to_i32().to_i64()
+    let rx = be(body, 34, 2).to_i64()
+    let ry = be(body, 36, 2).to_i64()
+    let which: Option<u64> = .None
+    for n in refers {
+        for k in 0..j.patterns.len() {
+            if j.patterns[k].0 == n {
+                which = .Some(k)
+            }
+        }
+    }
+    let .Some(set) = which else { return .None }
+    let count = j.patterns[set].1.len()
+    let pw = j.patterns[set].1[0].width.to_i64()
+    let ph = j.patterns[set].1[0].height.to_i64()
+    let planes = bits_for(count)
+    if !j.spend(across, down) || !take_work(mut j.work, (FREE_PLACES_WORK * planes.to_u64() + 1) * across * down) {
+        return .None
+    }
+    // where a pattern would fall wholly outside no value is coded
+    let skip: Vec<u8> = []
+    if flags & 8 != 0 {
+        for m in 0..down {
+            for n in 0..across {
+                let x = (gx + m.to_i64() * ry + n.to_i64() * rx) >> 8
+                let y = (gy + m.to_i64() * rx - n.to_i64() * ry) >> 8
+                skip.push(if x + pw <= 0 || x >= w.to_i64() || y + ph <= 0 || y >= h.to_i64() { 1 } else { 0 })
+            }
+        }
+    }
+    let values: Vec<u32> = Vec.filled(across * down, 0u32)
+    let last: Vec<u8> = Vec.filled(across * down, 0u8)
+    let fax = flags & 1 != 0
+    let template = flags >> 1 & 3
+    let t = grey_template(template, if template <= 1 { 3 } else { 2 }, 0xff)
+    let r = ArithmeticReader.new()
+    r.start(body, 38, body.len())
+    let contexts: Vec<u8> = Vec.filled(65536, 0u8)
+    let from: u64 = 38
+    for _ in 0..planes {
+        let plane = Bitmap { width: 0, height: 0, data: [] }
+        if fax {
+            let made = fax_bitmap(body[std.num.min(from, body.len())..], across, down, mut j.work)
+            from += made.1
+            plane = made.0.clone()
+        } else {
+            plane = skipping_region(mut r, body, mut contexts, t, skip, across, down)
+        }
+        // the planes are told by their differences, the highest first
+        for i in 0..values.len() {
+            last[i] ^= plane.data[i]
+            values[i] = values[i] << 1 | last[i].to_u32()
+        }
+    }
+    let map = Bitmap { width: w, height: h, data: Vec.filled(w * h, flags >> 7) }
+    if !take_work(mut j.work, across * down * std.num.max(pw * ph, 1).to_u64()) {
+        return .None
+    }
+    for m in 0..down {
+        for n in 0..across {
+            let x = (gx + m.to_i64() * ry + n.to_i64() * rx) >> 8
+            let y = (gy + m.to_i64() * rx - n.to_i64() * ry) >> 8
+            let v = std.num.min(values[m * across + n].to_u64(), count - 1)
+            map.join(j.patterns[set].1[v], x, y, flags >> 4 & 7)
+        }
+    }
+    .Some(map)
+}
+
+/// A generic region in which the samples of `skip` are not coded; empty for none.
+priv fn skipping_region(mut r: ArithmeticReader, d: [u8], mut contexts: Vec<u8>, t: Template, skip: Vec<u8>, width: u64, height: u64) -> Bitmap {
+    if skip.len() == 0 {
+        return generic_region(mut r, d, mut contexts, t, false, width, height)
+    }
+    let map = Bitmap { width, height, data: Vec.filled(width * height, 0u8) }
+    for y in 0..height {
+        for x in 0..width {
+            if skip[y * width + x] != 0 {
+                continue
+            }
+            let context: u64 = 0
+            for i in 0..t.dx.len() {
+                context |= map.sample(x.to_i64() + t.dx[i], y.to_i64() - t.dy[i]).to_u64() << i
+            }
+            let v = r.decode(d, contexts[context])
+            contexts[context] = v & 127
+            map.data[y * width + x] = v >> 7
+        }
+    }
+    map
+}

@@ -1,0 +1,375 @@
+// JPEG pictures in full: what their file says of itself, and their samples as a decoder that follows the usual choices of
+// libjpeg gives them (the "slow" integer transform, colours smoothed between their places), to the last bit.
+namespace pdfblood
+
+/// What the headers of a JPEG file say, as a program that opens it by itself takes them.
+pub struct JpegHead {
+    width: u64 = 0
+    height: u64 = 0
+    parts: u64 = 0
+    bits: u64 = 0
+    /// The marker of Adobe, and its colour transform.
+    adobe: bool = false
+    transform: u8 = 0
+    /// It holds an ICC profile.
+    profile: bool = false
+    jfif: bool = false
+    /// Its three components are named R, G and B.
+    named_rgb: bool = false
+    /// Where a segment may be put in: after the ones that have to come first.
+    room_at: u64 = 2
+    /// Sequential or progressive Huffman coding, which every program reads.
+    common: bool = false
+    /// Where the file begins, if it has the mark for that.
+    start: Option<u64> = Option.None
+}
+
+/// Reads the segments up to the first scan.
+pub fn jpeg_head(d: [u8]) -> Option<JpegHead> {
+    let h = JpegHead {}
+    let start: u64 = 0
+    // some writers put a line end before the picture
+    while start + 1 < d.len() && start < 64 && !(d[start] == 0xff && d[start + 1] == 0xd8) {
+        start += 1
+    }
+    if start + 1 < d.len() && d[start] == 0xff && d[start + 1] == 0xd8 {
+        h.start = .Some(start)
+    }
+    let i = start + 2
+    h.room_at = i
+    while i + 4 <= d.len() {
+        if d[i] != 0xff {
+            i += 1
+            continue
+        }
+        let marker = d[i + 1]
+        if marker == 0xff || marker == 0 || marker == 1 || (marker >= 0xd0 && marker <= 0xd8) {
+            i += if marker == 0xff { 1 } else { 2 }
+            continue
+        }
+        if marker == 0xd9 || marker == 0xda {
+            break
+        }
+        let length = be(d, i + 2, 2)
+        if length < 2 || i + 2 + length > d.len() {
+            break
+        }
+        let body: [u8] = d[i + 4..i + 2 + length]
+        if marker == 0xe0 && std.bytes.starts_with(body, b"JFIF") {
+            h.jfif = true
+            h.room_at = i + 2 + length
+        } else if marker == 0xe2 && std.bytes.starts_with(body, b"ICC_PROFILE") {
+            h.profile = true
+        } else if marker == 0xee && body.len() >= 12 && std.bytes.starts_with(body, b"Adobe") {
+            h.adobe = true
+            h.transform = body[11]
+        } else if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            if body.len() < 6 || h.parts > 0 {
+                return .None
+            }
+            h.bits = body[0].to_u64()
+            h.height = be(body, 1, 2)
+            h.width = be(body, 3, 2)
+            h.parts = body[5].to_u64()
+            if h.width == 0 || h.height == 0 || h.parts == 0 || body.len() < 6 + 3 * h.parts {
+                return .None
+            }
+            h.named_rgb = h.parts == 3 && body[6] == 'R' && body[9] == 'G' && body[12] == 'B'
+            h.common = marker <= 0xc2
+        }
+        i += 2 + length
+    }
+    if h.parts == 0 { .None } else { .Some(h) }
+}
+
+/// Whether a program that opens the file by itself takes its three components for YCbCr, or its four for YCCK.
+pub fn JpegHead.mixed_alone(h: JpegHead) -> bool {
+    if h.parts == 4 {
+        return h.adobe && h.transform == 2
+    }
+    h.parts == 3 && (if h.adobe { h.transform != 0 } else { h.jfif || !h.named_rgb })
+}
+
+/// The same as PDF has it: the marker of Adobe counts, then what the stream says (`/ColorTransform`), then the number of
+/// components.
+pub fn JpegHead.mixed_in_pdf(h: JpegHead, said: Option<i64>) -> bool {
+    if h.parts == 4 {
+        return if h.adobe { h.transform == 2 } else { (said ?? 0) == 1 }
+    }
+    h.parts == 3 && (if h.adobe { h.transform != 0 } else if said is .Some(v) { v != 0 } else { h.jfif || !h.named_rgb })
+}
+
+/// The samples of a JPEG file, those of a pixel together.
+pub struct JpegSamples {
+    width: u64
+    height: u64
+    parts: u64
+    data: Vec<u8>
+    /// Its data ends too early: the rest is grey.
+    cut: bool
+}
+
+/// Decodes all of a file. `said` is the stream's `/ColorTransform`. `most` bounds the samples of the picture, `left` the work.
+pub fn jpeg_samples(d: [u8], said: Option<i64>, most: u64, mut cramped: bool, mut left: u64) -> Option<JpegSamples> {
+    let .Some(head) = jpeg_head(d) else { return .None }
+    if head.width * head.height * head.parts > most {
+        cramped = true
+        return .None
+    }
+    let j = Jpeg { full: true }
+    let planes: Vec<Vec<u8>> = []
+    if j.read_file(d, 1, std.num.max(most, 3), mut cramped, mut left, mut planes) == 0 {
+        return .None
+    }
+    let n = j.parts.len()
+    if n == 2 || !take_work(mut left, 2 * n * j.width * j.height) {
+        return .None
+    }
+    let mixed = head.mixed_in_pdf(said)
+    let out: Vec<u8> = Vec.zeroed_u8(j.width * j.height * n)
+    let lines: Vec<Vec<u8>> = []
+    for _ in 0..n {
+        lines.push(Vec.zeroed_u8(j.width + 2))
+    }
+    for y in 0..j.height {
+        for k in 0..n {
+            full_row(j, k, planes[k].view_of(), y, mut lines[k])
+        }
+        let to: [u8] = out.slice_mut(y * j.width * n, (y + 1) * j.width * n)
+        if n == 1 {
+            let _ = std.slice.copy_bytes(mut to, lines[0].view_of()[0..j.width])
+        } else if mixed {
+            unmix_row(lines[0].view_of(), lines[1].view_of(), lines[2].view_of(), n, mut to)
+            if n == 4 {
+                for x in 0..j.width {
+                    // YCCK holds the light that the inks leave
+                    to[4 * x] = 255 - to[4 * x]
+                    to[4 * x + 1] = 255 - to[4 * x + 1]
+                    to[4 * x + 2] = 255 - to[4 * x + 2]
+                    to[4 * x + 3] = lines[3][x]
+                }
+            }
+        } else {
+            for k in 0..n {
+                let from: [u8] = lines[k].view_of()
+                for x in 0..j.width {
+                    to[n * x + k] = from[x]
+                }
+            }
+        }
+    }
+    .Some(JpegSamples { width: j.width, height: j.height, parts: n, data: out, cut: j.cut })
+}
+
+/// YCbCr to RGB (JFIF, clause 7) in 16-bit fixed point, `step` bytes from one pixel to the next.
+@overflow(wrap)
+priv fn unmix_row(luma: [u8], blue: [u8], red: [u8], step: u64, mut to: [u8]) {
+    for x in 0..to.len() / step {
+        let y = luma[x].to_i32()
+        let b = blue[x].to_i32() - 128
+        let r = red[x].to_i32() - 128
+        to[step * x] = clamp_sample(y + ((91881 * r + 32768) >> 16))
+        to[step * x + 1] = clamp_sample(y + ((32768 - 22554 * b - 46802 * r) >> 16))
+        to[step * x + 2] = clamp_sample(y + ((116130 * b + 32768) >> 16))
+    }
+}
+
+/// Row `y` of the picture in component `k`. One stored at half the size is smoothed: a sample is three parts of the stored
+/// one it lies in and one part of the next nearest.
+@overflow(wrap)
+priv fn full_row(j: Jpeg, k: u64, plane: [u8], y: u64, mut line: Vec<u8>) {
+    let c = j.parts[k]
+    let stride = c.stored_across * 8
+    let across = (j.width * c.h + j.unit_h - 1) / j.unit_h
+    let down = (j.height * c.v + j.unit_v - 1) / j.unit_v
+    let to: [u8] = line.slice_mut(0, line.len())
+    if c.h == j.unit_h && c.v == j.unit_v {
+        let _ = std.slice.copy_bytes(mut to, plane[y * stride..y * stride + j.width])
+        return
+    }
+    let half_across = 2 * c.h == j.unit_h && across > 2
+    let half_down = 2 * c.v == j.unit_v
+    if half_across && c.v == j.unit_v {
+        let from: [u8] = plane[y * stride..y * stride + across]
+        for x in 0..j.width {
+            let i = x / 2
+            let here = 3 * from[i].to_u32()
+            to[x] = if x % 2 == 0 {
+                if i == 0 { from[0] } else { ((here + from[i - 1].to_u32() + 1) >> 2).to_u8() }
+            } else {
+                if i + 1 == across { from[i] } else { ((here + from[i + 1].to_u32() + 2) >> 2).to_u8() }
+            }
+        }
+        return
+    }
+    if half_down && (half_across || c.h == j.unit_h) {
+        let near = y / 2
+        let far = if y % 2 == 0 { if near == 0 { 0 } else { near - 1 } } else { if near + 1 == down { near } else { near + 1 } }
+        let a: [u8] = plane[near * stride..near * stride + across]
+        let b: [u8] = plane[far * stride..far * stride + across]
+        if !half_across {
+            let more: u32 = if y % 2 == 0 { 1 } else { 2 }
+            for x in 0..j.width {
+                to[x] = ((3 * a[x].to_u32() + b[x].to_u32() + more) >> 2).to_u8()
+            }
+            return
+        }
+        for x in 0..j.width {
+            let i = x / 2
+            let here = 3 * a[i].to_u32() + b[i].to_u32()
+            to[x] = if x % 2 == 0 {
+                let side = if i == 0 { here } else { 3 * a[i - 1].to_u32() + b[i - 1].to_u32() }
+                ((3 * here + side + 8) >> 4).to_u8()
+            } else {
+                let side = if i + 1 == across { here } else { 3 * a[i + 1].to_u32() + b[i + 1].to_u32() }
+                ((3 * here + side + 7) >> 4).to_u8()
+            }
+        }
+        return
+    }
+    let from: [u8] = plane[(y * c.v / j.unit_v) * stride..(y * c.v / j.unit_v) * stride + across]
+    for x in 0..j.width {
+        to[x] = from[x * c.h / j.unit_h]
+    }
+}
+
+/// Constants of the fast transform of Loeffler, Ligtenberg and Moschytz (ICASSP 1989) with 13 bits after the point.
+const C_0_298: i32 = 2446
+const C_0_390: i32 = 3196
+const C_0_541: i32 = 4433
+const C_0_765: i32 = 6270
+const C_0_899: i32 = 7373
+const C_1_175: i32 = 9633
+const C_1_501: i32 = 12299
+const C_1_847: i32 = 15137
+const C_1_961: i32 = 16069
+const C_2_053: i32 = 16819
+const C_2_562: i32 = 20995
+const C_3_072: i32 = 25172
+
+/// Eight values through the inverse transform, their sum scaled by 2^13.
+@inline
+@overflow(wrap)
+priv fn eight(v: [i32; 8]) -> [i32; 8] {
+    let turn = (v[2] + v[6]) * C_0_541
+    let e2 = turn - v[6] * C_1_847
+    let e3 = turn + v[2] * C_0_765
+    let e0 = (v[0] + v[4]) << 13
+    let e1 = (v[0] - v[4]) << 13
+    let a0 = e0 + e3
+    let a3 = e0 - e3
+    let a1 = e1 + e2
+    let a2 = e1 - e2
+    let both = (v[7] + v[3] + v[5] + v[1]) * C_1_175
+    let p = 0 - (v[7] + v[1]) * C_0_899
+    let q = 0 - (v[5] + v[3]) * C_2_562
+    let r = both - (v[7] + v[3]) * C_1_961
+    let s = both - (v[5] + v[1]) * C_0_390
+    let b0 = v[7] * C_0_298 + p + r
+    let b1 = v[5] * C_2_053 + q + s
+    let b2 = v[3] * C_3_072 + q + r
+    let b3 = v[1] * C_1_501 + p + s
+    [a0 + b3, a1 + b2, a2 + b1, a3 + b0, a3 - b0, a2 - b1, a1 - b2, a0 - b3]
+}
+
+/// Writes the 8 by 8 samples of a block (row by row, scaled) at `at`. `last` is the place of its last coefficient that is not
+/// zero, in the order in which they are stored.
+@overflow(wrap)
+priv fn whole_block(block: [i32; 64], last: u64, mut out: Vec<u8>, at: u64, stride: u64) {
+    if at + 7 * stride + 8 > out.len() {
+        return
+    }
+    if last == 0 {
+        let v = clamp_sample(((block[0] + 4) >> 3) + 128)
+        for y in 0u64..8 {
+            for x in 0u64..8 {
+                out[at + y * stride + x] = v
+            }
+        }
+        return
+    }
+    let middle: [i32; 64] = [0i32; 64]
+    for x in 0u64..8 {
+        let v = eight([block[x], block[8 + x], block[16 + x], block[24 + x], block[32 + x], block[40 + x], block[48 + x], block[56 + x]])
+        for y in 0u64..8 {
+            middle[8 * y + x] = (v[y] + 1024) >> 11
+        }
+    }
+    for y in 0u64..8 {
+        let m = 8 * y
+        let v = eight([middle[m], middle[m + 1], middle[m + 2], middle[m + 3], middle[m + 4], middle[m + 5], middle[m + 6], middle[m + 7]])
+        for x in 0u64..8 {
+            out[at + y * stride + x] = clamp_sample(((v[x] + 131072) >> 18) + 128)
+        }
+    }
+}
+
+/// A later pass of a progressive file over the coefficients `first` to `end` of one block (T.81 G.1.2.3): one more bit for those
+/// that are not zero, and those that become one in this bit. `skip` counts the blocks, with this one, that have only the former.
+@overflow(wrap)
+priv fn refine_pass(mut r: BitReader, d: [u8], codes: Codes, first: u64, end: u64, low: u32, mut skip: u64, mut store: Vec<i16>, at: u64) {
+    let one = 1i32 << low.to_i32()
+    if first == 0 {
+        if one_bit(mut r, d) {
+            store[at] = (store[at].to_i32() | one).to_i16()
+        }
+        return
+    }
+    let i = first
+    while skip == 0 && i <= end {
+        let s = r.symbol(d, codes)
+        let zeros = (s >> 4).to_u64()
+        let fresh: i32 = 0
+        if s & 15 != 0 {
+            fresh = if one_bit(mut r, d) { one } else { 0 - one }
+        } else if zeros != 15 {
+            skip = 1
+            for _ in 0..zeros {
+                skip = 2 * skip + (if one_bit(mut r, d) { 1 } else { 0 })
+            }
+            break
+        }
+        // to the place of the new one, over `zeros` that stay zero
+        while i <= end {
+            if store[at + i] != 0 {
+                finer(mut r, d, one, mut store, at + i)
+            } else if zeros == 0 {
+                break
+            } else {
+                zeros -= 1
+            }
+            i += 1
+        }
+        if fresh != 0 && i <= end {
+            store[at + i] = fresh.to_i16()
+        }
+        i += 1
+    }
+    if skip > 0 {
+        while i <= end {
+            if store[at + i] != 0 {
+                finer(mut r, d, one, mut store, at + i)
+            }
+            i += 1
+        }
+        skip -= 1
+    }
+}
+
+@inline
+priv fn one_bit(mut r: BitReader, d: [u8]) -> bool {
+    if r.count < 1 {
+        r.fill(d)
+    }
+    r.count -= 1
+    (r.bits >> r.count) & 1 != 0
+}
+
+@inline
+@overflow(wrap)
+priv fn finer(mut r: BitReader, d: [u8], one: i32, mut store: Vec<i16>, at: u64) {
+    if one_bit(mut r, d) {
+        let v = store[at].to_i32()
+        store[at] = clamp_coefficient(if v > 0 { v + one } else { v - one }).to_i16()
+    }
+}

@@ -1,0 +1,482 @@
+// Running a command over its inputs, one after another or several at a time, writing the results in
+// input order.
+namespace pdfblood
+
+pub const WRITE_OK: u8 = 0
+pub const WRITE_CLOSED: u8 = 1
+pub const WRITE_FAILED: u8 = 2
+
+/// The result of a whole run, from the results of its files.
+@derive(Copy)
+pub struct Summary {
+    files: u64 = 0
+    failed: u64 = 0
+    partial: u64 = 0
+    produced: u64 = 0
+    first_failure: u8 = 0
+    /// pdfblood itself failed on one of them.
+    fault: bool = false
+}
+
+pub fn Summary.add(mut s: Summary, r: FileResult) {
+    s.files += 1
+    if r.status != 0 {
+        if r.produced {
+            s.partial += 1
+        } else {
+            s.failed += 1
+        }
+        if s.first_failure == 0 {
+            s.first_failure = r.status
+        }
+    }
+    if r.produced {
+        s.produced += 1
+    }
+}
+
+/// One file: its own status. Several: 6 when something is missing but something was produced, the
+/// first failure's status when nothing was. A fault of our own is not to be taken for one of a file.
+pub fn Summary.status(s: Summary) -> u8 {
+    if s.fault {
+        exit_status(.Internal)
+    } else if s.failed == 0 && s.partial == 0 {
+        0
+    } else if s.files == 1 {
+        s.first_failure
+    } else if s.produced > 0 {
+        6
+    } else {
+        s.first_failure
+    }
+}
+
+/// Reads a whole file, up to `most` bytes; true if there is more. `size` is what it is said to have.
+priv fn read_all(fd: std.os.Fd, size: u64, most: u64, mut data: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size > most {
+        return true
+    }
+    // room for it all at once, and for the read that finds the end
+    data.reserve(size + 65536)
+    loop (i: u64 = 0) {
+        let n = std.sys.Fs.read_some(fd, mut data)?
+        if n == 0 {
+            break false
+        }
+        if data.len() > most {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn file_too_large() -> PdfError {
+    PdfError.new(.LimitExceeded, "the file is larger than 1 GiB")
+}
+
+/// The bytes of one input, or why they cannot be had.
+pub fn read_input(input: Input, named: bool, mut data: std.bytes.Bytes) -> Option<PdfError> needs { std.sys.Fs, std.sys.Stdio } {
+    if input.problem.len() > 0 {
+        return .Some(PdfError.new(.IoError, input.problem))
+    }
+    let outcome: Option<PdfError> = .None
+    try {
+        if input.stdin {
+            loop (i: u64 = 0) {
+                let n = std.sys.Stdio.read_in(mut data)?
+                if n == 0 {
+                    break
+                }
+                if data.len() > MAX_FILE {
+                    outcome = .Some(file_too_large())
+                    break
+                }
+                continue(i + 1)
+            }
+        } else {
+            // a listed name may have become a pipe since: opening it must not wait for a writer
+            let fd = std.sys.Fs.open_os(reachable(input.path), if input.listed { std.sys.OpenHow.ReadNonBlock } else { std.sys.OpenHow.Read })?
+            let found = try std.sys.Fs.stat_fd(fd)
+            let regular = found is .Ok(s) && s.kind is .File
+            if input.listed && !regular {
+                std.sys.Fs.close(move fd)?
+                return .Some(PdfError.new(.IoError, "not a regular file"))
+            }
+            // CON, NUL and the like, which Windows has in every folder and with every ending: reading one can wait for ever
+            if std.os.target() is .Windows && !regular {
+                std.sys.Fs.close(move fd)?
+                return .Some(PdfError.new(.IoError, "this is the name of a device, not of a file"))
+            }
+            let size: u64 = 0
+            if regular && found is .Ok(s) {
+                size = s.len
+            }
+            let read = try read_all(fd, size, MAX_FILE, mut data)
+            std.sys.Fs.close(move fd)?
+            match read {
+                .Ok(big) => if big {
+                    outcome = .Some(file_too_large())
+                }
+                .Err(e) => fail e
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => outcome = .Some(unreadable(input, kind, named))
+    }
+    outcome
+}
+
+/// Reads one input and runs the command over it. `size` gets its size, which for standard input is not known before.
+priv fn run_input(input: Input, o: Options, password: Option<Vec<u8>>, job: Job, size: std.sync.Atomic<u64>, emit: (move Chunk) -> bool) -> FileResult needs { std.sys.Fs, std.sys.Stdio } {
+    let data = std.bytes.Bytes.new()
+    if read_input(input, job.named, mut data) is .Some(e) {
+        return refuse(job, o, PdfError.new(e.code, e.message), emit)
+    }
+    size.store(data.len(), .SeqCst)
+    if o.command == COMMAND_IMAGES {
+        return run_images(std.bytes.Bytes.into_vec(move data), input, o, password, job, job.stem, emit)
+    }
+    run_document(std.bytes.Bytes.into_vec(move data), o, password, job, emit)
+}
+
+pub fn write_chunk(chunk: Chunk) -> u8 needs { std.sys.Stdio } {
+    let state = write_bytes(chunk.out.view_of())
+    write_messages(chunk)
+    state
+}
+
+/// Writes to standard output.
+pub fn write_bytes(out: [u8]) -> u8 needs { std.sys.Stdio } {
+    if out.len() == 0 {
+        return WRITE_OK
+    }
+    let written = try std.sys.Stdio.write_out_no_sigpipe(out)
+    match written {
+        .Ok(_) => WRITE_OK
+        .Err(e) => if e.kind is .BrokenPipe { WRITE_CLOSED } else { WRITE_FAILED }
+    }
+}
+
+/// Writes what a chunk has for standard error.
+pub fn write_messages(chunk: Chunk) needs { std.sys.Stdio } {
+    write_errors(chunk.err.view_of())
+}
+
+/// Writes to standard error.
+pub fn write_errors(bytes: [u8]) needs { std.sys.Stdio } {
+    if bytes.len() > 0 {
+        let written = try std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)
+        if written is .Err(_) {
+            // nowhere left to report it; the exit status still tells what happened
+        }
+    }
+}
+
+priv fn job_of(inputs: Inputs, i: u64) -> Job {
+    Job { name: inputs.list[i].name.clone(), named: inputs.named, first: i == 0, temporary: inputs.temporary.clone(), stem: if inputs.named && i < inputs.stems.len() { "${inputs.stems[i]}-" } else { "" } }
+}
+
+priv fn copy_password(password: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match password {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+}
+
+/// Inputs `from` to `end`, one after another, on this thread. `written` chunks of the first are written already, and `bytes`
+/// of the one after them.
+pub fn run_in_turn(inputs: Inputs, from: u64, end: u64, written: u64, bytes: u64, o: Options, password: Option<Vec<u8>>, keeper: Keeper, mut summary: Summary, mut state: u8) needs { std.sys.Fs, std.sys.Stdio, Processes, std.tasks.Tasks } {
+    for i in from..end {
+        if state != WRITE_OK {
+            break
+        }
+        keeper.size.store(input_size(inputs.list[i]), .SeqCst)
+        let made: u64 = 0
+        let result = run_input(inputs.list[i], o, copy_password(password), job_of(inputs, i), keeper.size) { move chunk =>
+            made += 1
+            if i != from || made > written {
+                state = keeper.write(chunk, if i == from && made == written + 1 { bytes } else { 0 })
+            }
+            state == WRITE_OK
+        }
+        summary.add(result)
+        keeper.finish(result)
+    }
+}
+
+/// Files worked on at once, whatever `--jobs` says: each has a share of the memory (`Limits.share`).
+pub const MAX_WORKERS: u64 = 16
+/// Bytes of the files being read by all workers together, and of the output that waits for its turn.
+const FILE_BYTES: u64 = 268_435_456
+const OUTPUT_BYTES: u64 = 67_108_864
+/// Output of the file being written now that may wait for the reader.
+const FRONT_BYTES: u64 = 16_777_216
+
+/// What the workers share, so that all of them together stay within one limit. The file whose turn it is to be
+/// written never waits for memory, so there is always one that goes on; the others wait for room or for their turn.
+priv struct Gate {
+    /// The file being written.
+    front: std.sync.Atomic<u64>
+    stopped: std.sync.Atomic<bool>
+    files: std.sync.Atomic<u64>
+    output: std.sync.Atomic<u64>
+}
+
+/// Adds `n` to `held` if that keeps it within `most`.
+priv fn take(held: std.sync.Atomic<u64>, n: u64, most: u64) -> bool {
+    loop (now: u64 = held.load(.SeqCst)) {
+        if now + n > most {
+            break false
+        }
+        let swapped = held.compare_exchange(now, now + n, .SeqCst, .SeqCst)
+        if swapped.1 {
+            break true
+        }
+        continue(swapped.0)
+    }
+}
+
+/// Waits until `ready` says so or the run is over; false if it is over.
+priv fn Gate.wait(g: Gate, ready: () -> bool) -> bool needs { std.tasks.Tasks } {
+    loop (k: u64 = 0) {
+        if g.stopped.load(.SeqCst) {
+            break false
+        }
+        if ready() {
+            break true
+        }
+        let slept = try std.tasks.sleep(std.time.millis(1))
+        if slept is .Err(_) {
+            break false
+        }
+        continue(k + 1)
+    }
+}
+
+priv fn Gate.is_front(g: Gate, i: u64) -> bool {
+    g.front.load(.SeqCst) == i
+}
+
+pub fn size_of(chunk: Chunk) -> u64 {
+    chunk.out.len() + chunk.err.len()
+}
+
+/// The size of an input as far as it is known: none for standard input and what is not a regular file.
+priv fn known_size(input: Input) -> Option<u64> needs { std.sys.Fs } {
+    if input.stdin || input.problem.len() > 0 {
+        return if input.stdin { .None } else { .Some(0) }
+    }
+    let found = try std.sys.Fs.stat_follow_os(reachable(input.path))
+    match found {
+        .Ok(s) => if s.kind is .File { .Some(s.len) } else { .None }
+        .Err(_) => .Some(0)
+    }
+}
+
+/// The size of an input, 0 where that is not known.
+pub fn input_size(input: Input) -> u64 needs { std.sys.Fs } {
+    known_size(input) ?? 0
+}
+
+/// Reads and runs input `i` with a share of the memory. If that is not enough the writer gets the bytes of the file,
+/// to run it with the full limits when its turn comes: one file at a time, and always on the same thread, which keeps
+/// for reuse the memory it has once had.
+priv fn work_on(inputs: Inputs, i: u64, o: Options, password: Option<Vec<u8>>, workers: u64, gate: Gate, chan: std.sync.Channel<Chunk>, held: std.sync.Atomic<u64>) -> FileResult needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let input = inputs.list[i]
+    let lost = FileResult { status: 3, produced: false }
+    let size = known_size(input)
+    let bytes: u64 = 0
+    let go = match size {
+        .Some(n) => {
+            bytes = n
+            let taken = false
+            let go = gate.wait() {
+                taken = take(gate.files, n, FILE_BYTES)
+                taken || gate.is_front(i)
+            }
+            if go && !taken {
+                gate.files.fetch_add(n, .SeqCst)
+            }
+            go
+        }
+        .None => gate.wait() { gate.is_front(i) }
+    }
+    if !go {
+        return lost
+    }
+    let data = std.bytes.Bytes.new()
+    let trouble = read_input(input, inputs.named, mut data)
+    // it may have grown since it was asked for its size
+    if data.len() > bytes {
+        gate.files.fetch_add(data.len() - bytes, .SeqCst)
+        bytes = data.len()
+    }
+    let result = lost
+    if trouble is .Some(e) {
+        result = refuse(job_of(inputs, i), o, PdfError.new(e.code, e.message)) { move chunk => gate.deliver(i, chan, held, move chunk) }
+    } else {
+        let job = job_of(inputs, i)
+        job.sharing = workers
+        let doc = Document.empty()
+        result = run_opened(mut doc, std.bytes.Bytes.into_vec(move data), o, copy_password(password), job) { move chunk => gate.deliver(i, chan, held, move chunk) }
+        if result.again {
+            // the bytes stay counted until the writer is done with them
+            let _ = chan.send(Chunk { file: .Some(std.mem.replace(mut doc.data, [])), ..Chunk.new() })
+            return result
+        }
+    }
+    gate.files.fetch_sub(bytes, .SeqCst)
+    result
+}
+
+/// Hands a chunk to the writer, once there is room for it. False once nobody reads.
+priv fn Gate.deliver(g: Gate, i: u64, chan: std.sync.Channel<Chunk>, held: std.sync.Atomic<u64>, move chunk: Chunk) -> bool needs { std.tasks.Tasks } {
+    let size = size_of(chunk)
+    let taken = false
+    let go = g.wait() {
+        if g.is_front(i) {
+            let waiting = held.load(.SeqCst)
+            waiting == 0 || waiting + size <= FRONT_BYTES
+        } else {
+            taken = take(g.output, size, OUTPUT_BYTES)
+            taken
+        }
+    }
+    if !go {
+        return false
+    }
+    if !taken {
+        g.output.fetch_add(size, .SeqCst)
+    }
+    held.fetch_add(size, .SeqCst)
+    chan.send(move chunk).is_ok()
+}
+
+priv fn work(inputs: Inputs, o: Options, password: Option<Vec<u8>>, chans: [std.sync.Channel<Chunk>], held: [std.sync.Atomic<u64>], workers: u64, gate: Gate, tickets: std.sync.Channel<u64>, next: std.sync.Atomic<u64>, results: [std.sync.Atomic<u64>]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    loop (k: u64 = 0) {
+        // a ticket bounds how far ahead of the writer a file may be started
+        let ticket = try tickets.recv()
+        if ticket is .Err(_) {
+            break
+        }
+        let i = next.fetch_add(1, .SeqCst)
+        // there is one of these for each input up to the last of this turn
+        if i >= results.len() {
+            break
+        }
+        let result = work_on(inputs, i, o, password, workers, gate, chans[i], held[i])
+        results[i].store(result.status.to_u64() * 2 + if result.produced { 1 } else { 0 }, .SeqCst)
+        chans[i].close()
+        continue(k + 1)
+    }
+}
+
+/// Runs a file with the full limits and writes what follows the `written` chunks its first run gave.
+priv fn run_again(inputs: Inputs, i: u64, move whole: Vec<u8>, o: Options, password: Option<Vec<u8>>, written: u64, keeper: Keeper, mut state: u8) -> FileResult needs { std.sys.Stdio, Processes, std.tasks.Tasks } {
+    keeper.size.store(whole.len(), .SeqCst)
+    let made: u64 = 0
+    run_document(move whole, o, copy_password(password), job_of(inputs, i)) { move chunk =>
+        made += 1
+        if made > written {
+            state = keeper.write(chunk, 0)
+        }
+        state == WRITE_OK
+    }
+}
+
+/// The inputs from `from` on, up to `jobs` at a time. Standard input is read by itself: it cannot be read again, so it would
+/// have to pay for a fault in any file beside it.
+pub fn run_all(inputs: Inputs, from: u64, o: Options, password: Option<Vec<u8>>, jobs: u64, keeper: Keeper, mut summary: Summary, mut state: u8) needs { std.sys.Fs, std.sys.Stdio, Processes, std.tasks.Tasks } {
+    let n = inputs.list.len()
+    let at = from
+    while at < n && state == WRITE_OK {
+        let end = at
+        while end < n && !inputs.list[end].stdin {
+            end += 1
+        }
+        if jobs > 1 && end > at + 1 {
+            run_together(inputs, at, end, o, password, std.num.min(jobs, end - at), keeper, mut summary, mut state)
+        } else {
+            end = std.num.max(end, at + 1)
+            run_in_turn(inputs, at, end, 0, 0, o, password, keeper, mut summary, mut state)
+        }
+        at = end
+    }
+}
+
+/// Inputs `from` to `n`, several at a time; this thread writes them in order.
+priv fn run_together(inputs: Inputs, from: u64, n: u64, o: Options, password: Option<Vec<u8>>, jobs: u64, keeper: Keeper, mut summary: Summary, mut state: u8) needs { std.sys.Fs, std.sys.Stdio, Processes, std.tasks.Tasks } {
+    let workers = if jobs > MAX_WORKERS { MAX_WORKERS } else { jobs }
+    let chans: Vec<std.sync.Channel<Chunk>> = Vec.new_linear()
+    let results: Vec<std.sync.Atomic<u64>> = Vec.new_linear()
+    let held: Vec<std.sync.Atomic<u64>> = Vec.new_linear()
+    for _ in 0..n {
+        // the gate bounds what they hold
+        chans.push_linear(std.sync.Channel.new(0))
+        results.push_linear(std.sync.Atomic<u64>.new(0))
+        held.push_linear(std.sync.Atomic<u64>.new(0))
+    }
+    let tickets: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    for _ in 0..2 * workers {
+        let _ = tickets.send(0)
+    }
+    let next = std.sync.Atomic<u64>.new(from)
+    let gate = Gate { front: std.sync.Atomic<u64>.new(from), stopped: std.sync.Atomic<bool>.new(false), files: std.sync.Atomic<u64>.new(0), output: std.sync.Atomic<u64>.new(0) }
+    keeper.together(true)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers {
+            tasks.push_linear(fork { work(inputs, o, password, chans.view_of(), held.view_of(), workers, gate, tickets, next, results.view_of()) })
+        }
+        for i in from..n {
+            if state != WRITE_OK {
+                break
+            }
+            gate.front.store(i, .SeqCst)
+            let written: u64 = 0
+            let again: Option<FileResult> = .None
+            loop (k: u64 = 0) {
+                let got = try chans[i].recv()
+                match move got {
+                    .Ok(chunk) => {
+                        if std.mem.replace(mut chunk.file, Option.None) is .Some(whole) {
+                            let bytes = whole.len()
+                            again = .Some(run_again(inputs, i, move whole, o, password, written, keeper, mut state))
+                            gate.files.fetch_sub(bytes, .SeqCst)
+                        } else {
+                            let size = size_of(chunk)
+                            state = keeper.write(chunk, 0)
+                            written += 1
+                            held[i].fetch_sub(size, .SeqCst)
+                            gate.output.fetch_sub(size, .SeqCst)
+                        }
+                    }
+                    .Err(_) => break
+                }
+                if state != WRITE_OK {
+                    break
+                }
+                continue(k + 1)
+            }
+            if state == WRITE_OK {
+                let r = results[i].load(.SeqCst)
+                let result = again ?? FileResult { status: (r / 2).to_u8(), produced: r % 2 == 1 }
+                summary.add(result)
+                keeper.finish(result)
+                let _ = tickets.send(0)
+            }
+        }
+        // wake whoever still waits: nothing more will be read
+        gate.stopped.store(true, .SeqCst)
+        tickets.close()
+        for i in 0..n {
+            chans[i].close()
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    keeper.together(false)
+    chans.drain_with { move c => c.close_drain { move _chunk => () } }
+    results.drain_with { move r => let _ = std.sync.Atomic.into_inner(move r) }
+    held.drain_with { move h => let _ = std.sync.Atomic.into_inner(move h) }
+    tickets.close_drain { move _t => () }
+}

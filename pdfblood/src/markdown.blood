@@ -1,0 +1,1364 @@
+// A page as Markdown: headings, paragraphs, lists, code and tables in reading order.
+//
+// `layout.blood` finds the order and `blocks.blood` the paragraphs and headings; here the pieces are
+// collected from the page's words and the blocks are written out. Tables are those of `tables.blood`;
+// their words leave the flow. No word of the page is left out, except those that cannot be seen.
+namespace pdfblood
+
+/// The size of the page's text.
+priv fn body_size(pieces: Vec<Fragment>) -> f64 {
+    let sizes: Vec<(f64, u64)> = []
+    for p in pieces {
+        let size = std.f64.round(p.size * 2.0) * 0.5
+        count_size(mut sizes, size, p.len)
+    }
+    main_size(sizes)
+}
+
+/// Escapes what Markdown would read as structure at the start of a line.
+priv fn push_line_start(mut out: std.bytes.Bytes, t: [u8]) {
+    if t.len() > 0 && (t[0] == '#' || t[0] == '>' || t[0] == '|') {
+        out.push_byte('\\')
+    }
+}
+
+priv struct Writer {
+    out: std.bytes.Bytes
+    wrote: bool = false
+}
+
+priv fn Writer.separate(mut w: Writer, tight: bool) {
+    if w.wrote {
+        w.out.push_str(if tight { "\n" } else { "\n\n" })
+    }
+    w.wrote = true
+}
+
+priv fn table_cell(mut out: std.bytes.Bytes, t: [u8]) {
+    for c in t {
+        if c == '|' {
+            out.push_byte('\\')
+            out.push_byte('|')
+        } else if c == '\n' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// A table worth showing as one: two rows and two columns with text.
+priv fn real_table(t: Table) -> bool {
+    let columns: u64 = 0
+    for c in 0..t.cols {
+        for r in 0..t.rows {
+            let cell = t.cells[r * t.cols + c]
+            if cell.present && cell.len > 0 {
+                columns += 1
+                break
+            }
+        }
+    }
+    let rows: u64 = 0
+    let longest: u64 = 0
+    let filled: u64 = 0
+    for r in 0..t.rows {
+        let any = false
+        for c in 0..t.cols {
+            let cell = t.cells[r * t.cols + c]
+            if cell.present && cell.len > 0 {
+                any = true
+                filled += 1
+                if cell.len > longest {
+                    longest = cell.len
+                }
+            }
+        }
+        if any {
+            rows += 1
+        }
+    }
+    // a frame around paragraphs is layout, not a table
+    columns >= 2 && rows >= 2 && !(longest > 600 && filled < 8) && filled * 5 >= t.rows * t.cols
+}
+
+/// The bytes that say something: no blanks, and no dots that lead the eye to the next column, which a
+/// table does not repeat.
+priv fn inked(t: [u8]) -> u64 {
+    let n: u64 = 0
+    let dots: u64 = 0
+    for c in t {
+        if c == '.' {
+            dots += 1
+        } else if c != ' ' && c != '\n' {
+            n += 1 + (if dots < 3 { dots } else { 0 })
+            dots = 0
+        }
+    }
+    // a word that is all dots is part of such a line
+    if n == 0 { 0 } else { n + (if dots < 3 { dots } else { 0 }) }
+}
+
+/// Columns that are empty in every row are left out.
+priv fn write_table(found: Tables, index: u64, mut w: Writer) {
+    w.separate(false)
+    let rows = found.tables[index].rows
+    let cols = found.tables[index].cols
+    let used: Vec<u64> = []
+    for c in 0..cols {
+        for r in 0..rows {
+            let cell = found.tables[index].cells[r * cols + c]
+            if cell.present && cell.len > 0 {
+                used.push(c)
+                break
+            }
+        }
+    }
+    let written: u64 = 0
+    for r in 0..rows {
+        let any = false
+        for c in used {
+            let cell = found.tables[index].cells[r * cols + c]
+            if cell.present && cell.len > 0 {
+                any = true
+            }
+        }
+        if !any {
+            continue
+        }
+        if written > 0 {
+            w.out.push_byte('\n')
+        }
+        w.out.push_byte('|')
+        for u in 0..used.len() {
+            let cell = found.tables[index].cells[r * cols + used[u]]
+            w.out.push_byte(' ')
+            if cell.present {
+                let text: Vec<u8> = []
+                push_all(mut text, found.text.view_of()[cell.at..cell.at + cell.len])
+                table_cell(mut w.out, text.view_of())
+            }
+            w.out.push_str(" |")
+        }
+        if written == 0 {
+            w.out.push_str("\n|")
+            for _ in used {
+                w.out.push_str(" --- |")
+            }
+        }
+        written += 1
+    }
+}
+
+// ---- Right to left ----
+
+/// Appends a word, which is in reading order already; says whether it is written right to left.
+priv fn push_logical(word: [u8], mut out: Vec<u8>) -> bool {
+    let turned = false
+    for i in 0..word.len() {
+        let c = word[i]
+        out.push(c)
+        if !turned && c >= 0xd6 && (word.len() - i >= 2) && (i == 0 || c >= 0xc0) {
+            turned = is_rtl_text(word[i..std.num.min(word.len(), i + (if c < 0xe0 { 2u64 } else { 3u64 }))])
+        }
+    }
+    turned
+}
+
+/// Whether all characters of the font are equally wide, as those of a typewriter face are. A few
+/// characters can be so by chance.
+priv fn has_one_width(f: Font) -> bool {
+    let n: u64 = 0
+    let width: f64 = 0.0
+    for w in f.widths {
+        if w > 0.0 {
+            if n > 0 && std.f64.abs(w - width) > 0.002 {
+                return false
+            }
+            width = w
+            n += 1
+        }
+    }
+    n >= 12
+}
+
+/// The text italics of TeX.
+priv fn names_italic(name: str) -> bool {
+    name.contains("CMTI") || name.contains("SFTI") || name.contains("-Ital") || name.contains("CMSL")
+}
+
+/// Bold faces that do not say so in the font's flags or by the word: Computer Modern, the free
+/// clones of Times and Helvetica, and the usual names of weights.
+priv fn names_bold(name: str) -> bool {
+    let marks: [str; 12] = ["CMBX", "CMSSBX", "SFBX", "SFSX", "-Medi", "-Demi", "-Semibold", "-SemiBold", "-Sb", "LMBX", "-Bd", "MSBM-Bold"]
+    for m in marks {
+        if name.contains(m) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bold_faces(fonts: FontStore) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for f in fonts.fonts {
+        out.push(f.bold || names_bold(f.name))
+    }
+    out
+}
+
+priv fn starts_letter(pool: [u8], c: Char) -> bool {
+    let b = if c.len > 0 { pool[c.at.to_u64()] } else { 0 }
+    is_letter(b) || b >= 0xc3 && b < 0xe0
+}
+
+/// A key to the name of a font, without the tag of six letters that marks a part of one.
+priv fn face_key(name: str) -> u64 {
+    let from: u64 = if name.len() > 7 && name.byte(6) == '+' { 7 } else { 0 }
+    let h: u64 = 1469598103934665603
+    for i in from..name.len() {
+        h = (h ^ name.byte(i).to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+/// Marks what is set in another font than most of the page's text: a title can be in a bold face whose name and flags do
+/// not say so.
+priv fn mark_foreign(mut sheet: Sheet) {
+    let faces: Vec<(u64, u64)> = []
+    for p in sheet.pieces {
+        let known = for i in 0..faces.len() {
+            if faces[i].0 == p.face {
+                faces[i] = (p.face, faces[i].1 + p.len)
+                break true
+            }
+        } else {
+            false
+        }
+        if !known && faces.len() < 64 {
+            faces.push((p.face, p.len))
+        }
+    }
+    let main: (u64, u64) = (0, 0)
+    for f in faces {
+        if f.1 > main.1 {
+            main = f
+        }
+    }
+    for i in 0..sheet.pieces.len() {
+        sheet.pieces[i].foreign = sheet.pieces[i].face != main.0
+    }
+}
+
+/// The words of the page as pieces, leaving out those inside the kept tables.
+priv fn collect_pieces(page: PageContent, words: WordList, fonts: FontStore, found: Tables, kept: Vec<u64>, missing: Vec<bool>, mut sheet: Sheet, mut turned: Vec<u8>) {
+    let bold_fonts = bold_faces(fonts)
+    let mono_fonts: Vec<bool> = []
+    let italic_fonts: Vec<bool> = []
+    let faces: Vec<u64> = []
+    for f in fonts.fonts {
+        italic_fonts.push(f.italic || names_italic(f.name))
+        mono_fonts.push(f.monospace || has_one_width(f))
+        faces.push(face_key(f.name))
+    }
+    // where glyphs are drawn a second time to look bold
+    let aside: Vec<u64> = []
+    let skip: Vec<bool> = Vec.filled(page.chars.len(), false)
+    let seen: u64 = 0
+    for c in page.chars {
+        if !is_blank(page.text.view_of()[c.at.to_u64()..c.at.to_u64() + c.len.to_u64()]) {
+            seen += 1
+        }
+    }
+    if words.members.len() < seen {
+        // the words leave out what is drawn twice
+        mark_doubles(page.chars.view_of(), page.text.view_of(), mut skip)
+    }
+    let doubled: Map<u64, bool> = []
+    for i in 0..skip.len() {
+        if skip[i] {
+            doubled.insert(double_key(page.chars[i].x0, page.chars[i].top), true)
+        }
+    }
+    for number in 0..words.words.len() {
+        let w = words.words[number]
+        let cx = (w.x0 + w.x1) * 0.5
+        let cy = (w.top + w.bottom) * 0.5
+        let inside = !missing[number] && for k in kept {
+            let box = found.tables[k].box
+            if cx >= box.x0 && cx < box.x1 && cy >= box.y0 && cy < box.y1 {
+                break true
+            }
+        } else {
+            false
+        }
+        // what the crop box hides is said on standard error
+        let cropped = page.visible is .Some(v) && (w.x1 < v.x0 || w.x0 > v.x1 || w.bottom < v.y0 || w.top > v.y1)
+        if inside || cropped {
+            continue
+        }
+        let at = sheet.text.len()
+        let rtl = push_logical(words.text.view_of()[w.at..w.at + w.len], mut sheet.text)
+        let over = w.count > 0 && page.chars[words.members[w.first].to_u64()].shade & CHAR_OVER != 0
+        // up or down the page, a stamp across or over it, or nowhere
+        if w.direction == 1 || w.direction == 3 || w.direction == 4 || over || !is_placed(Box4 { x0: w.x0, y0: w.top, x1: w.x1, y1: w.bottom }) {
+            // text that runs another way than the page's is set apart
+            aside.push(number)
+            continue
+        }
+        let size: f64 = 0.0
+        let bold: u64 = 0
+        let mono: u64 = 0
+        let italic: u64 = 0
+        let note: u64 = 0
+        let tinted: u64 = 0
+        let face: u64 = 0
+        let base: f64 = 0.0
+        for m in w.first..w.first + w.count {
+            let c = page.chars[words.members[m].to_u64()]
+            if c.size >= size {
+                base = c.base
+            }
+            size = std.f64.max(size, c.size)
+            note += if c.shade & CHAR_NOTE != 0 { 1 } else { 0 }
+            // the last letter: the first can be an initial
+            face = c.font.to_u64()
+            if c.shade & CHAR_TINTED != 0 {
+                tinted += 1
+            }
+            let f = c.font.to_u64()
+            if f < bold_fonts.len() {
+                if bold_fonts[f] || c.shade & CHAR_STROKED != 0 || doubled.contains(double_key(c.x0, c.top)) || doubled.len() > 0 && near_double(doubled, c) {
+                    bold += 1
+                }
+                if italic_fonts[f] {
+                    italic += 1
+                }
+                if mono_fonts[f] {
+                    mono += 1
+                }
+            }
+        }
+        let (top, bottom) = (w.top, w.bottom)
+        if w.count >= 2 && w.direction == 0 {
+            // a large initial that was taken as part of its word: the word is as large as the rest
+            let cap = page.chars[words.members[w.first].to_u64()]
+            let rest: f64 = 0.0
+            for m in w.first + 1..w.first + w.count {
+                let c = page.chars[words.members[m].to_u64()]
+                if c.size > rest {
+                    rest = c.size
+                    base = c.base
+                }
+            }
+            let second = page.chars[words.members[w.first + 1].to_u64()]
+            // a letter before letters, not a sign with a small number
+            let spelled = starts_letter(page.text.view_of(), cap) && starts_letter(page.text.view_of(), second)
+            if spelled && rest > 0.0 && cap.size >= 1.8 * rest {
+                size = rest
+                top = base - 0.78 * size
+                bottom = base + 0.22 * size
+                // capitals are about 0.72 of the size high and stand on the baseline
+                sheet.pieces.push(Fragment { x0: cap.x0, x1: cap.x1, top: cap.base - 0.72 * cap.size, bottom: cap.base, size: cap.size, bold: false, mono: false, at, len: 0, rtl: false })
+            } else {
+                base = if cap.size >= rest { cap.base } else { base }
+            }
+        }
+        if size < 1.0 && w.count > 0 {
+            // the same fonts: a letter is about half as wide as its size
+            size = std.f64.max(2.0 * (w.x1 - w.x0) / w.count.to_f64(), 1.0)
+            top = std.f64.min(top, bottom - 0.7 * size)
+        }
+        if w.direction == 0 && size >= 1.0 && base > top - 2.0 * size && base < bottom + 2.0 * size {
+            // symbol fonts state boxes that say little about where their glyphs stand; the baseline does
+            top = base - 0.78 * size
+            bottom = base + 0.22 * size
+        }
+        sheet.pieces.push(Fragment { x0: w.x0, x1: w.x1, top, bottom, size, bold: bold * 2 > w.count, mono: mono * 2 > w.count, italic: italic * 2 > w.count, tinted: tinted * 2 > w.count, note: note * 2 > w.count, face: if face < faces.len() { faces[face] } else { 0 }, at, len: sheet.text.len() - at, rtl })
+    }
+    // in the order it was drawn: a stamp across the page has a letter on each line
+    aside.sort_by { a, b => order_of_values(words.members[words.words[a].first].to_f64(), words.members[words.words[b].first].to_f64()) }
+    let last: Option<Char> = .None
+    for number in aside {
+        let w = words.words[number]
+        if last is .Some(p) {
+            let c = page.chars[words.members[w.first].to_u64()]
+            let across = (c.x0 + c.x1 - p.x0 - p.x1) * 0.5
+            let down = (c.top + c.bottom - p.top - p.bottom) * 0.5
+            let reach = 1.2 * std.f64.max(c.bottom - c.top, c.x1 - c.x0)
+            if w.direction != 4 || across * across + down * down > reach * reach {
+                turned.push(' ')
+            }
+        }
+        for i in w.at..w.at + w.len {
+            turned.push(words.text[i])
+        }
+        last = .Some(page.chars[words.members[w.first + w.count - 1].to_u64()])
+    }
+}
+
+priv fn holds_bytes(hay: [u8], needle: [u8]) -> bool {
+    let n = needle.len()
+    let i: u64 = 0
+    while i + n <= hay.len() {
+        if hay[i] == needle[0] && std.bytes.eq(hay[i..i + n], needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The rows in which a column of a table is running text that goes on from cell to cell: three or
+/// more, each a line long, most of them starting in the middle of a sentence.
+priv fn flowing_rows(found: Tables, k: u64, c: u64) -> Option<(u64, u64)> {
+    let rows = found.tables[k].rows
+    let cols = found.tables[k].cols
+    let from: u64 = 0
+    let going: u64 = 0
+    let r: u64 = 0
+    while r <= rows {
+        let line = false
+        if r < rows {
+            let cell = found.tables[k].cells[r * cols + c]
+            if cell.present && cell.len >= 25 {
+                let text = found.text.view_of()[cell.at..cell.at + cell.len]
+                // one line, of words
+                line = std.bytes.find_byte(text, 0, text.len(), '\n') == text.len() && count_digits(text) * 4 < text.len()
+                if line && r > from && text[0] >= 'a' && text[0] <= 'z' {
+                    going += 1
+                }
+            }
+        }
+        if !line {
+            if r >= from + 3 && going * 2 >= r - from - 1 {
+                return .Some((from, r))
+            }
+            from = r + 1
+            going = 0
+        }
+        r += 1
+    }
+    .None
+}
+
+/// Whether the last cell of a column is a line of text that goes on right under the table.
+priv fn runs_on_below(found: Tables, k: u64, c: u64, words: WordList) -> bool {
+    let rows = found.tables[k].rows
+    let cell = found.tables[k].cells[(rows - 1) * found.tables[k].cols + c]
+    if !cell.present || cell.len < 25 {
+        return false
+    }
+    let text = found.text.view_of()[cell.at..cell.at + cell.len]
+    let last = text[text.len() - 1]
+    if !(is_letter(last) || last == ',' || last == '-') || count_digits(text) * 4 > text.len() {
+        return false
+    }
+    let bottom = found.tables[k].box.y1
+    let left = found.tables[k].lefts[c]
+    let right = if c + 1 < found.tables[k].cols { found.tables[k].lefts[c + 1] } else { found.tables[k].box.x1 }
+    // the word that starts the line under the column
+    let below: Option<Word> = .None
+    for w in words.words {
+        let height = w.bottom - w.top
+        if w.x0 < left - 0.5 * height || w.x0 > right || (w.top + w.bottom) * 0.5 < bottom || w.top > bottom + 0.8 * height {
+            continue
+        }
+        let nearer = match below {
+            .Some(b) => w.x0 < b.x0
+            .None => true
+        }
+        if nearer {
+            below = .Some(w.clone())
+        }
+    }
+    if below is .Some(w) {
+        let start = words.text[w.at]
+        return w.len > 0 && start >= 'a' && start <= 'z' && w.x0 < left + 1.5 * (w.bottom - w.top)
+    }
+    false
+}
+
+/// Looks again for the tables that took text of the columns beside or above them for cells, in the
+/// part of the page that is left without it.
+priv fn part_from_prose(page: PageContent, o: Options, words: WordList, mut found: Tables, mut dropped: Vec<bool>) {
+    let first = found.tables.len()
+    let areas: Vec<Box4> = []
+    for k in 0..first {
+        let cols = found.tables[k].cols
+        let box = found.tables[k].box
+        let flows: Vec<(u64, u64, u64)> = []
+        for c in 0..cols {
+            if flowing_rows(found, k, c) is .Some(run) {
+                flows.push((c, run.0, run.1))
+            } else if runs_on_below(found, k, c, words) {
+                flows.push((c, 0, found.tables[k].rows))
+            }
+        }
+        if flows.len() == 0 || areas.len() >= 8 {
+            continue
+        }
+        dropped[k] = true
+        if flows.len() == 1 && flows[0].0 == 0 && cols > 2 {
+            areas.push(Box4 { x0: found.tables[k].lefts[1], y0: box.y0, x1: box.x1, y1: box.y1 })
+        } else if flows.len() == 1 && flows[0].0 + 1 == cols && cols > 2 {
+            areas.push(Box4 { x0: box.x0, y0: box.y0, x1: found.tables[k].lefts[cols - 1], y1: box.y1 })
+        } else if flows.len() >= 2 {
+            if flows[0].1 >= 2 {
+                areas.push(Box4 { x0: box.x0, y0: box.y0, x1: box.x1, y1: found.tables[k].tops[flows[0].1] })
+            }
+            if flows[0].2 + 2 <= found.tables[k].rows {
+                areas.push(Box4 { x0: box.x0, y0: found.tables[k].tops[flows[0].2], x1: box.x1, y1: box.y1 })
+            }
+        }
+    }
+    for area in areas {
+        let part = page.clone()
+        crop_page(mut part, area)
+        let again = try find_tables(part, .None, o.tables, area, o.rules)
+        if again is .Ok(more) {
+            let base = found.text.len()
+            for b in more.text {
+                found.text.push(b)
+            }
+            for table in more.tables {
+                let moved = table.clone()
+                for i in 0..moved.cells.len() {
+                    moved.cells[i].at += base
+                }
+                found.tables.push(move moved)
+                dropped.push(false)
+            }
+        }
+    }
+}
+
+/// Two columns, the first of nothing but numbers of sections or marks of items: titles or a list.
+priv fn is_numbered_list(found: Tables, k: u64) -> bool {
+    let cols = found.tables[k].cols
+    for r in 0..found.tables[k].rows {
+        // the cells with text: the mark and the title
+        let filled: Vec<CellText> = []
+        for c in 0..cols {
+            let cell = found.tables[k].cells[r * cols + c]
+            if cell.present && cell.len > 0 {
+                filled.push(cell)
+            }
+        }
+        if filled.len() == 0 {
+            continue
+        }
+        if filled.len() != 2 {
+            return false
+        }
+        let mark = filled[0]
+        let text: Vec<u8> = found.text.view_of()[mark.at..mark.at + mark.len].to_vec()
+        text.push(' ')
+        text.push('A')
+        if section_depth(text.view_of()) == 0 && !(list_marker(text.view_of()) is .Some(_)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a table is a numbered list, or columns of running text side by side: long cells in two of its columns, and no
+/// rules between its rows. Sixty letters are a line and a half of a column.
+priv fn is_layout_grid(found: Tables, k: u64, edges: Vec<Edge>) -> bool {
+    let long: u64 = 0
+    for c in 0..found.tables[k].cols {
+        let ink: u64 = 0
+        let filled: u64 = 0
+        for r in 0..found.tables[k].rows {
+            let cell = found.tables[k].cells[r * found.tables[k].cols + c]
+            if cell.present && cell.len > 0 {
+                ink += cell.len
+                filled += 1
+            }
+        }
+        if filled >= 2 && ink >= 60 * filled {
+            long += 1
+        }
+    }
+    if long < 2 && !is_numbered_list(found, k) {
+        return false
+    }
+    let box = found.tables[k].box
+    let ruled: u64 = 0
+    // edges come from the top; those of cells side by side are one rule
+    let last = box.y0
+    for e in edges {
+        if e.pos > last + 4.0 && e.pos < box.y1 - 4.0 && e.start < box.x1 && e.end > box.x0 {
+            ruled += 1
+            last = e.pos
+        }
+    }
+    // a ruled table has a rule between any two rows
+    ruled * 2 + 1 < found.tables[k].rows
+}
+
+/// How much of a word is left without the dots that lead from it to the next column.
+priv fn without_leader(word: [u8]) -> u64 {
+    let bare = word.len()
+    while bare > 0 && word[bare - 1] == '.' {
+        bare -= 1
+    }
+    if word.len() - bare >= 3 { bare } else { word.len() }
+}
+
+/// Whether the edges of the columns run through words: the lines of a drawing over text are no table. `cells` is what its
+/// cells hold, without blanks.
+priv fn cuts_words(table: Table, words: WordList, cells: [u8]) -> bool {
+    let all: u64 = 0
+    let crossed: u64 = 0
+    let cut: u64 = 0
+    for w in words.words {
+        let cx = (w.x0 + w.x1) * 0.5
+        let cy = (w.top + w.bottom) * 0.5
+        if w.len < 3 || cx < table.box.x0 || cx >= table.box.x1 || cy < table.box.y0 || cy >= table.box.y1 {
+            continue
+        }
+        // dots that lead to the next column reach over its edge, and no cell holds them
+        if without_leader(words.text.view_of()[w.at..w.at + w.len]) < w.len {
+            continue
+        }
+        all += 1
+        let crosses = for x in table.lefts {
+            if x > w.x0 + 1.0 && x < w.x1 - 1.0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if crosses {
+            crossed += 1
+            // in a cell across several columns it is whole
+            if crossed <= 400 && !holds_bytes(cells, words.text.view_of()[w.at..w.at + w.len]) {
+                cut += 1
+            }
+        }
+    }
+    // a sixth of the words: a table can hold one or two that stick out of a cell
+    cut >= 3 && cut * 6 > all
+}
+
+/// Looks for the words inside table `k` in its cells and marks those that no cell holds, such as
+/// the ones beyond the last vertical rule: they are written as text. A table without a third of its
+/// words is not one to show.
+priv fn holds_words(found: Tables, k: u64, words: WordList, mut missing: Vec<bool>) -> bool {
+    let table = found.tables[k]
+    // the cells' text without blanks, one after the other
+    let cells: Vec<u8> = []
+    let counts: Map<Vec<u8>, u64> = []
+    for cell in table.cells {
+        if !cell.present {
+            continue
+        }
+        let word: Vec<u8> = []
+        for i in cell.at..cell.at + cell.len + 1 {
+            let c = if i < cell.at + cell.len { found.text[i] } else { ' ' }
+            if c != ' ' && c != '\n' {
+                word.push(c)
+                cells.push(c)
+            } else if word.len() > 0 {
+                let n = counts.get(word) ?? 0
+                counts.insert(word.clone(), n + 1)
+                word.clear()
+            }
+        }
+        cells.push(' ')
+    }
+    let box = table.box
+    // cells and words can divide the text in other places; as much ink in the cells is all of it
+    let ink: u64 = 0
+    for w in words.words {
+        let cx = (w.x0 + w.x1) * 0.5
+        let cy = (w.top + w.bottom) * 0.5
+        if cx >= box.x0 && cx < box.x1 && cy >= box.y0 && cy < box.y1 {
+            ink += inked(words.text.view_of()[w.at..w.at + w.len])
+        }
+    }
+    if cuts_words(table, words, cells.view_of()) {
+        return false
+    }
+    if inked(cells.view_of()) >= ink {
+        return true
+    }
+    let all: u64 = 0
+    let lost: Vec<u64> = []
+    let letters: u64 = 0
+    let searched: u64 = 0
+    for i in 0..words.words.len() {
+        let w = words.words[i]
+        let cx = (w.x0 + w.x1) * 0.5
+        let cy = (w.top + w.bottom) * 0.5
+        if cx < box.x0 || cx >= box.x1 || cy < box.y0 || cy >= box.y1 || w.len == 0 {
+            continue
+        }
+        let said = inked(words.text.view_of()[w.at..w.at + w.len])
+        if said == 0 {
+            continue
+        }
+        all += said
+        let word: Vec<u8> = []
+        for i in w.at..w.at + w.len {
+            if words.text[i] != ' ' {
+                word.push(words.text[i])
+            }
+        }
+        let bare = without_leader(word.view_of())
+        if bare < word.len() {
+            word.truncate(bare)
+        }
+        let n = counts.get(word) ?? 0
+        if n > 0 {
+            counts.insert(move word, n - 1)
+            continue
+        }
+        // a cell can join or split words in its own way
+        searched += cells.len()
+        if searched < 50_000_000 && word.len() > 2 && holds_bytes(cells.view_of(), word.view_of()) {
+            continue
+        }
+        lost.push(i)
+        letters += said
+    }
+    if letters * 3 > all {
+        return false
+    }
+    for i in lost {
+        missing[i] = true
+    }
+    true
+}
+
+/// A place on the page, to two points.
+priv fn double_key(x: f64, y: f64) -> u64 {
+    cell(2.0 * x) * 1_000_003 + cell(2.0 * y)
+}
+
+/// The two glyphs of a double lie up to a point apart, perhaps on either side of a boundary.
+priv fn near_double(doubled: Map<u64, bool>, c: Char) -> bool {
+    for dx in [-1.0f64, 1.0] {
+        for dy in [-1.0f64, 1.0] {
+            if doubled.contains(double_key(c.x0 + dx, c.top + dy)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The characters of the text that runs down as pieces. The page lies on its side already, so its
+/// columns are lines.
+priv fn collect_down(page: PageContent, fonts: FontStore, beside: Vec<bool>, mut sheet: Sheet) {
+    let bold_fonts = bold_faces(fonts)
+    let skip: Vec<bool> = Vec.filled(page.chars.len(), false)
+    mark_doubles(page.chars.view_of(), page.text.view_of(), mut skip)
+    for i in 0..page.chars.len() {
+        let c = page.chars[i]
+        let t: [u8] = page.text.view_of()[c.at.to_u64()..c.at.to_u64() + c.len.to_u64()]
+        if skip[i] || is_blank_text(t) || t.len() == 0 {
+            continue
+        }
+        if !is_placed(Box4 { x0: c.x0, y0: c.top, x1: c.x1, y1: c.bottom }) {
+            // nowhere on the page: kept at its corner
+            c.x0 = 0.0
+            c.x1 = 0.0
+            c.top = 0.0
+            c.bottom = 0.0
+        }
+        // what the crop box hides is said on standard error
+        if page.visible is .Some(v) && (c.x1 < v.x0 || c.x0 > v.x1 || c.bottom < v.y0 || c.top > v.y1) {
+            continue
+        }
+        let at = sheet.text.len()
+        for b in t {
+            sheet.text.push(b)
+        }
+        let f = c.font.to_u64()
+        let bold = f < bold_fonts.len() && bold_fonts[f] || c.shade & CHAR_STROKED != 0
+        let n = sheet.pieces.len()
+        if n > 0 && sheet.pieces[n - 1].at + sheet.pieces[n - 1].len == at {
+            let p = sheet.pieces[n - 1]
+            // the letters of a word of another script, or figures side by side
+            let word = !is_cjk_lead(t) && !is_cjk_lead(sheet.text.view_of()[p.at..at]) && std.f64.abs(c.x0 - p.x1) < 0.25 * p.size && std.f64.abs(c.top - p.top) < 0.5 * p.size
+            if beside[i] || word {
+                p.x0 = std.f64.min(p.x0, c.x0)
+                p.x1 = std.f64.max(p.x1, c.x1)
+                p.top = std.f64.min(p.top, c.top)
+                p.bottom = std.f64.max(p.bottom, c.bottom)
+                p.len += t.len()
+                sheet.pieces[n - 1] = p
+                continue
+            }
+        }
+        sheet.pieces.push(Fragment { x0: c.x0, x1: c.x1, top: c.top, bottom: c.bottom, size: c.bottom - c.top, bold, mono: false, tinted: c.shade & CHAR_TINTED != 0, at, len: t.len(), rtl: false })
+    }
+}
+
+/// The text of a page that runs one way: its tables and the pieces of its running text.
+pub struct PageLayer {
+    /// The drawing of the page, turned so that the text reads across.
+    page: PageContent
+    found: Tables
+    sheet: Sheet
+    members: Vec<u32>
+    /// Text that runs up or down the page.
+    turned: Vec<u8> = []
+}
+
+/// Takes the text that runs down the page out of `page`, unless it stands in a table: there it is a
+/// narrow heading. What looks like a table and holds mostly such text is none.
+priv fn take_down(mut page: PageContent, found: Tables, mut dropped: Vec<bool>, mut beside: Vec<bool>) -> Option<PageContent> {
+    let runs = find_down(page)
+    if runs.len() == 0 {
+        return .None
+    }
+    for k in 0..found.tables.len() {
+        let b = found.tables[k].box
+        let all: u64 = 0
+        let down: Vec<u64> = []
+        for i in 0..page.chars.len() {
+            let c = page.chars[i]
+            let cx = (c.x0 + c.x1) * 0.5
+            let cy = (c.top + c.bottom) * 0.5
+            if cx >= b.x0 && cx < b.x1 && cy >= b.y0 && cy < b.y1 {
+                all += 1
+                if runs[i] != RUNS_ACROSS {
+                    down.push(i)
+                }
+            }
+        }
+        if down.len() * 3 > all {
+            dropped[k] = true
+        } else if real_table(found.tables[k]) {
+            for i in down {
+                runs[i] = RUNS_ACROSS
+            }
+        }
+    }
+    let any = false
+    for r in runs {
+        if r != RUNS_ACROSS {
+            any = true
+            beside.push(r == RUNS_BESIDE)
+        }
+    }
+    if any { .Some(split_page(mut page, runs)) } else { .None }
+}
+
+/// The layers of a page: the one with most of its text first. A page has two when a part of its text
+/// runs across and a part down.
+priv fn take_apart(mut page: PageContent, fonts: FontStore, o: Options, box: Box4) -> Vec<PageLayer> fails { PdfError } {
+    // the search for tables and the text need the same words, unless they were given settings of their own
+    let words: Option<WordList> = if same_settings(o.words, o.tables.text) { .Some(extract_words(page.chars.view_of(), page.text.view_of(), o.words, o.rules)) } else { .None }
+    let found = find_tables(page, words, o.tables, box, o.rules)?
+    let dropped: Vec<bool> = Vec.filled(found.tables.len(), false)
+    let beside: Vec<bool> = []
+    let down = take_down(mut page, found, mut dropped, mut beside)
+    if down is .Some(_) {
+        words = .None
+    }
+    let out: Vec<PageLayer> = []
+    if down is .Some(d) {
+        let side = PageLayer { page: d, found: Tables {}, sheet: Sheet { vertical: true, plain: page.unordered }, members: [] }
+        side.sheet.height = side.page.geometry.height
+        collect_down(side.page, fonts, beside, mut side.sheet)
+        finish_layer(mut side, [])
+        let more = side.page.chars.len() > page.chars.len()
+        // the drawing is needed again, the characters are not
+        side.page.chars = []
+        side.page.text = []
+        if more {
+            out.push(move side)
+            if page.chars.len() > 0 {
+                out.push(across_layer(mut page, words, fonts, o, mut found, mut dropped))
+            }
+        } else {
+            out.push(across_layer(mut page, words, fonts, o, mut found, mut dropped))
+            out.push(move side)
+        }
+    } else {
+        out.push(across_layer(mut page, words, fonts, o, mut found, mut dropped))
+    }
+    out
+}
+
+priv fn across_layer(mut page: PageContent, known: Option<WordList>, fonts: FontStore, o: Options, mut found: Tables, mut dropped: Vec<bool>) -> PageLayer {
+    let kept: Vec<u64> = []
+    let words = if known is .Some(list) { list } else { extract_words(page.chars.view_of(), page.text.view_of(), o.words, o.rules) }
+    part_from_prose(page, o, words, mut found, mut dropped)
+    for i in 0..found.tables.len() {
+        if !dropped[i] && real_table(found.tables[i]) {
+            kept.push(i)
+        }
+    }
+    let sheet = Sheet { plain: page.unordered }
+    sheet.height = page.geometry.height
+    let turned: Vec<u8> = []
+    let missing: Vec<bool> = Vec.filled(words.words.len(), false)
+    let edges: Vec<Edge> = []
+    long_edges(page, sheet.body_size, 3.5 * sheet.body_size, mut edges)
+    let whole: Vec<u64> = []
+    for k in kept {
+        // a table inside a cell of another one is written with that cell
+        let b = found.tables[k].box
+        let nested = for other in kept {
+            let a = found.tables[other].box
+            let larger = (a.x1 - a.x0) * (a.y1 - a.y0) > (b.x1 - b.x0) * (b.y1 - b.y0)
+            if other != k && larger && (b.x0 + b.x1) * 0.5 > a.x0 && (b.x0 + b.x1) * 0.5 < a.x1 && (b.y0 + b.y1) * 0.5 > a.y0 && (b.y0 + b.y1) * 0.5 < a.y1 {
+                break true
+            }
+        } else {
+            false
+        }
+        if nested || is_layout_grid(found, k, edges) {
+            continue
+        }
+        if holds_words(found, k, words, mut missing) {
+            whole.push(k)
+        }
+    }
+    collect_pieces(page, words, fonts, found, whole, missing, mut sheet, mut turned)
+    let layer = PageLayer { page: PageContent { geometry: page.geometry, visible: page.visible }, found: Tables {}, sheet: move sheet, members: [], turned: move turned }
+    // what went wrong with the page stays with it
+    std.mem.swap(mut layer.page.shapes, mut page.shapes)
+    std.mem.swap(mut layer.page.points, mut page.points)
+    std.mem.swap(mut layer.page.images, mut page.images)
+    std.mem.swap(mut layer.found, mut found)
+    finish_layer(mut layer, whole)
+    layer
+}
+
+/// Leaves out a word that lies on the same word a little further on, as the shadow of a title does: the page shows it once.
+priv fn drop_shadows(mut sheet: Sheet) {
+    if sheet.vertical {
+        return
+    }
+    for i in 1..std.num.max(sheet.pieces.len(), 1) {
+        let p = sheet.pieces[i]
+        if p.stands != STANDS_WORD || p.len < 2 {
+            continue
+        }
+        // a line drawn twice has its words side by side in the list
+        for k in (if i > 16 { i - 16 } else { 0 })..i {
+            let q = sheet.pieces[k]
+            let same = q.len == p.len && q.stands == STANDS_WORD && std.f64.abs(q.size - p.size) < 0.1
+            // no line stands so close to another, nor a word to its repetition
+            if same && std.f64.abs(q.x0 - p.x0) < 0.2 * p.size && std.f64.abs(q.top - p.top) < 0.2 * p.size && std.bytes.eq(sheet.text.view_of()[q.at..q.at + q.len], sheet.text.view_of()[p.at..p.at + p.len]) {
+                sheet.pieces[i].len = 0
+                break
+            }
+        }
+    }
+}
+
+/// What is left to do once the pieces are there: `kept` are the tables among them.
+priv fn finish_layer(mut layer: PageLayer, kept: Vec<u64>) {
+    layer.sheet.body_size = body_size(layer.sheet.pieces)
+    drop_shadows(mut layer.sheet)
+    mark_foreign(mut layer.sheet)
+    take_backdrops(mut layer.sheet, mut layer.turned)
+    join_initials(mut layer.sheet)
+    mark_tall(mut layer.sheet)
+    let rtl: u64 = 0
+    for p in layer.sheet.pieces {
+        if p.rtl {
+            rtl += 1
+        }
+    }
+    layer.sheet.rtl = rtl * 2 > layer.sheet.pieces.len()
+    for k in kept {
+        let b = layer.found.tables[k].box
+        layer.sheet.pieces.push(Fragment { x0: b.x0, x1: b.x1, top: b.y0, bottom: b.y1, size: layer.sheet.body_size, bold: false, mono: false, at: k, len: 0, rtl: false, stands: STANDS_TABLE })
+    }
+    for i in 0..layer.sheet.pieces.len() {
+        // an initial that went to its word is empty
+        if layer.sheet.pieces[i].len > 0 || layer.sheet.pieces[i].stands != STANDS_WORD {
+            layer.members.push(i.to_u32())
+        }
+    }
+}
+
+/// The size the page's text is measured against: the document's, when the page uses it.
+priv fn settle_body(mut sheet: Sheet, profile: Profile) {
+    if profile.body == 0.0 {
+        return
+    }
+    let all: u64 = 0
+    let same: u64 = 0
+    for p in sheet.pieces {
+        all += p.len
+        if std.f64.abs(p.size - profile.body) <= 0.5 {
+            same += p.len
+        }
+    }
+    // a page with a fifth of its text in the document's size is an ordinary page of it
+    if same * 5 >= all {
+        sheet.body_size = profile.body
+    }
+}
+
+/// The rows of a page in the order to write them.
+pub struct Arranged {
+    header: Reading = Reading {}
+    reading: Reading = Reading {}
+    footer: Reading = Reading {}
+    /// The same of the text that runs the other way, and that text in blocks, for each of which the
+    /// first layer has a stand-in.
+    side_header: Reading = Reading {}
+    side_footer: Reading = Reading {}
+    islands: Vec<Reading> = []
+}
+
+priv fn settle_layer(mut layer: PageLayer, profile: Profile) {
+    settle_body(mut layer.sheet, profile)
+    collect_rules(layer.page, mut layer.sheet)
+    collect_walls(layer.page, layer.sheet.body_size, mut layer.sheet.walls)
+}
+
+priv fn frame_layer(mut layer: PageLayer, members: Vec<u32>) -> Vec<u32> {
+    collect_frames(layer.page, mut layer.sheet, members)
+}
+
+priv fn arrange(mut layers: Vec<PageLayer>, profile: Profile, index: u64) -> Arranged {
+    let out = Arranged {}
+    for k in 0..layers.len() {
+        settle_layer(mut layers[k], profile)
+    }
+    if layers.len() > 1 {
+        let rest = take_margins(layers[1].sheet, layers[1].members, layers[1].page.geometry.height, profile, index, mut out.side_header, mut out.side_footer)
+        let width = layers[0].page.geometry.width
+        let height = layers[0].page.geometry.height
+        let em = layers[0].sheet.body_size
+        let areas: Vec<Box4> = []
+        for m in layers[0].members {
+            let p = layers[0].sheet.pieces[m.to_u64()]
+            areas.push(other_side(Box4 { x0: p.x0, y0: p.top, x1: p.x1, y1: p.bottom }, layers[0].sheet.vertical, width, height))
+        }
+        for group in groups_of(layers[1].sheet, rest, areas) {
+            let (x0, x1) = (layers[1].sheet.pieces[group[0].to_u64()].x0, layers[1].sheet.pieces[group[0].to_u64()].x1)
+            let (top, bottom) = extent(layers[1].sheet, group)
+            for m in group {
+                x0 = std.f64.min(x0, layers[1].sheet.pieces[m.to_u64()].x0)
+                x1 = std.f64.max(x1, layers[1].sheet.pieces[m.to_u64()].x1)
+            }
+            let b = other_side(Box4 { x0, y0: top, x1, y1: bottom }, layers[1].sheet.vertical, layers[1].page.geometry.width, layers[1].page.geometry.height)
+            layers[0].members.push(layers[0].sheet.pieces.len().to_u32())
+            layers[0].sheet.pieces.push(Fragment { x0: b.x0, x1: b.x1, top: b.y0, bottom: b.y1, size: em, bold: false, mono: false, at: out.islands.len(), len: 0, rtl: false, stands: STANDS_ISLAND })
+            let reading = Reading {}
+            read_in_order(layers[1].sheet, group.view_of(), 0, mut reading)
+            out.islands.push(move reading)
+        }
+    }
+    let rest = take_margins(layers[0].sheet, layers[0].members, layers[0].page.geometry.height, profile, index, mut out.header, mut out.footer)
+    let free = frame_layer(mut layers[0], rest)
+    read_in_order(layers[0].sheet, free.view_of(), 0, mut out.reading)
+    move_notes(layers[0].sheet, mut out.reading)
+    out
+}
+
+/// A box of one layer as it lies in the other. `width` and `height` are those of the first.
+priv fn other_side(b: Box4, vertical: bool, width: f64, height: f64) -> Box4 {
+    if vertical {
+        Box4 { x0: height - b.y1, y0: b.x0, x1: height - b.y0, y1: b.x1 }
+    } else {
+        Box4 { x0: b.y0, y0: width - b.x1, x1: b.y1, y1: width - b.x0 }
+    }
+}
+
+/// How many pages of a document are looked at before it is written. Enough to tell what repeats
+/// from what does not; a long document is not read twice.
+const SAMPLE: u64 = 24
+
+/// The bytes that the sampled pages may hold until they are written. Twenty-four pages of 1,500 words take 4 MB; maps
+/// and hostile files take hundreds, and several files can be read at once.
+const SAMPLE_BYTES: u64 = 16_777_216
+
+/// About what a page holds until it is written: its words, its drawing and its tables.
+priv fn held_by(draft: PageDraft) -> u64 {
+    let sum: u64 = 0
+    for l in draft.layers {
+        sum += 128 * l.sheet.pieces.len() + l.sheet.text.len() + 72 * l.page.shapes.len() + 16 * l.page.points.len() + 128 * l.page.images.len() + l.found.text.len()
+        for t in l.found.tables {
+            sum += 24 * t.cells.len()
+        }
+    }
+    sum
+}
+
+/// What the document has in common, from pages spread evenly over it.
+pub fn survey_document(mut doc: Document, mut store: FontStore, pages: Vec<PageRef>, o: Options) -> Profile {
+    let profile = Profile {}
+    let n = pages.len()
+    if n == 0 {
+        return profile
+    }
+    // looking does not use up what the file may still have interpreted, and says nothing twice
+    let work = doc.work_left
+    let warnings = doc.warnings.clone()
+    let count = std.num.min(n, SAMPLE)
+    let room = SAMPLE_BYTES
+    for k in 0..count {
+        let index = k * n / count
+        let said = doc.warnings.len()
+        let page = read_page(mut doc, mut store, pages[index])
+        weigh_page(mut doc, mut page)
+        take_unseen(mut page)
+        if page.failed is .Some(_) || page.chars.len() > 60_000 {
+            continue
+        }
+        // a page about which there is something to say is read again when its turn comes
+        let clean = !page.damaged && !page.limit && !page.unknown_cmap && page.missing_font.len() == 0 && page_notes(page).len() == 0 && hidden_in(page.text.view_of()) == 0 && doc.warnings.len() == said
+        let box = page.geometry.box
+        let begun = try begin_draft(mut page, store, o, box, index)
+        if begun is .Ok(draft) {
+            draft.whole = clean && o.crop is .None
+            profile.pages += 1
+            for l in 0..draft.layers.len() {
+                profile.survey(draft.layers[l].sheet, draft.layers[l].members, draft.layers[l].page.geometry.height, index)
+            }
+            let size = held_by(draft)
+            // a page too large to keep has told what it has in common with the others, and is read again when its
+            // turn comes
+            if size <= room {
+                room -= size
+                profile.drafts.push(move draft)
+            }
+        }
+    }
+    profile.settle()
+    let drafts = std.mem.take(mut profile.drafts)
+    for k in 0..drafts.len() {
+        finish_draft(mut drafts[k], profile)
+    }
+    // what a style is used for, how many of its blocks look like titles, and which are
+    for pass in 0u64..3 {
+        for d in drafts {
+            note_draft(mut profile, pass, d.layers[0].sheet, d.arranged.reading, d.blocks)
+            for i in 0..d.islands.len() {
+                note_draft(mut profile, pass, d.layers[1].sheet, d.arranged.islands[i], d.islands[i])
+            }
+        }
+    }
+    profile.settle_ranks()
+    profile.drafts = move drafts
+    doc.work_left = work
+    doc.warnings = move warnings
+    profile
+}
+
+priv fn note_draft(mut profile: Profile, pass: u64, sheet: Sheet, reading: Reading, blocks: Blocks) {
+    if pass == 0 {
+        profile.note_styles(sheet, reading, blocks)
+    } else if pass == 1 {
+        profile.weigh_styles(sheet, reading, blocks)
+    } else {
+        profile.note_titles(sheet, reading, blocks)
+    }
+}
+
+/// A page read and arranged, all but its headings, which take the whole sample to tell.
+pub struct PageDraft {
+    index: u64
+    layers: Vec<PageLayer>
+    arranged: Arranged = Arranged {}
+    blocks: Blocks = Blocks {}
+    /// The blocks of the text that runs the other way, for each of its parts.
+    islands: Vec<Blocks> = []
+    /// Nothing is left to do with the page but to write it.
+    whole: bool = false
+    /// Characters that nobody can see, which were taken out before.
+    unseen: u64 = 0
+}
+
+priv fn begin_draft(mut page: PageContent, fonts: FontStore, o: Options, box: Box4, index: u64) -> PageDraft fails { PdfError } {
+    let turn = main_turn(page)
+    let area = box
+    if turn != 0 {
+        turn_page(mut page, turn)
+        area = Box4 { x0: 0.0, y0: 0.0, x1: page.geometry.width, y1: page.geometry.height }
+    }
+    let unseen = count_shown(page.left_out.view_of())
+    PageDraft { index, layers: take_apart(mut page, fonts, o, area)?, unseen }
+}
+
+priv fn finish_draft(mut d: PageDraft, profile: Profile) {
+    d.arranged = arrange(mut d.layers, profile, d.index)
+    d.blocks = blocks_of(d.layers[0].sheet, d.arranged.reading, profile)
+    for reading in d.arranged.islands {
+        d.islands.push(blocks_of(d.layers[1].sheet, reading, profile))
+    }
+}
+
+/// Whether the item before or after this one starts with an asterisk too.
+priv fn starred(blocks: Blocks, i: u64) -> bool {
+    for k in [i.wrapping_sub(1), i + 1] {
+        if k < blocks.list.len() && blocks.list[k].kind == BLOCK_ITEM && blocks.text[blocks.list[k].at] == '*' {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes the blocks of layer `layer` as read in `reading`, those of the other one in their places.
+priv fn write_blocks(d: PageDraft, layer: u64, reading: Reading, blocks: Blocks, mut w: Writer) {
+    let widths: Vec<u64> = []
+    let before: u8 = 0
+    for i in 0..blocks.list.len() {
+        let b = blocks.list[i]
+        let text = blocks.text.view_of()[b.at..b.at + b.len]
+        if b.kind == BLOCK_TABLE {
+            write_table(d.layers[layer].found, b.index, mut w)
+        } else if b.kind == BLOCK_ISLAND {
+            write_blocks(d, 1, d.arranged.islands[b.index], d.islands[b.index], mut w)
+        } else if b.kind == BLOCK_HEADING {
+            w.separate(false)
+            for _ in 0..b.level {
+                w.out.push_byte('#')
+            }
+            w.out.push_byte(' ')
+            w.out.push_bytes(text)
+        } else if b.kind == BLOCK_CODE {
+            w.separate(false)
+            write_code(d.layers[layer].sheet, reading, b, mut w)
+        } else if b.kind == BLOCK_ITEM && text[0] == '*' && !starred(blocks, i) {
+            // one asterisk alone marks a note, not a list
+            w.separate(false)
+            w.out.push_byte('\\')
+            w.out.push_bytes(text)
+        } else if b.kind == BLOCK_ITEM {
+            // references in brackets are entries of their own, not Markdown items
+            let bracket = text[0] == '['
+            w.separate(before == BLOCK_ITEM && !bracket)
+            while widths.len() > b.depth {
+                widths.truncate(widths.len() - 1)
+            }
+            for n in widths {
+                for _ in 0..n {
+                    w.out.push_byte(' ')
+                }
+            }
+            let mark = text[0..b.mark]
+            let plain = b.numbered && is_digit(text[0])
+            if bracket {
+                w.out.push_bytes(mark)
+            } else if plain {
+                w.out.push_bytes(mark)
+            } else if b.numbered {
+                w.out.push_str("- ")
+                w.out.push_bytes(mark)
+            } else {
+                w.out.push_byte('-')
+            }
+            widths.push(if plain { b.mark + 1 } else { 2 })
+            let from = b.mark
+            while from < text.len() && text[from] == ' ' {
+                from += 1
+            }
+            if from < text.len() {
+                w.out.push_byte(' ')
+                w.out.push_bytes(text[from..text.len()])
+            }
+        } else {
+            w.separate(false)
+            push_line_start(mut w.out, text)
+            w.out.push_bytes(text)
+        }
+        before = b.kind
+    }
+}
+
+priv fn write_code(sheet: Sheet, reading: Reading, b: TextBlock, mut w: Writer) {
+    let left = reading.rows[b.first].x0
+    for i in b.first..b.first + b.count {
+        left = std.f64.min(left, reading.rows[i].x0)
+    }
+    w.out.push_str("```\n")
+    let line: Vec<u8> = []
+    for i in b.first..b.first + b.count {
+        line.clear()
+        code_text(sheet, reading.order.view_of(), reading.rows[i], left, mut line)
+        w.out.push_bytes(line.view_of())
+        w.out.push_byte('\n')
+    }
+    w.out.push_str("```")
+}
+
+priv fn write_margin(sheet: Sheet, margin: Reading, mut w: Writer) {
+    let line: Vec<u8> = []
+    for row in margin.rows {
+        line.clear()
+        row_text(sheet, margin.order.view_of(), row, mut line)
+        if line.len() > 0 {
+            w.separate(false)
+            push_line_start(mut w.out, line.view_of())
+            w.out.push_bytes(line.view_of())
+        }
+    }
+}
+
+pub fn markdown_value(mut page: PageContent, fonts: FontStore, o: Options, box: Box4, profile: Profile, index: u64, format: u8, mut out: std.bytes.Bytes) fails { PdfError } {
+    let hidden = hidden_in(page.text.view_of())
+    let draft = begin_draft(mut page, fonts, o, box, index)?
+    finish_draft(mut draft, profile)
+    page.changes = write_draft(mut draft, profile, format, mut out)
+    // words leave out some of these characters before they come here
+    page.changes.hidden = std.num.max(page.changes.hidden, hidden)
+}
+
+/// Writes the page if the sample has all of it, and lets it go. Returns what was written in another way.
+pub fn write_sampled(mut profile: Profile, index: u64, format: u8, mut out: std.bytes.Bytes) -> Option<Changes> {
+    for k in 0..profile.drafts.len() {
+        if profile.drafts[k].index == index && profile.drafts[k].whole {
+            let draft = PageDraft { index, layers: [] }
+            std.mem.swap(mut draft, mut profile.drafts[k])
+            return .Some(write_draft(mut draft, profile, format, mut out))
+        }
+    }
+    .None
+}
+
+/// How many characters a text has, blanks not counted.
+priv fn count_shown(t: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in t {
+        n += if b > ' ' && b & 0xc0 != 0x80 { 1 } else { 0 }
+    }
+    n
+}
+
+/// The one way out for a page: whatever is in it goes through `neutral`.
+priv fn write_draft(mut d: PageDraft, profile: Profile, format: u8, mut out: std.bytes.Bytes) -> Changes {
+    mark_headings(d.layers[0].sheet, d.arranged.reading, mut d.blocks, profile)
+    for i in 0..d.islands.len() {
+        mark_headings(d.layers[1].sheet, d.arranged.islands[i], mut d.islands[i], profile)
+    }
+    let w = Writer { out: std.bytes.Bytes.new() }
+    write_margin(d.layers[0].sheet, d.arranged.header, mut w)
+    if d.layers.len() > 1 {
+        write_margin(d.layers[1].sheet, d.arranged.side_header, mut w)
+    }
+    write_blocks(d, 0, d.arranged.reading, d.blocks, mut w)
+    write_margin(d.layers[0].sheet, d.arranged.footer, mut w)
+    if d.layers.len() > 1 {
+        write_margin(d.layers[1].sheet, d.arranged.side_footer, mut w)
+    }
+    for layer in d.layers {
+        if layer.turned.len() > 0 {
+            w.separate(false)
+            w.out.push_bytes(layer.turned.view_of())
+        }
+    }
+    let changes = Changes {}
+    changes.unseen = d.unseen
+    let safe = neutral(w.out.view_of(), mut changes)
+    if format == FORMAT_JSON || format == FORMAT_JSONL {
+        json_string(mut out, safe.view_of())
+    } else {
+        out.push_bytes(safe.view_of())
+        out.push_byte('\n')
+    }
+    changes
+}

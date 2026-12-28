@@ -1,0 +1,128 @@
+// Writing JSON (RFC 8259) and CSV (RFC 4180).
+namespace pdfblood
+
+/// A quoted, escaped JSON string.
+pub fn json_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c >= 32 && c != '"' && c != '\\' {
+            continue
+        }
+        out.push_bytes(s[from..i])
+        from = i + 1
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else {
+            out.push_str("\\u00")
+            let digits: str = "0123456789abcdef"
+            out.push_byte(digits.byte((c >> 4).to_u64()))
+            out.push_byte(digits.byte((c & 15).to_u64()))
+        }
+    }
+    out.push_bytes(s[from..s.len()])
+    out.push_byte('"')
+}
+
+pub fn json_text(mut out: std.bytes.Bytes, s: str) {
+    let bytes: Vec<u8> = []
+    for i in 0..s.len() {
+        bytes.push(s.byte(i))
+    }
+    json_string(mut out, bytes.view_of())
+}
+
+/// `"output":` with the name of a file as it is. A name that is not UTF-8 is given as it is shown, and in `output_hex` byte
+/// by byte.
+pub fn json_path(mut out: std.bytes.Bytes, path: std.path.OsPath) {
+    let raw: [u8] = path.view_of()
+    out.push_str("\"output\":")
+    let text = std.text.from_utf8_lossy(raw)
+    if std.bytes.eq(std.bytes.of_str(text).view_of(), raw) {
+        json_text(mut out, text)
+        return
+    }
+    json_text(mut out, shown_path(path))
+    out.push_str(",\"output_hex\":\"")
+    let digits: str = "0123456789abcdef"
+    for b in raw {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out.push_str("\"")
+}
+
+/// The shortest decimal form that reads back to the same float; `null` when not finite.
+pub fn json_number(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push_str("null")
+        return
+    }
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    out.push_str(s)
+    if !s.contains(".") && !s.contains("e") {
+        out.push_str(".0")
+    }
+}
+
+/// A cell as one line: line breaks, with the blanks around them, become one space.
+pub fn on_one_line(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let broken = false
+    for c in s {
+        if c == '\n' || c == '\r' {
+            broken = true
+            continue
+        }
+        if broken {
+            if c == ' ' {
+                continue
+            }
+            while out.len() > 0 && out[out.len() - 1] == ' ' {
+                out.truncate(out.len() - 1)
+            }
+            if out.len() > 0 {
+                out.push(' ')
+            }
+            broken = false
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// One CSV field, quoted when it must be.
+pub fn csv_field(mut out: std.bytes.Bytes, s: [u8]) {
+    let quote = false
+    for c in s {
+        if c == ',' || c == '"' || c == '\r' || c == '\n' {
+            quote = true
+        }
+    }
+    if !quote {
+        out.push_bytes(s)
+        return
+    }
+    out.push_byte('"')
+    for c in s {
+        if c == '"' {
+            out.push_byte('"')
+        }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+}

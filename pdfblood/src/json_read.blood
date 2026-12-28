@@ -1,0 +1,219 @@
+// Reading JSON (RFC 8259): small and strict, for the values that go into a form.
+namespace pdfblood
+
+pub enum Json {
+    Null,
+    Flag(bool),
+    /// As it is written.
+    Number(str),
+    Text(str),
+    List(Vec<Json>),
+    /// Names and values in their order; a name can come twice.
+    Object(Vec<(str, Json)>),
+}
+
+/// Lists and objects inside one another.
+const JSON_DEPTH: u64 = 100
+
+/// The whole text as one value; `None` when it is not JSON.
+pub fn read_json(text: [u8]) -> Option<Json> {
+    let at: u64 = if text.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+    let .Some(value) = json_value(text, mut at, 0) else { return .None }
+    pass_blanks(text, mut at)
+    if at == text.len() { .Some(value) } else { .None }
+}
+
+priv fn pass_blanks(d: [u8], mut at: u64) {
+    while at < d.len() && (d[at] == 32 || d[at] == 10 || d[at] == 13 || d[at] == 9) {
+        at += 1
+    }
+}
+
+/// Steps over one byte if it is the next after blanks.
+priv fn next_is(d: [u8], mut at: u64, c: u8) -> bool {
+    pass_blanks(d, mut at)
+    let found = at < d.len() && d[at] == c
+    if found {
+        at += 1
+    }
+    found
+}
+
+priv fn json_value(d: [u8], mut at: u64, depth: u64) -> Option<Json> {
+    if depth > JSON_DEPTH {
+        return .None
+    }
+    if next_is(d, mut at, '"') {
+        let .Some(text) = json_words(d, mut at) else { return .None }
+        return .Some(.Text(text))
+    }
+    if next_is(d, mut at, '[') {
+        let list: Vec<Json> = []
+        if next_is(d, mut at, ']') {
+            return .Some(.List(list))
+        }
+        loop {
+            let .Some(one) = json_value(d, mut at, depth + 1) else { return .None }
+            list.push(one)
+            if next_is(d, mut at, ']') {
+                return .Some(.List(list))
+            }
+            if !next_is(d, mut at, ',') {
+                return .None
+            }
+        }
+    }
+    if next_is(d, mut at, '{') {
+        let list: Vec<(str, Json)> = []
+        if next_is(d, mut at, '}') {
+            return .Some(.Object(list))
+        }
+        loop {
+            if !next_is(d, mut at, '"') {
+                return .None
+            }
+            let .Some(name) = json_words(d, mut at) else { return .None }
+            if !next_is(d, mut at, ':') {
+                return .None
+            }
+            let .Some(one) = json_value(d, mut at, depth + 1) else { return .None }
+            list.push((name, one))
+            if next_is(d, mut at, '}') {
+                return .Some(.Object(list))
+            }
+            if !next_is(d, mut at, ',') {
+                return .None
+            }
+        }
+    }
+    let start = at
+    while at < d.len() && (d[at] >= 'a' && d[at] <= 'z' || d[at] >= '0' && d[at] <= '9' || d[at] == '-' || d[at] == '+' || d[at] == '.' || d[at] == 'E') {
+        at += 1
+    }
+    let word: [u8] = d[start..at]
+    if same_bytes(word, "null") {
+        .Some(.Null)
+    } else if same_bytes(word, "true") {
+        .Some(.Flag(true))
+    } else if same_bytes(word, "false") {
+        .Some(.Flag(false))
+    } else if is_json_number(word) {
+        .Some(.Number(std.text.from_utf8_lossy(word)))
+    } else {
+        .None
+    }
+}
+
+priv fn pass_digits(d: [u8], mut at: u64) -> bool {
+    let start = at
+    while at < d.len() && is_digit(d[at]) {
+        at += 1
+    }
+    at > start
+}
+
+priv fn is_json_number(d: [u8]) -> bool {
+    let at: u64 = if d.len() > 0 && d[0] == '-' { 1 } else { 0 }
+    let first = at
+    if !pass_digits(d, mut at) || (d[first] == '0' && at > first + 1) {
+        return false
+    }
+    if at < d.len() && d[at] == '.' {
+        at += 1
+        if !pass_digits(d, mut at) {
+            return false
+        }
+    }
+    if at < d.len() && (d[at] == 'e' || d[at] == 'E') {
+        at += 1
+        if at < d.len() && (d[at] == '-' || d[at] == '+') {
+            at += 1
+        }
+        if !pass_digits(d, mut at) {
+            return false
+        }
+    }
+    at == d.len()
+}
+
+/// Four hexadecimal digits.
+priv fn json_unit(d: [u8], mut at: u64) -> Option<u32> {
+    if at + 4 > d.len() {
+        return .None
+    }
+    let v: u32 = 0
+    for c in d[at..at + 4] {
+        let .Some(h) = hex_value(c) else { return .None }
+        v = v * 16 + h.to_u32()
+    }
+    at += 4
+    .Some(v)
+}
+
+/// A text whose first quote has been read.
+priv fn json_words(d: [u8], mut at: u64) -> Option<str> {
+    let out: Vec<u8> = []
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '"' {
+            return if out.view_of().is_valid_utf8() { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
+        }
+        if c < 32 {
+            return .None
+        }
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        if at >= d.len() {
+            return .None
+        }
+        let e = d[at]
+        at += 1
+        if e == '"' || e == '\\' || e == '/' {
+            out.push(e)
+        } else if e == 'n' {
+            out.push(10)
+        } else if e == 'r' {
+            out.push(13)
+        } else if e == 't' {
+            out.push(9)
+        } else if e == 'b' {
+            out.push(8)
+        } else if e == 'f' {
+            out.push(12)
+        } else if e == 'u' {
+            let .Some(unit) = json_unit(d, mut at) else { return .None }
+            if unit >= 0xd800 && unit < 0xdc00 {
+                // the first half of a character beyond the first 65,536
+                if at + 2 > d.len() || d[at] != '\\' || d[at + 1] != 'u' {
+                    return .None
+                }
+                at += 2
+                let .Some(low) = json_unit(d, mut at) else { return .None }
+                if low < 0xdc00 || low > 0xdfff {
+                    return .None
+                }
+                unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+            } else if unit >= 0xdc00 && unit < 0xe000 {
+                return .None
+            }
+            push_utf8(mut out, unit)
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+test "JSON is read strictly" {
+    for good in ["{}", " [1, -0.5e+3 ,null]\n", "\"a\\u00e9\\ud83d\\ude00\\n\"", "{\"a\":{\"b\":[true,false]}}", "0"] {
+        assert read_json(std.bytes.of_str(good).view_of()) is .Some(_)
+    }
+    for bad in ["", "{", "[1,]", "{\"a\":1,}", "01", "1.", "+1", "-", "1e", "nul", "[1 2]", "\"\n\"", "\"\\x\"", "\"\\ud800\"", "\"\\udc00\"", "{} {}", "{a:1}", "'a'", "NaN"] {
+        assert read_json(std.bytes.of_str(bad).view_of()) is .None
+    }
+    let said: str = if read_json(b"\"a\\u00e9\\ud83d\\ude00\\n\"") is .Some(.Text(t)) { t } else { "" }
+    assert said == "aé😀\n"
+}
