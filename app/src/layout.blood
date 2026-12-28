@@ -1,0 +1,312 @@
+/// Ordenacao de leitura (grafo `a` de order.onnx), blocos de layout,
+/// reconstrucao de tabelas HTML e contrato JSONL compativel com o oraculo Python.
+namespace indra.layout
+
+@derive(std.Json)
+pub struct LineJson {
+    pub box: Vec<f64>
+    pub text: str
+    pub conf: f64
+}
+
+@derive(std.Json)
+pub struct BlockJson {
+    pub label: str
+    pub bbox: Vec<f64>
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct PageJson {
+    pub file: str
+    pub page: u64
+    pub source: str
+    pub rotation: i32
+    pub note: str
+    pub lines: Vec<LineJson>
+    pub markdown: str
+    pub blocks: Vec<BlockJson>
+}
+
+pub struct LineResult {
+    pub box_info: indra.det_post.LineBox
+    pub text: str
+    pub confidence: f64
+    pub class_id: u64
+    pub same_prev: bool
+}
+
+priv fn class_name(id: u64) -> str {
+    if id == 0 { "Text" }
+    else if id == 1 { "Section-Header" }
+    else if id == 2 { "List-Group" }
+    else if id == 3 { "Table" }
+    else if id == 4 { "Figure" }
+    else if id == 5 { "Caption" }
+    else if id == 6 { "Page-Header" }
+    else if id == 7 { "Page-Footer" }
+    else if id == 8 { "Footnote" }
+    else { "Text" }
+}
+
+/// Executa order.onnx para obter ordem de leitura (`a`), classes (`cls`) e agrupamento (`same`).
+pub fn classify_and_order(
+    mut lines: Vec<LineResult>,
+    page_w: f64,
+    page_h: f64,
+    order_sess: onnxrt.InferenceSession,
+) {
+    let n = lines.len()
+    if n == 0 { return }
+    let w_safe = if page_w > 1.0 { page_w } else { 1.0 }
+    let h_safe = if page_h > 1.0 { page_h } else { 1.0 }
+
+    let feats: Vec<f32> = Vec.with_capacity(n * 16)
+    let mask: Vec<i64> = Vec.with_capacity(n)
+    let med_h = 20.0
+    for i in 0u64..n {
+        let b = lines[i].box_info
+        let bw = if b.x1 - b.x0 > 0.001 { b.x1 - b.x0 } else { 0.001 }
+        let bh = if b.y1 - b.y0 > 0.001 { b.y1 - b.y0 } else { 0.001 }
+        feats.push((b.x0 / w_safe).to_f32())
+        feats.push((b.y0 / h_safe).to_f32())
+        feats.push((b.x1 / w_safe).to_f32())
+        feats.push((b.y1 / h_safe).to_f32())
+        feats.push(((b.x0 + b.x1) / (2.0 * w_safe)).to_f32())
+        feats.push(((b.y0 + b.y1) / (2.0 * h_safe)).to_f32())
+        feats.push((bw / w_safe).to_f32())
+        feats.push((bh / med_h).ln().to_f32())
+        feats.push(((bw / bh).ln() / 4.0).to_f32())
+        feats.push((med_h / h_safe * 20.0).to_f32())
+        let tlen = lines[i].text.len().to_f32()
+        feats.push(tlen / 80.0f32)
+        feats.push(0.0f32)
+        feats.push(0.0f32)
+        feats.push(0.0f32)
+        feats.push(0.0f32)
+        feats.push(0.0f32)
+        mask.push(1)
+    }
+
+    try {
+        let ft = onnxrt.Tensor.from_f32([1, n, 16], feats)?
+        let mt = onnxrt.Tensor.from_ints(.Bool, [1, n], move mask)?
+        let feeds: Map<str, onnxrt.Tensor> = Map.new()
+        feeds.insert("feats", move ft)
+        feeds.insert("mask", move mt)
+        let outs = order_sess.run_selected(move feeds, ["a", "cls", "same"])?
+        if outs.get_view("cls") is .Some(cls_v) {
+            let cls_f = cls_v.to_f32()?
+            let cshape = cls_v.shape()
+            let nc = if cshape.len() >= 3 { cshape[2] } else { 10u64 }
+            for i in 0u64..n {
+                let best_c: u64 = 0
+                let best_s = cls_f[i * nc]
+                for c in 1u64..nc {
+                    let v = cls_f[i * nc + c]
+                    if v > best_s {
+                        best_s = v
+                        best_c = c
+                    }
+                }
+                lines[i].class_id = best_c
+            }
+        }
+
+        // Reordenacao por torneio no grafo `a` (quantas linhas `j` ficam depois de `i`)
+        let perm: Vec<u64> = []
+        for i in 0u64..n { perm.push(i) }
+        if outs.get_view("a") is .Some(a_v) {
+            let af = a_v.to_f32()?
+            let ashape = a_v.shape()
+            let astride = if ashape.len() >= 3 { ashape[2] } else { n }
+            let wins: Vec<i64> = []
+            for i in 0u64..n {
+                let w: i64 = 0
+                for j in 0u64..n {
+                    if i != j && af[i * astride + j] > af[j * astride + i] {
+                        w += 1
+                    }
+                }
+                wins.push(w)
+            }
+            for i in 0u64..n {
+                for j in (i + 1)..n {
+                    let pi = perm[i]
+                    let pj = perm[j]
+                    if wins[pj] > wins[pi] {
+                        perm[i] = pj
+                        perm[j] = pi
+                    }
+                }
+            }
+            let reordered: Vec<LineResult> = []
+            for i in 0u64..n {
+                let idx = perm[i]
+                reordered.push(LineResult {
+                    box_info: lines[idx].box_info.clone(),
+                    text: lines[idx].text.clone(),
+                    confidence: lines[idx].confidence,
+                    class_id: lines[idx].class_id,
+                    same_prev: false,
+                })
+            }
+            lines.clear()
+            for r in move reordered { lines.push(move r) }
+        }
+
+        if outs.get_view("same") is .Some(same_v) {
+            let same_f = same_v.to_f32()?
+            let sshape = same_v.shape()
+            let stride = if sshape.len() >= 3 { sshape[2] } else { n }
+            for i in 1u64..n {
+                let pi = perm[i - 1]
+                let pj = perm[i]
+                let logit = same_f[pi * stride + pj]
+                lines[i].same_prev = logit > 0.0f32
+            }
+        }
+    } catch {
+        onnxrt.Error { .. } => {}
+    }
+}
+
+priv fn escape_html(s: str) -> str {
+    let out: Vec<u8> = []
+    let bs = std.bytes.of_str(s)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == 38u8 {
+            out.push(38u8); out.push(97u8); out.push(109u8); out.push(112u8); out.push(59u8)
+        } else if b == 60u8 {
+            out.push(38u8); out.push(108u8); out.push(116u8); out.push(59u8)
+        } else if b == 62u8 {
+            out.push(38u8); out.push(103u8); out.push(116u8); out.push(59u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Monta tabela HTML agrupando celulas por centro vertical (linhas) e ordenando por x0 (colunas).
+priv fn render_table_html(cells: [LineResult]) -> str {
+    if cells.len() == 0 { return "" }
+    let sorted: Vec<LineResult> = []
+    for i in 0u64..cells.len() {
+        sorted.push(LineResult {
+            box_info: cells[i].box_info.clone(),
+            text: cells[i].text.clone(),
+            confidence: cells[i].confidence,
+            class_id: cells[i].class_id,
+            same_prev: false,
+        })
+    }
+    let n = sorted.len()
+    let sum_h = 0.0
+    for i in 0u64..n {
+        let bh = sorted[i].box_info.y1 - sorted[i].box_info.y0
+        sum_h += if bh > 1.0 { bh } else { 1.0 }
+    }
+    let row_tol = 0.55 * (sum_h / n.to_f64())
+
+    let order_idx: Vec<u64> = []
+    for i in 0u64..n { order_idx.push(i) }
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            let ii = order_idx[i]
+            let jj = order_idx[j]
+            let cy_i = 0.5 * (sorted[ii].box_info.y0 + sorted[ii].box_info.y1)
+            let cy_j = 0.5 * (sorted[jj].box_info.y0 + sorted[jj].box_info.y1)
+            let swap = cy_j < cy_i - row_tol ||
+                ((cy_j - cy_i).abs() <= row_tol && sorted[jj].box_info.x0 < sorted[ii].box_info.x0)
+            if swap {
+                order_idx[i] = jj
+                order_idx[j] = ii
+            }
+        }
+    }
+
+    let html = "<table>"
+    let first = order_idx[0]
+    let cur_cy = 0.5 * (sorted[first].box_info.y0 + sorted[first].box_info.y1)
+    html.push("<tr><td>")
+    html.push(escape_html(sorted[first].text))
+    html.push("</td>")
+    for k in 1u64..n {
+        let idx = order_idx[k]
+        let cy = 0.5 * (sorted[idx].box_info.y0 + sorted[idx].box_info.y1)
+        if (cy - cur_cy).abs() > row_tol {
+            html.push("</tr><tr>")
+            cur_cy = cy
+        }
+        html.push("<td>")
+        html.push(escape_html(sorted[idx].text))
+        html.push("</td>")
+    }
+    html.push("</tr></table>")
+    html
+}
+
+pub fn build_blocks_and_markdown(lines: [LineResult]) -> (Vec<BlockJson>, str) {
+    let blocks: Vec<BlockJson> = []
+    if lines.len() == 0 { return (move blocks, "") }
+
+    let md = ""
+    let start: u64 = 0
+    while start < lines.len() {
+        let cur_kind = class_name(lines[start].class_id)
+        let end = start + 1
+        while end < lines.len() && lines[end].same_prev && class_name(lines[end].class_id) == cur_kind {
+            end += 1
+        }
+        let x0 = lines[start].box_info.x0
+        let y0 = lines[start].box_info.y0
+        let x1 = lines[start].box_info.x1
+        let y1 = lines[start].box_info.y1
+        let blk_txt = ""
+        let tbl_cells: Vec<LineResult> = []
+        for k in start..end {
+            let b = lines[k].box_info
+            if b.x0 < x0 { x0 = b.x0 }
+            if b.y0 < y0 { y0 = b.y0 }
+            if b.x1 > x1 { x1 = b.x1 }
+            if b.y1 > y1 { y1 = b.y1 }
+            if k > start {
+                if cur_kind == "List-Group" || cur_kind == "Table" { blk_txt.push("\n") }
+                else { blk_txt.push(" ") }
+            }
+            blk_txt.push(lines[k].text)
+            if cur_kind == "Table" {
+                tbl_cells.push(LineResult {
+                    box_info: b.clone(),
+                    text: lines[k].text.clone(),
+                    confidence: lines[k].confidence,
+                    class_id: lines[k].class_id,
+                    same_prev: false,
+                })
+            }
+        }
+        blocks.push(BlockJson {
+            label: cur_kind.clone(),
+            bbox: [x0, y0, x1, y1],
+            text: blk_txt.clone(),
+        })
+        if cur_kind != "Page-Header" && cur_kind != "Page-Footer" {
+            if md.len() > 0 { md.push("\n\n") }
+            if cur_kind == "Section-Header" {
+                md.push("## ")
+                md.push(blk_txt)
+            } else if cur_kind == "List-Group" {
+                md.push("- ")
+                md.push(blk_txt)
+            } else if cur_kind == "Table" {
+                md.push(render_table_html(tbl_cells))
+            } else {
+                md.push(blk_txt)
+            }
+        }
+        start = end
+    }
+    (move blocks, move md)
+}

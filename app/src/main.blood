@@ -1,0 +1,418 @@
+/// Orquestrador Indra OCR em Blood.
+namespace indra
+
+priv const DEFAULT_MODEL_DIR: str = "/home/amlkpc/.cache/huggingface/hub/models--datalab-to--indra-ocr/snapshots/bd02167fdf2005a19962cc15188f8496a2c87d3b"
+
+priv fn uso() -> str {
+    "uso: indra <subcomando> [opcoes]\nsubcomandos:\n  inspect <modelo.onnx>\n  ocr-imagem <imagem> [--model-dir <dir>] [--format text|md|json] [--md] [--json]\n  ocr-pdf <arquivo.pdf> [--model-dir <dir>] [--format text|md|json] [--mode auto|ocr|text] [--senha <pw>] [--max-pages N] [--dpi F]\n"
+}
+
+priv fn flag_value(args: [str], flag: str, fallback: str) -> str {
+    for i in 0u64..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn resolve_format(args: [str]) -> str {
+    if has_flag(args, "--json") { return "json" }
+    if has_flag(args, "--md") { return "md" }
+    flag_value(args, "--format", "text")
+}
+
+priv fn run_inspect(path: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { onnxrt.Error, std.sys.IoError }
+{
+    let session = onnxrt.InferenceSession.open(path)?
+    let meta = session.metadata()
+    std.sys.Stdio.write_out("Modelo: $path\n")?
+    std.sys.Stdio.write_out("  producer: ${meta.producer} (${meta.producer_version})\n")?
+    let ins = session.inputs()
+    for i in 0u64..ins.len() {
+        let v = ins[i]
+        let dt = std.text.show(v.dtype)
+        let dm = std.text.show(v.dims)
+        std.sys.Stdio.write_out("  input  ${v.name} : $dt $dm\n")?
+    }
+    let outs = session.outputs()
+    for i in 0u64..outs.len() {
+        let v = outs[i]
+        let dt = std.text.show(v.dtype)
+        let dm = std.text.show(v.dims)
+        std.sys.Stdio.write_out("  output ${v.name} : $dt $dm\n")?
+    }
+    0
+}
+
+pub fn ocr_gray_lines(
+    gray: indra.preproc.GrayImage,
+    det_sess: onnxrt.InferenceSession,
+    rec_sess: onnxrt.InferenceSession,
+    voc: indra.vocab.Vocab,
+) -> Vec<indra.layout.LineResult>
+    fails { onnxrt.Error }
+{
+    let det_in = indra.preproc.page_to_input(gray, 1024)
+    let det_shape: Vec<u64> = [1, 1, det_in.h, det_in.w]
+    let det_tensor = onnxrt.Tensor.from_f32(move det_shape, det_in.data)?
+    let det_feeds: Map<str, onnxrt.Tensor> = Map.new()
+    det_feeds.insert("x", move det_tensor)
+    let det_outs = det_sess.run(move det_feeds)?
+    let .Some(det_out) = det_outs.get_view("out") else {
+        fail onnxrt.Error { message: "saida 'out' ausente em det.onnx" }
+    }
+    let out_shape = det_out.shape()
+    let out_h = out_shape[2]
+    let out_w = out_shape[3]
+    let out_f32 = det_out.to_f32()?
+    let boxes = indra.det_post.decode_det(out_f32, out_h, out_w, det_in.scale)
+
+    let results: Vec<indra.layout.LineResult> = []
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        let rec_in = indra.preproc.crop_line(gray, b.x0, b.y0, b.x1, b.y1, 32, 3)
+        let rec_shape: Vec<u64> = [1, 1, rec_in.h, rec_in.w]
+        let rec_tensor = onnxrt.Tensor.from_f32(move rec_shape, rec_in.data)?
+        let widths_tensor = onnxrt.Tensor.from_ints(.Int64, [1], [rec_in.w.cast_signed()])?
+        let rec_feeds: Map<str, onnxrt.Tensor> = Map.new()
+        rec_feeds.insert("x", move rec_tensor)
+        rec_feeds.insert("widths", move widths_tensor)
+        let rec_outs = rec_sess.run_selected(move rec_feeds, ["ids", "lengths", "conf"])?
+        let .Some(ids_v) = rec_outs.get_view("ids") else {
+            fail onnxrt.Error { message: "saida 'ids' ausente em rec.onnx" }
+        }
+        let .Some(len_v) = rec_outs.get_view("lengths") else {
+            fail onnxrt.Error { message: "saida 'lengths' ausente em rec.onnx" }
+        }
+        let len_arr = len_v.integers()
+        let line_len = if len_arr.len() > 0 && len_arr[0] > 0 { len_arr[0].cast_unsigned() } else { 0u64 }
+        let line_txt = indra.vocab.ctc_decode(voc, ids_v.integers(), line_len)
+
+        let mean_conf = b.score
+        if rec_outs.get_view("conf") is .Some(conf_v) {
+            let cf = conf_v.to_f32()?
+            if line_len > 0 && cf.len() >= line_len {
+                let sum = 0.0
+                for k in 0u64..line_len { sum += cf[k].to_f64() }
+                mean_conf = sum / line_len.to_f64()
+            }
+        }
+        if line_txt.len() > 0 {
+            results.push(indra.layout.LineResult {
+                box_info: b,
+                text: move line_txt,
+                confidence: mean_conf,
+                class_id: 0,
+                same_prev: false,
+            })
+        }
+    }
+    results
+}
+
+priv fn mean_line_conf(lines: [indra.layout.LineResult]) -> f64 {
+    if lines.len() == 0 { return 0.0 }
+    let s = 0.0
+    for i in 0u64..lines.len() { s += lines[i].confidence }
+    s / lines.len().to_f64()
+}
+
+/// Politica _tentar_recuperar / _confianca_media:
+/// so substitui a leitura pela rotacionada se a confianca media melhorar acima da margem (+0.02).
+priv fn ocr_with_orientation(
+    gray: indra.preproc.GrayImage,
+    orient_sess: onnxrt.InferenceSession,
+    det_sess: onnxrt.InferenceSession,
+    rec_sess: onnxrt.InferenceSession,
+    voc: indra.vocab.Vocab,
+) -> (Vec<indra.layout.LineResult>, i32, u64, u64)
+    fails { onnxrt.Error }
+{
+    let (pred_deg, pred_prob) = indra.pdf.detect_rotation(gray, orient_sess)
+    let best_lines = ocr_gray_lines(gray, det_sess, rec_sess, voc)?
+    let best_conf = mean_line_conf(best_lines)
+    let best_deg: i32 = 0
+    let best_w = gray.w
+    let best_h = gray.h
+
+    // Se orient.onnx indicou rotacao com alta confianca ou leitura base ficou baixa, testa candidato(s)
+    if pred_deg != 0 && pred_prob >= 0.90 {
+        let rot_img = indra.preproc.rotate_gray(gray, pred_deg)
+        let cand_lines = ocr_gray_lines(rot_img, det_sess, rec_sess, voc)?
+        let cand_conf = mean_line_conf(cand_lines)
+        if cand_conf > best_conf + 0.02 || (best_lines.len() == 0 && cand_lines.len() > 0) {
+            return (move cand_lines, pred_deg, rot_img.w, rot_img.h)
+        }
+    } else if best_conf < 0.65 {
+        let angles: Vec<i32> = [90, 180, 270]
+        for k in 0u64..angles.len() {
+            let deg = angles[k]
+            let rot_img = indra.preproc.rotate_gray(gray, deg)
+            let cand_lines = ocr_gray_lines(rot_img, det_sess, rec_sess, voc)?
+            let cand_conf = mean_line_conf(cand_lines)
+            if cand_conf > best_conf + 0.02 {
+                best_lines = move cand_lines
+                best_conf = cand_conf
+                best_deg = deg
+                best_w = rot_img.w
+                best_h = rot_img.h
+            }
+        }
+    }
+    (move best_lines, best_deg, best_w, best_h)
+}
+
+priv fn lines_to_text(lines: [indra.layout.LineResult]) -> str {
+    let out = ""
+    for i in 0u64..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(lines[i].text)
+    }
+    out
+}
+
+priv fn lines_to_json(lines: [indra.layout.LineResult]) -> Vec<indra.layout.LineJson> {
+    let out: Vec<indra.layout.LineJson> = []
+    for i in 0u64..lines.len() {
+        let l = lines[i]
+        out.push(indra.layout.LineJson {
+            box: [l.box_info.x0, l.box_info.y0, l.box_info.x1, l.box_info.y1],
+            text: l.text.clone(),
+            conf: l.confidence,
+        })
+    }
+    out
+}
+
+priv fn run_ocr_imagem(img_path: str, model_dir: str, fmt: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { onnxrt.Error, std.sys.IoError, std.json.Bad }
+{
+    let meta_bytes = std.sys.Fs.read("$model_dir/meta.json")?
+    let voc = indra.vocab.load_vocab(meta_bytes)?
+    let det_sess = onnxrt.InferenceSession.open("$model_dir/det.onnx")?
+    let rec_sess = onnxrt.InferenceSession.open("$model_dir/rec.onnx")?
+    let orient_sess = onnxrt.InferenceSession.open("$model_dir/orient.onnx")?
+    let order_sess = onnxrt.InferenceSession.open("$model_dir/order.onnx")?
+    let img_bytes = std.sys.Fs.read(img_path)?
+    let gray = indra.preproc.decode_gray(img_bytes)?
+    let (lines, rot, rw, rh) = ocr_with_orientation(gray, orient_sess, det_sess, rec_sess, voc)?
+    indra.layout.classify_and_order(mut lines, rw.to_f64(), rh.to_f64(), order_sess)
+    let txt = lines_to_text(lines)
+    let (blocks, md) = indra.layout.build_blocks_and_markdown(lines)
+    if fmt == "json" {
+        let page = indra.layout.PageJson {
+            file: img_path.clone(),
+            page: 0,
+            source: "ocr",
+            rotation: rot,
+            note: "order=model",
+            lines: lines_to_json(lines),
+            markdown: md,
+            blocks: move blocks,
+        }
+        std.sys.Stdio.write_out("${std.json.encode(page)}\n")?
+    } else if fmt == "md" {
+        std.sys.Stdio.write_out("$md\n")?
+    } else {
+        std.sys.Stdio.write_out("$txt\n")?
+    }
+    0
+}
+
+priv fn parse_u64_or(s: str, def: u64) -> u64 {
+    let v: u64 = 0
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0 { return def }
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { return def }
+        v = v * 10 + (c - 48u8).to_u64()
+    }
+    v
+}
+
+priv fn run_ocr_pdf(
+    pdf_path: str,
+    model_dir: str,
+    fmt: str,
+    mode: str,
+    password: str,
+    max_pages: u64,
+    dpi: f64,
+) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, indra.pdf.Pdfium }
+    fails { onnxrt.Error, std.sys.IoError, std.json.Bad }
+{
+    let meta_bytes = std.sys.Fs.read("$model_dir/meta.json")?
+    let voc = indra.vocab.load_vocab(meta_bytes)?
+    let det_sess = onnxrt.InferenceSession.open("$model_dir/det.onnx")?
+    let rec_sess = onnxrt.InferenceSession.open("$model_dir/rec.onnx")?
+    let orient_sess = onnxrt.InferenceSession.open("$model_dir/orient.onnx")?
+    let order_sess = onnxrt.InferenceSession.open("$model_dir/order.onnx")?
+
+    let path_bytes = std.bytes.of_str(pdf_path)
+    let pass_bytes = std.bytes.of_str(password)
+    let doc = indra.pdf.Pdfium.open(path_bytes, pass_bytes)
+    if doc == 0 {
+        fail onnxrt.Error { message: "nao foi possivel abrir PDF (arquivo invalido ou senha incorreta): $pdf_path" }
+    }
+    let total_pages = indra.pdf.Pdfium.page_count(doc)
+    let limit = if max_pages > 0 && max_pages.to_i32() < total_pages { max_pages.to_i32() } else { total_pages }
+    let full_out = ""
+
+    for p in 0i32..limit {
+        let p0 = p.cast_unsigned().to_u64()
+        let layer_txt = indra.pdf.extract_page_text(doc, p)
+        let layer_status = indra.pdf.Pdfium.check_text_layer(doc, p)
+        let use_text = if mode == "text" {
+            layer_txt.len() > 0
+        } else if mode == "ocr" {
+            false
+        } else {
+            layer_status == 0 && indra.pdf.text_layer_sufficient(layer_txt)
+        }
+
+        if use_text {
+            let blk = indra.layout.BlockJson { label: "Text", bbox: [0.0, 0.0, 0.0, 0.0], text: layer_txt.clone() }
+            if fmt == "json" {
+                let pj = indra.layout.PageJson {
+                    file: pdf_path.clone(),
+                    page: p0,
+                    source: "text",
+                    rotation: 0,
+                    note: "text-layer",
+                    lines: [],
+                    markdown: layer_txt.clone(),
+                    blocks: [move blk],
+                }
+                std.sys.Stdio.write_out("${std.json.encode(pj)}\n")?
+            } else {
+                if full_out.len() > 0 { full_out.push("\n\n") }
+                if fmt == "md" { full_out.push("<!-- pagina ${p0 + 1} | origem: text | rotacao: 0 -->\n") }
+                full_out.push(layer_txt)
+            }
+        } else {
+            let note = if layer_status == 1 { "invisible text (render mode 3)" }
+                else if layer_status == 2 { "visual RTL text layer" }
+                else { "no trusted text layer" }
+            let .Some(gray) = indra.pdf.render_page_gray(doc, p, dpi) else {
+                if fmt == "json" {
+                    let pj = indra.layout.PageJson {
+                        file: pdf_path.clone(),
+                        page: p0,
+                        source: "error",
+                        rotation: 0,
+                        note: "render failed",
+                        lines: [],
+                        markdown: "",
+                        blocks: [],
+                    }
+                    std.sys.Stdio.write_out("${std.json.encode(pj)}\n")?
+                } else {
+                    if full_out.len() > 0 { full_out.push("\n\n") }
+                    full_out.push("<!-- pagina ${p0 + 1} | origem: error | rotacao: 0 -->\n")
+                }
+                continue
+            }
+            let (lines, rot, rw, rh) = ocr_with_orientation(gray, orient_sess, det_sess, rec_sess, voc)?
+            indra.layout.classify_and_order(mut lines, rw.to_f64(), rh.to_f64(), order_sess)
+            let txt = lines_to_text(lines)
+            let (blocks, md) = indra.layout.build_blocks_and_markdown(lines)
+            let orig = if layer_status == 0 && layer_txt.len() > 0 { "hybrid" } else { "ocr" }
+            if fmt == "json" {
+                let pj = indra.layout.PageJson {
+                    file: pdf_path.clone(),
+                    page: p0,
+                    source: orig,
+                    rotation: rot,
+                    note: note,
+                    lines: lines_to_json(lines),
+                    markdown: md,
+                    blocks: move blocks,
+                }
+                std.sys.Stdio.write_out("${std.json.encode(pj)}\n")?
+            } else {
+                if full_out.len() > 0 { full_out.push("\n\n") }
+                if fmt == "md" {
+                    full_out.push("<!-- pagina ${p0 + 1} | origem: $orig | rotacao: $rot -->\n")
+                    full_out.push(md)
+                } else {
+                    full_out.push(txt)
+                }
+            }
+        }
+    }
+    indra.pdf.Pdfium.close(doc)
+
+    if fmt != "json" {
+        std.sys.Stdio.write_out("$full_out\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, indra.pdf.Pdfium } {
+        let args = std.os.args()
+        if args.len() < 1u64 {
+            try { std.sys.Stdio.write_out(uso())? } catch { std.sys.IoError { .. } => {} }
+            return 1
+        }
+        let cmd = args[0]
+        try {
+            if cmd == "inspect" {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("erro: informe o caminho do modelo .onnx")
+                    return 1
+                }
+                return run_inspect(args[1])?
+            } else if cmd == "ocr-imagem" {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("erro: informe o caminho da imagem")
+                    return 1
+                }
+                let mdir = flag_value(args, "--model-dir", DEFAULT_MODEL_DIR)
+                return run_ocr_imagem(args[1], mdir, resolve_format(args))?
+            } else if cmd == "ocr-pdf" {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("erro: informe o caminho do PDF")
+                    return 1
+                }
+                let mdir = flag_value(args, "--model-dir", DEFAULT_MODEL_DIR)
+                let fmt = resolve_format(args)
+                let mode = flag_value(args, "--mode", "auto")
+                let pw = flag_value(args, "--senha", "")
+                let max_p = parse_u64_or(flag_value(args, "--max-pages", "0"), 0)
+                let dpi_i = parse_u64_or(flag_value(args, "--dpi", "200"), 200)
+                return run_ocr_pdf(args[1], mdir, fmt, mode, pw, max_p, dpi_i.to_f64())?
+            } else {
+                std.sys.Stdio.write_out(uso())?
+                return 0
+            }
+        } catch {
+            onnxrt.Error { message } => {
+                std.sys.Stdio.eprintln("erro onnxrt: $message")
+                return 1
+            },
+            std.sys.IoError { path, kind } => {
+                let k = std.text.show(kind)
+                std.sys.Stdio.eprintln("erro I/O: $path ($k)")
+                return 1
+            },
+            std.json.Bad { at, expected, .. } => {
+                std.sys.Stdio.eprintln("erro JSON em $at (esperado $expected)")
+                return 1
+            },
+        }
+    }
+}

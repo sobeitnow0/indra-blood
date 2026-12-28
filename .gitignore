@@ -1,0 +1,14 @@
+app/build/
+build/
+.blood/
+*.o
+*.a
+*.so
+*.pdf
+*.png
+*.jpg
+*.onnx
+*.json
+!package.blood
+!workspace.blood
+!package.lock

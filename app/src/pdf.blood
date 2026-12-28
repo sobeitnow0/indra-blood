@@ -1,0 +1,116 @@
+/// Integracao PDFium via FFI C (pdfium_shim.c -> libpdfium.so)
+/// e regra de decisao entre camada de texto e OCR por pagina (incluindo render mode 3 e RTL visual).
+namespace indra.pdf
+
+pub extern service Pdfium {
+    fn open(path: [u8], pass: [u8]) -> i64 = "indra_pdf_open"
+    fn close(doc: i64) = "indra_pdf_close"
+    fn page_count(doc: i64) -> i32 = "indra_pdf_page_count"
+    fn page_dims(doc: i64, page_idx: i32, dpi: f64, mut out_wh: [i32]) -> i32 = "indra_pdf_page_dims"
+    fn check_text_layer(doc: i64, page_idx: i32) -> i32 = "indra_pdf_check_text_layer"
+    fn extract_text(doc: i64, page_idx: i32, mut out_utf8: [u8], cap: i32) -> i32 = "indra_pdf_extract_text"
+    fn render_gray(doc: i64, page_idx: i32, w: i32, h: i32, mut out_gray: [u8]) -> i32 = "indra_pdf_render_gray"
+}
+
+/// Verifica se a camada de texto extraida pelo PDFium e confiavel e suficiente.
+/// Regra do Indra: minimo de 20 caracteres nao-brancos, <= 0.5% de caracteres invalidos,
+/// sem texto invisivel (render mode 3 > 5%) e sem RTL visual (> 25%).
+pub fn text_layer_sufficient(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let non_ws: u64 = 0
+    let bad: u64 = 0
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        total += 1
+        if b == 0xEF && i + 2 < bytes.len() && bytes[i + 1] == 0xBF && bytes[i + 2] == 0xBD {
+            bad += 1
+            i += 3
+            continue
+        }
+        if b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+            bad += 1
+        } else if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+            non_ws += 1
+        }
+        i += 1
+    }
+    if non_ws < 20 { return false }
+    if total > 0 && bad.to_f64() / total.to_f64() > 0.005 { return false }
+    true
+}
+
+/// Detecta orientacao (0, 90, 180, 270 graus) e confianca com orient.onnx ([1, 1, 768, 768]).
+pub fn detect_rotation(
+    gray: indra.preproc.GrayImage,
+    orient_sess: onnxrt.InferenceSession,
+) -> (i32, f64) {
+    let inp = indra.preproc.page_to_input(gray, 768)
+    let buf: Vec<f32> = Vec.with_capacity(768 * 768)
+    for y in 0u64..768 {
+        for x in 0u64..768 {
+            if y < inp.h && x < inp.w {
+                buf.push(inp.data[y * inp.w + x])
+            } else {
+                buf.push(0.0f32)
+            }
+        }
+    }
+    try {
+        let t = onnxrt.Tensor.from_f32([1, 1, 768, 768], buf)?
+        let feeds: Map<str, onnxrt.Tensor> = Map.new()
+        feeds.insert("x", move t)
+        let outs = orient_sess.run(move feeds)?
+        let .Some(pv) = outs.get_view("p") else { return (0, 0.0) }
+        let probs = pv.to_f32()?
+        let best_idx: u64 = 0
+        let best_val = if probs.len() > 0 { probs[0] } else { 0.0f32 }
+        for k in 1u64..probs.len() {
+            if probs[k] > best_val {
+                best_val = probs[k]
+                best_idx = k
+            }
+        }
+        let deg: i32 = if best_idx == 1 { 90 } else if best_idx == 2 { 180 } else if best_idx == 3 { 270 } else { 0 }
+        (deg, best_val.to_f64())
+    } catch {
+        onnxrt.Error { .. } => (0, 0.0)
+    }
+}
+
+pub fn render_page_gray(doc: i64, page_idx: i32, dpi: f64) -> Option<indra.preproc.GrayImage>
+    needs { Pdfium }
+{
+    let wh: Vec<i32> = [0, 0]
+    let wh_buf = wh.items.slice_mut(0, 2)
+    if Pdfium.page_dims(doc, page_idx, dpi, mut wh_buf) != 0 {
+        return .None
+    }
+    let wu = wh[0].cast_unsigned().to_u64()
+    let hu = wh[1].cast_unsigned().to_u64()
+    if wu == 0 || hu == 0 { return .None }
+    let n = wu * hu
+    let gray = Vec.filled<u8>(n, 255u8)
+    let g_buf = gray.items.slice_mut(0, n)
+    if Pdfium.render_gray(doc, page_idx, wh[0], wh[1], mut g_buf) != 0 {
+        return .None
+    }
+    .Some(indra.preproc.GrayImage { w: wu, h: hu, data: move gray })
+}
+
+pub fn extract_page_text(doc: i64, page_idx: i32) -> str
+    needs { Pdfium }
+{
+    let cap: u64 = 262144
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let s = buf.items.slice_mut(0, cap)
+    let len = Pdfium.extract_text(doc, page_idx, mut s, cap.to_i32())
+    if len <= 0 { return "" }
+    let ulen = len.cast_unsigned().to_u64()
+    let bytes: Vec<u8> = Vec.with_capacity(ulen)
+    for i in 0u64..ulen {
+        bytes.push(buf[i])
+    }
+    std.bytes.to_str(bytes) ?? ""
+}

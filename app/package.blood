@@ -1,0 +1,13 @@
+Package {
+    name: "indra"
+    version: "0.1.0"
+    entry: "indra.main"
+    deps: [
+        Dep { name: "onnxrt", caps: [.Fs] }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["indra_pdf_*"]
+        linux: Link { c_sources: ["pdfium_shim.c"], libs: ["pdfium"] }
+    }
+}

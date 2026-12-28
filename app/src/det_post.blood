@@ -1,0 +1,134 @@
+/// Pos-processamento de det.onnx: sigmoid, componentes conectados 4-vizinhos,
+/// regressao top/bottom e ordenacao simples de cima para baixo.
+namespace indra.det_post
+
+pub struct LineBox {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub score: f64
+}
+
+priv fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+pub fn decode_det(out: [f32], h: u64, w: u64, scale: f64) -> Vec<LineBox> {
+    let plane = h * w
+    let thresh = 0.5
+    let min_area: u64 = 2
+    let stride = 2.0
+    let visited: Vec<bool> = Vec.with_capacity(plane)
+    for _i in 0u64..plane {
+        visited.push(false)
+    }
+
+    let boxes: Vec<LineBox> = []
+    let qy: Vec<u64> = []
+    let qx: Vec<u64> = []
+
+    for sy in 0u64..h {
+        for sx in 0u64..w {
+            let sidx = sy * w + sx
+            if visited[sidx] { continue }
+            let p0 = sigmoid(out[sidx].to_f64())
+            if p0 <= thresh { continue }
+
+            visited[sidx] = true
+            qy.clear()
+            qx.clear()
+            qy.push(sy)
+            qx.push(sx)
+            let head: u64 = 0
+            let area: u64 = 0
+            let sum_top = 0.0
+            let sum_bot = 0.0
+            let sum_sc = 0.0
+            let min_x = sx
+            let max_x = sx
+
+            while head < qy.len() {
+                let cy = qy[head]
+                let cx = qx[head]
+                head += 1
+                let idx = cy * w + cx
+                let prob = sigmoid(out[idx].to_f64())
+                let py = (cy.to_f64() + 0.5) * stride
+                let top = py - out[plane + idx].to_f64()
+                let bot = py + out[2 * plane + idx].to_f64()
+                sum_top += top
+                sum_bot += bot
+                sum_sc += prob
+                area += 1
+                if cx < min_x { min_x = cx }
+                if cx > max_x { max_x = cx }
+
+                if cy > 0 {
+                    let ni = (cy - 1) * w + cx
+                    if !visited[ni] && sigmoid(out[ni].to_f64()) > thresh {
+                        visited[ni] = true
+                        qy.push(cy - 1)
+                        qx.push(cx)
+                    }
+                }
+                if cy + 1 < h {
+                    let ni = (cy + 1) * w + cx
+                    if !visited[ni] && sigmoid(out[ni].to_f64()) > thresh {
+                        visited[ni] = true
+                        qy.push(cy + 1)
+                        qx.push(cx)
+                    }
+                }
+                if cx > 0 {
+                    let ni = cy * w + (cx - 1)
+                    if !visited[ni] && sigmoid(out[ni].to_f64()) > thresh {
+                        visited[ni] = true
+                        qy.push(cy)
+                        qx.push(cx - 1)
+                    }
+                }
+                if cx + 1 < w {
+                    let ni = cy * w + (cx + 1)
+                    if !visited[ni] && sigmoid(out[ni].to_f64()) > thresh {
+                        visited[ni] = true
+                        qy.push(cy)
+                        qx.push(cx + 1)
+                    }
+                }
+            }
+
+            if area >= min_area {
+                let cnt = area.to_f64()
+                let y0 = sum_top / cnt
+                let y1 = sum_bot / cnt
+                let lh = if y1 - y0 > 1.0 { y1 - y0 } else { 1.0 }
+                let ex = if 0.15 * lh < 0.5 * lh { 0.15 * lh } else { 0.5 * lh }
+                let x0 = min_x.to_f64() * stride - ex
+                let x1 = (max_x + 1).to_f64() * stride + ex
+                boxes.push(LineBox {
+                    x0: x0 / scale,
+                    y0: y0 / scale,
+                    x1: x1 / scale,
+                    y1: y1 / scale,
+                    score: sum_sc / cnt,
+                })
+            }
+        }
+    }
+
+    // Ordenacao simples por y0 (e x0 em caso de empate)
+    let n = boxes.len()
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            let swap = boxes[j].y0 < boxes[i].y0 - 4.0 ||
+                ((boxes[j].y0 - boxes[i].y0).abs() <= 4.0 && boxes[j].x0 < boxes[i].x0)
+            if swap {
+                let tmp = boxes[i]
+                boxes[i] = boxes[j]
+                boxes[j] = tmp
+            }
+        }
+    }
+    boxes
+}

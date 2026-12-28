@@ -1,0 +1,199 @@
+/// Pre-processamento de imagem em Blood puro (escala de cinza, resize bilinear,
+/// padding multiplo de 32 para det.onnx e recorte de linhas para rec.onnx).
+namespace indra.preproc
+
+pub struct GrayImage {
+    pub w: u64
+    pub h: u64
+    pub data: Vec<u8>
+}
+
+pub struct DetInput {
+    pub data: Vec<f32>
+    pub h: u64
+    pub w: u64
+    pub scale: f64
+}
+
+pub struct RecInput {
+    pub data: Vec<f32>
+    pub h: u64
+    pub w: u64
+}
+
+pub fn decode_gray(bytes: [u8]) -> GrayImage fails { onnxrt.Error } {
+    let img = image.decode(bytes, image.Caps.default()) catch {
+        image.Error.Malformed => fail onnxrt.Error { message: "imagem malformada" },
+        image.Error.Unsupported => fail onnxrt.Error { message: "formato de imagem nao suportado" },
+        image.Error.PixelLimit { .. } => fail onnxrt.Error { message: "imagem excede limite de pixels" },
+    }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let n = w * h
+    let gray: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let r = img.pixels[4 * i].to_i64()
+        let g = img.pixels[4 * i + 1].to_i64()
+        let b = img.pixels[4 * i + 2].to_i64()
+        let y = (19595 * r + 38470 * g + 7471 * b + 32768) / 65536
+        gray.push(y.to_u8())
+    }
+    GrayImage { w, h, data: move gray }
+}
+
+priv fn resize_bilinear(src: [u8], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(dw * dh)
+    let sx_ratio = sw.to_f64() / dw.to_f64()
+    let sy_ratio = sh.to_f64() / dh.to_f64()
+    for dy in 0u64..dh {
+        let sy = (dy.to_f64() + 0.5) * sy_ratio - 0.5
+        let sy_c = if sy < 0.0 { 0.0 } else if sy > (sh - 1).to_f64() { (sh - 1).to_f64() } else { sy }
+        let y0 = sy_c.floor().to_u64()
+        let y1 = if y0 + 1 < sh { y0 + 1 } else { y0 }
+        let wy = sy_c - y0.to_f64()
+        for dx in 0u64..dw {
+            let sx = (dx.to_f64() + 0.5) * sx_ratio - 0.5
+            let sx_c = if sx < 0.0 { 0.0 } else if sx > (sw - 1).to_f64() { (sw - 1).to_f64() } else { sx }
+            let x0 = sx_c.floor().to_u64()
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 }
+            let wx = sx_c - x0.to_f64()
+            let p00 = src[y0 * sw + x0].to_f64()
+            let p01 = src[y0 * sw + x1].to_f64()
+            let p10 = src[y1 * sw + x0].to_f64()
+            let p11 = src[y1 * sw + x1].to_f64()
+            let top = p00 * (1.0 - wx) + p01 * wx
+            let bot = p10 * (1.0 - wx) + p11 * wx
+            let val = top * (1.0 - wy) + bot * wy + 0.5
+            let clamped = if val < 0.0 { 0.0 } else if val > 255.0 { 255.0 } else { val }
+            out.push(clamped.to_u8())
+        }
+    }
+    out
+}
+
+priv fn round_up(n: u64, mult: u64) -> u64 {
+    ((n + mult - 1) / mult) * mult
+}
+
+pub fn page_to_input(gray: GrayImage, long_side: u64) -> DetInput {
+    let max_dim = if gray.h > gray.w { gray.h } else { gray.w }
+    let scale = long_side.to_f64() / max_dim.to_f64()
+    let nh_f = (gray.h.to_f64() * scale).round()
+    let nw_f = (gray.w.to_f64() * scale).round()
+    let nh = if nh_f < 1.0 { 1u64 } else { nh_f.to_u64() }
+    let nw = if nw_f < 1.0 { 1u64 } else { nw_f.to_u64() }
+    let resized = if nh == gray.h && nw == gray.w {
+        gray.data.clone()
+    } else {
+        resize_bilinear(gray.data, gray.w, gray.h, nw, nh)
+    }
+    let ph = round_up(nh, 32)
+    let pw = round_up(nw, 32)
+    let out: Vec<f32> = Vec.with_capacity(ph * pw)
+    for y in 0u64..ph {
+        for x in 0u64..pw {
+            if y < nh && x < nw {
+                let px = resized[y * nw + x].to_f32()
+                out.push(1.0f32 - px / 255.0f32)
+            } else {
+                out.push(0.0f32)
+            }
+        }
+    }
+    DetInput { data: move out, h: ph, w: pw, scale }
+}
+
+pub fn crop_line(
+    gray: GrayImage,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    rec_height: u64,
+    window: u64,
+) -> RecInput {
+    let pad_x = 0.3
+    let pad_y = (window.to_f64() * (1.0 + 2.0 * 0.2) - 1.0) / 2.0
+    let target_h = rec_height * window
+    let lh = if y1 - y0 > 1.0 { y1 - y0 } else { 1.0 }
+    let ix0 = (x0 - pad_x * lh).floor().to_i64()
+    let iy0 = (y0 - pad_y * lh).floor().to_i64()
+    let ix1 = (x1 + pad_x * lh).ceil().to_i64()
+    let iy1 = (y1 + pad_y * lh).ceil().to_i64()
+    let cw = if ix1 - ix0 > 1 { (ix1 - ix0).cast_unsigned() } else { 1u64 }
+    let ch = if iy1 - iy0 > 1 { (iy1 - iy0).cast_unsigned() } else { 1u64 }
+
+    let crop: Vec<u8> = Vec.with_capacity(cw * ch)
+    for cy in 0u64..ch {
+        let py = iy0 + cy.cast_signed()
+        for cx in 0u64..cw {
+            let px = ix0 + cx.cast_signed()
+            if py >= 0 && px >= 0 && py.cast_unsigned() < gray.h && px.cast_unsigned() < gray.w {
+                crop.push(gray.data[py.cast_unsigned() * gray.w + px.cast_unsigned()])
+            } else {
+                crop.push(255u8)
+            }
+        }
+    }
+
+    let raw_w = (cw.to_f64() * target_h.to_f64() / ch.to_f64()).round().to_u64()
+    let out_w = if raw_w < 8 { 8u64 } else if raw_w > 4096 { 4096u64 } else { raw_w }
+    let resized = resize_bilinear(crop, cw, ch, out_w, target_h)
+    let pad_w = round_up(out_w, 8)
+    let ink: Vec<f32> = Vec.with_capacity(target_h * pad_w)
+    for y in 0u64..target_h {
+        for x in 0u64..pad_w {
+            if x < out_w {
+                let px = resized[y * out_w + x].to_f32()
+                ink.push(1.0f32 - px / 255.0f32)
+            } else {
+                ink.push(0.0f32)
+            }
+        }
+    }
+    RecInput { data: move ink, h: target_h, w: pad_w }
+}
+
+/// Rotaciona uma imagem em escala de cinza no sentido horario (0, 90, 180, 270 graus).
+pub fn rotate_gray(gray: GrayImage, deg: i32) -> GrayImage {
+    let d = ((deg % 360) + 360) % 360
+    if d == 0 {
+        return GrayImage { w: gray.w, h: gray.h, data: gray.data.clone() }
+    }
+    let w = gray.w
+    let h = gray.h
+    if d == 90 {
+        let out: Vec<u8> = Vec.with_capacity(w * h)
+        for ny in 0u64..w {
+            for nx in 0u64..h {
+                let ox = ny
+                let oy = h - 1 - nx
+                out.push(gray.data[oy * w + ox])
+            }
+        }
+        return GrayImage { w: h, h: w, data: move out }
+    }
+    if d == 180 {
+        let out: Vec<u8> = Vec.with_capacity(w * h)
+        for ny in 0u64..h {
+            for nx in 0u64..w {
+                let ox = w - 1 - nx
+                let oy = h - 1 - ny
+                out.push(gray.data[oy * w + ox])
+            }
+        }
+        return GrayImage { w, h, data: move out }
+    }
+    if d == 270 {
+        let out: Vec<u8> = Vec.with_capacity(w * h)
+        for ny in 0u64..w {
+            for nx in 0u64..h {
+                let ox = w - 1 - ny
+                let oy = nx
+                out.push(gray.data[oy * w + ox])
+            }
+        }
+        return GrayImage { w: h, h: w, data: move out }
+    }
+    GrayImage { w: gray.w, h: gray.h, data: gray.data.clone() }
+}

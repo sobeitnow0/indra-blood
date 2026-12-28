@@ -1,0 +1,29 @@
+/// Vocabulario e decodificacao CTC (greedy) para rec.onnx.
+namespace indra.vocab
+
+pub struct Vocab {
+    pub chars: Vec<str>
+}
+
+pub fn load_vocab(meta_bytes: [u8]) -> Vocab fails { std.json.Bad } {
+    let vocab_json: str = std.json.Cursor.new(meta_bytes).field("vocab")?.decode()?
+    let chars: Vec<str> = std.json.Cursor.new(std.bytes.of_str(vocab_json)).field("chars")?.decode()?
+    Vocab { chars: move chars }
+}
+
+pub fn ctc_decode(v: Vocab, ids: [i64], len: u64) -> str {
+    let out = ""
+    let prev: i64 = 0
+    let limit = if len < ids.len() { len } else { ids.len() }
+    for i in 0u64..limit {
+        let id = ids[i]
+        if id > 0 && id != prev {
+            let idx = (id - 1).cast_unsigned()
+            if idx < v.chars.len() {
+                out.push(v.chars[idx])
+            }
+        }
+        prev = id
+    }
+    out
+}
