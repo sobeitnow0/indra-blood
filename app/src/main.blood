@@ -276,13 +276,7 @@ priv fn run_ocr_pdf(
         let p0 = p.cast_unsigned().to_u64()
         let layer_txt = indra.pdf.extract_page_text(doc, p)
         let layer_status = indra.pdf.Pdfium.check_text_layer(doc, p)
-        let use_text = if mode == "text" {
-            layer_txt.len() > 0
-        } else if mode == "ocr" {
-            false
-        } else {
-            layer_status == 0 && indra.pdf.text_layer_sufficient(layer_txt)
-        }
+        let use_text = mode == "text" && layer_txt.len() > 0
 
         if use_text {
             let blk = indra.layout.BlockJson { label: "Text", bbox: [0.0, 0.0, 0.0, 0.0], text: layer_txt.clone() }
