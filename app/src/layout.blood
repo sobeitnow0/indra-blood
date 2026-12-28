@@ -241,7 +241,7 @@ pub fn classify_and_order(
                 let cur_w = if cur_b.x1 - cur_b.x0 > 1.0 { cur_b.x1 - cur_b.x0 } else { 1.0 }
                 let min_w = if prev_w < cur_w { prev_w } else { cur_w }
                 let has_x_overlap = (ov_r - ov_l) > 0.25 * min_w
-                lines[i].same_prev = logit > 0.0f32 && gap_y <= 1.15 * med_h && has_x_overlap
+                lines[i].same_prev = logit > 0.0f32 && gap_y <= 2.5 * med_h && has_x_overlap
             }
         }
     } catch {
@@ -350,8 +350,20 @@ priv fn block_label_for_range(lines: [LineResult], start: u64, end: u64) -> str 
         }
     }
     let lbl = class_name(best_c)
-    if lbl == "List-Group" && (end - start) < 2 {
-        return "Text"
+    if lbl == "List-Group" {
+        let total = end - start
+        if total < 2 {
+            return "Text"
+        }
+        let marked: u64 = 0
+        for k in start..end {
+            if is_list_marker(std.bytes.of_str(lines[k].text)) {
+                marked += 1
+            }
+        }
+        if marked * 5 < total * 4 {
+            return "Text"
+        }
     }
     lbl
 }
