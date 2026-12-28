@@ -33,23 +33,65 @@ pub struct LineResult {
     pub text: str
     pub confidence: f64
     pub class_id: u64
+    pub class_logits: Vec<f64>
     pub same_prev: bool
 }
 
+/// Ordem exata de BLOCK_CLASSES em order_post.py do Indra.
 priv fn class_name(id: u64) -> str {
     if id == 0 { "Text" }
     else if id == 1 { "Section-Header" }
-    else if id == 2 { "List-Group" }
-    else if id == 3 { "Table" }
-    else if id == 4 { "Figure" }
-    else if id == 5 { "Caption" }
-    else if id == 6 { "Page-Header" }
-    else if id == 7 { "Page-Footer" }
-    else if id == 8 { "Footnote" }
+    else if id == 2 { "Page-Header" }
+    else if id == 3 { "Page-Footer" }
+    else if id == 4 { "List-Group" }
+    else if id == 5 { "Table" }
+    else if id == 6 { "Caption" }
+    else if id == 7 { "Footnote" }
+    else if id == 8 { "Table-Of-Contents" }
+    else if id == 9 { "Form" }
     else { "Text" }
 }
 
-/// Executa order.onnx para obter ordem de leitura (`a`), classes (`cls`) e agrupamento (`same`).
+priv fn median_f64(vals: [f64]) -> f64 {
+    let n = vals.len()
+    if n == 0 { return 1.0 }
+    let s: Vec<f64> = []
+    for i in 0u64..n { s.push(vals[i]) }
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            if s[j] < s[i] {
+                let tmp = s[i]
+                s[i] = s[j]
+                s[j] = tmp
+            }
+        }
+    }
+    if n % 2 == 1 { s[n / 2] } else { 0.5 * (s[n / 2 - 1] + s[n / 2]) }
+}
+
+priv fn is_upper_ascii_or_latin(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 0xC3u8)
+}
+
+priv fn is_sentence_end(b: u8) -> bool {
+    b == 46u8 || b == 33u8 || b == 63u8 || b == 58u8 || b == 59u8
+}
+
+priv fn is_list_marker(bs: [u8]) -> bool {
+    if bs.len() == 0 { return false }
+    let b0 = bs[0]
+    if b0 == 45u8 || b0 == 42u8 { return true }
+    // Bullet UTF-8 comuns (• U+2022 = E2 80 A2, – = E2 80 93, ▪ = E2 96 AA)
+    if bs.len() >= 3 && b0 == 0xE2u8 { return true }
+    // Numerado: ex. "1." / "1)" / "a)"
+    if bs.len() >= 3 && ((b0 >= 48u8 && b0 <= 57u8) || (b0 >= 97u8 && b0 <= 122u8)) {
+        if bs[1] == 46u8 || bs[1] == 41u8 { return true }
+        if bs.len() >= 4 && (bs[1] >= 48u8 && bs[1] <= 57u8) && (bs[2] == 46u8 || bs[2] == 41u8) { return true }
+    }
+    false
+}
+
+/// Executa order.onnx com as 16 features exatas do order_post.py (mediana real + 6 text features).
 pub fn classify_and_order(
     mut lines: Vec<LineResult>,
     page_w: f64,
@@ -61,13 +103,20 @@ pub fn classify_and_order(
     let w_safe = if page_w > 1.0 { page_w } else { 1.0 }
     let h_safe = if page_h > 1.0 { page_h } else { 1.0 }
 
+    let hs: Vec<f64> = []
+    for i in 0u64..n {
+        let dh = lines[i].box_info.y1 - lines[i].box_info.y0
+        hs.push(if dh > 0.001 { dh } else { 0.001 })
+    }
+    let med_h = median_f64(hs)
+    if med_h <= 0.001 { med_h = 1.0 }
+
     let feats: Vec<f32> = Vec.with_capacity(n * 16)
     let mask: Vec<i64> = Vec.with_capacity(n)
-    let med_h = 20.0
     for i in 0u64..n {
         let b = lines[i].box_info
         let bw = if b.x1 - b.x0 > 0.001 { b.x1 - b.x0 } else { 0.001 }
-        let bh = if b.y1 - b.y0 > 0.001 { b.y1 - b.y0 } else { 0.001 }
+        let bh = hs[i]
         feats.push((b.x0 / w_safe).to_f32())
         feats.push((b.y0 / h_safe).to_f32())
         feats.push((b.x1 / w_safe).to_f32())
@@ -78,13 +127,29 @@ pub fn classify_and_order(
         feats.push((bh / med_h).ln().to_f32())
         feats.push(((bw / bh).ln() / 4.0).to_f32())
         feats.push((med_h / h_safe * 20.0).to_f32())
-        let tlen = lines[i].text.len().to_f32()
-        feats.push(tlen / 80.0f32)
-        feats.push(0.0f32)
-        feats.push(0.0f32)
-        feats.push(0.0f32)
-        feats.push(0.0f32)
-        feats.push(0.0f32)
+
+        let bs = std.bytes.of_str(lines[i].text)
+        let tlen = bs.len()
+        if tlen == 0 {
+            for _k in 0u64..6 { feats.push(0.0f32) }
+        } else {
+            let digits: u64 = 0
+            for k in 0u64..tlen {
+                if bs[k] >= 48u8 && bs[k] <= 57u8 { digits += 1 }
+            }
+            let f0 = ((1.0 + tlen.to_f64()).ln() / 5.0).to_f32()
+            let f1 = (digits.to_f64() / tlen.to_f64()).to_f32()
+            let f2 = if is_list_marker(bs) && tlen > 3 { 1.0f32 } else { 0.0f32 }
+            let f3 = if bs[tlen - 1] == 45u8 { 1.0f32 } else { 0.0f32 }
+            let f4 = if is_sentence_end(bs[tlen - 1]) { 1.0f32 } else { 0.0f32 }
+            let f5 = if is_upper_ascii_or_latin(bs[0]) { 1.0f32 } else { 0.0f32 }
+            feats.push(f0)
+            feats.push(f1)
+            feats.push(f2)
+            feats.push(f3)
+            feats.push(f4)
+            feats.push(f5)
+        }
         mask.push(1)
     }
 
@@ -102,18 +167,21 @@ pub fn classify_and_order(
             for i in 0u64..n {
                 let best_c: u64 = 0
                 let best_s = cls_f[i * nc]
-                for c in 1u64..nc {
+                let logits: Vec<f64> = []
+                for c in 0u64..nc {
                     let v = cls_f[i * nc + c]
+                    logits.push(v.to_f64())
                     if v > best_s {
                         best_s = v
                         best_c = c
                     }
                 }
                 lines[i].class_id = best_c
+                lines[i].class_logits = move logits
             }
         }
 
-        // Reordenacao por torneio no grafo `a` (quantas linhas `j` ficam depois de `i`)
+        // Reordenacao por torneio no grafo `a`
         let perm: Vec<u64> = []
         for i in 0u64..n { perm.push(i) }
         if outs.get_view("a") is .Some(a_v) {
@@ -148,6 +216,7 @@ pub fn classify_and_order(
                     text: lines[idx].text.clone(),
                     confidence: lines[idx].confidence,
                     class_id: lines[idx].class_id,
+                    class_logits: lines[idx].class_logits.clone(),
                     same_prev: false,
                 })
             }
@@ -189,7 +258,6 @@ priv fn escape_html(s: str) -> str {
     std.bytes.to_str(out) ?? ""
 }
 
-/// Monta tabela HTML agrupando celulas por centro vertical (linhas) e ordenando por x0 (colunas).
 priv fn render_table_html(cells: [LineResult]) -> str {
     if cells.len() == 0 { return "" }
     let sorted: Vec<LineResult> = []
@@ -199,6 +267,7 @@ priv fn render_table_html(cells: [LineResult]) -> str {
             text: cells[i].text.clone(),
             confidence: cells[i].confidence,
             class_id: cells[i].class_id,
+            class_logits: [],
             same_prev: false,
         })
     }
@@ -248,6 +317,32 @@ priv fn render_table_html(cells: [LineResult]) -> str {
     html
 }
 
+priv fn block_label_for_range(lines: [LineResult], start: u64, end: u64) -> str {
+    let nc: u64 = 10
+    let sums: Vec<f64> = Vec.filled<f64>(nc, 0.0)
+    let has_logits = false
+    for k in start..end {
+        if lines[k].class_logits.len() >= nc {
+            has_logits = true
+            for c in 0u64..nc {
+                sums[c] += lines[k].class_logits[c]
+            }
+        }
+    }
+    if !has_logits {
+        return class_name(lines[start].class_id)
+    }
+    let best_c: u64 = 0
+    let best_v = sums[0]
+    for c in 1u64..nc {
+        if sums[c] > best_v {
+            best_v = sums[c]
+            best_c = c
+        }
+    }
+    class_name(best_c)
+}
+
 pub fn build_blocks_and_markdown(lines: [LineResult]) -> (Vec<BlockJson>, str) {
     let blocks: Vec<BlockJson> = []
     if lines.len() == 0 { return (move blocks, "") }
@@ -255,11 +350,11 @@ pub fn build_blocks_and_markdown(lines: [LineResult]) -> (Vec<BlockJson>, str) {
     let md = ""
     let start: u64 = 0
     while start < lines.len() {
-        let cur_kind = class_name(lines[start].class_id)
         let end = start + 1
-        while end < lines.len() && lines[end].same_prev && class_name(lines[end].class_id) == cur_kind {
+        while end < lines.len() && lines[end].same_prev {
             end += 1
         }
+        let cur_kind = block_label_for_range(lines, start, end)
         let x0 = lines[start].box_info.x0
         let y0 = lines[start].box_info.y0
         let x1 = lines[start].box_info.x1
@@ -273,8 +368,7 @@ pub fn build_blocks_and_markdown(lines: [LineResult]) -> (Vec<BlockJson>, str) {
             if b.x1 > x1 { x1 = b.x1 }
             if b.y1 > y1 { y1 = b.y1 }
             if k > start {
-                if cur_kind == "List-Group" || cur_kind == "Table" { blk_txt.push("\n") }
-                else { blk_txt.push(" ") }
+                blk_txt.push("\n")
             }
             blk_txt.push(lines[k].text)
             if cur_kind == "Table" {
@@ -283,6 +377,7 @@ pub fn build_blocks_and_markdown(lines: [LineResult]) -> (Vec<BlockJson>, str) {
                     text: lines[k].text.clone(),
                     confidence: lines[k].confidence,
                     class_id: lines[k].class_id,
+                    class_logits: [],
                     same_prev: false,
                 })
             }

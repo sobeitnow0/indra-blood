@@ -113,6 +113,7 @@ pub fn ocr_gray_lines(
                 text: move line_txt,
                 confidence: mean_conf,
                 class_id: 0,
+                class_logits: [],
                 same_prev: false,
             })
         }
@@ -329,7 +330,9 @@ priv fn run_ocr_pdf(
             indra.layout.classify_and_order(mut lines, rw.to_f64(), rh.to_f64(), order_sess)
             let txt = lines_to_text(lines)
             let (blocks, md) = indra.layout.build_blocks_and_markdown(lines)
-            let orig = if layer_status == 0 && layer_txt.len() > 0 { "hybrid" } else { "ocr" }
+            let orig = if mode == "ocr" { "ocr" }
+                else if layer_status == 0 && layer_txt.len() > 0 { "hybrid" }
+                else { "ocr" }
             if fmt == "json" {
                 let pj = indra.layout.PageJson {
                     file: pdf_path.clone(),
